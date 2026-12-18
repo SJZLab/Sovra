@@ -1289,6 +1289,28 @@ def test_f1_a_digest_collision_never_refuses_a_valid_manifest() -> None:
         f"colliding digests: every outcome is the certified verifier's ({differing[:3]})",
         not differing,
     )
+    # A collision confined to one role (two train groups on one digest, no cross-role
+    # collision): the digest count is one short for train, and only the exact recount on a
+    # count mismatch keeps the valid manifest from being refused.
+    records = [rec(f"r{i:03d}", f"k{i}") for i in range(60)]
+    manifest = allocate_splits(spec(), records)
+    train_groups = sorted({g for _, role, g in manifest.assignments if role == "train"})
+    pair = set(train_groups[:2])
+    setattr(  # noqa: B010
+        engine, "_group_digest", lambda group_id: 0 if group_id in pair else real(group_id)
+    )
+    try:
+        outcome = _outcome(verify_manifest, manifest)
+    finally:
+        setattr(engine, "_group_digest", real)  # noqa: B010
+    check(
+        "F1-COLLISION",
+        f"two train groups on one digest, no cross-role collision: {outcome!r} (certified: "
+        f"{_outcome(_reference_verify, manifest)!r})",
+        len(pair) == 2
+        and outcome == "accepted"
+        and _outcome(_reference_verify, manifest) == "accepted",
+    )
 
 
 def test_f1_verifier_memory_per_record() -> None:

@@ -31,6 +31,9 @@ Negative acceptance ("Same conversation/template/customer case family cannot
 cross split boundaries; no final-driven reshuffling"): `verify_manifest`
 recomputes the hash and independently re-checks that no group spans two roles
 and that the counts match, so a tampered or hand-edited manifest is refused.
+Its assignments must be strictly ascending by record_id (every producer sorts
+them): an out-of-order manifest is refused with "manifest assignments are not
+in record_id order" (FTF-0517-F1), even when its hash and counts match.
 The engine accepts no outcome, score or metric input at all, so a final result
 cannot drive a reshuffle; changing the seed or strategy is a new manifest, not
 an edit. A role with no records makes the manifest `insufficient` (never
@@ -360,7 +363,12 @@ def verify_manifest(manifest: SplitManifest) -> None:
     Memory (FTF-0517-F1): beyond the manifest the caller holds, one 128-bit digest of each
     entry's group packed with its role, about 57 B per record in a list sorted in place, so
     about 57 MB at 1,000,000 records; the hash is streamed. Assignments must be strictly
-    ascending by record_id (every producer sorts them; a duplicate is two equal neighbours).
+    ascending by record_id (every producer sorts them): an equal neighbour is "manifest has a
+    duplicate record_id", any other step back "manifest assignments are not in record_id
+    order". Those two checks, and "manifest has an unknown role", run in the first pass, so on
+    a manifest with several defects they are reported before a crossing group (the certified
+    verifier reported the crossing first); every defect is still refused, and one defect alone
+    gives the certified message.
     Groups are checked on the sorted digests: a digest seen with two roles, or per-role counts
     that differ from the manifest's, are confirmed by an exact pass before anything is refused
     (the flagged digests' groups for a crossing; every entry for the counts), so a digest
