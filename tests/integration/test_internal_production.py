@@ -7962,13 +7962,13 @@ METADATA_ROW_FAULTS: list[tuple[str, str, str, str]] = [
 ]
 
 
-def chart_refuses(chart: Path, label: str) -> bool:
-    """Whether `chart` refuses the RENDER_REFUSALS row `label` with its refusal."""
+def chart_render(chart: Path, label: str) -> tuple[bool, bool]:
+    """(refused with the row's refusal, rendered) for the RENDER_REFUSALS row `label` on `chart`."""
     extra, refusal = next((e, r) for lbl, e, r in RENDER_REFUSALS if lbl == label)
     cmd = render_cmd(extra, "render-check", VALUES_PROVIDED)
     cmd[cmd.index(str(CHART))] = str(chart)
     out = run(cmd)
-    return out.returncode != 0 and refusal in out.stderr
+    return out.returncode != 0 and refusal in out.stderr, out.returncode == 0
 
 
 def metadata_faults_missed() -> int:
@@ -7983,7 +7983,8 @@ def metadata_faults_missed() -> int:
             text = helpers.read_text(encoding="utf-8")
             applies = text.count(old) == 1
             helpers.write_text(text.replace(old, new), encoding="utf-8")
-            red = applies and chart_refuses(CHART, label) and not chart_refuses(copy_, label)
+            # RED: the shipped chart refuses the row, and the faulty copy renders it.
+            red = applies and chart_render(CHART, label)[0] and chart_render(copy_, label)[1]
         print(
             f"ok   fault '{description}' -> RED (R12: {label})"
             if red
@@ -8243,7 +8244,10 @@ def pod_security_live() -> None:
     live_check(
         "L28",
         "control: the same kubectl debug attaches an ephemeral container in that namespace",
-        ctl_target and ctl_debug_ok and ctl_attached == [F8_DEBUG],
+        ctl_target
+        and ctl_debug_ok
+        and ctl_attached == [F8_DEBUG]
+        and PSA_POLICY_MESSAGE not in ctl_debug,
         {"target_ready": ctl_target, "debug": ctl_debug, "attached": ctl_attached},
     )
 
