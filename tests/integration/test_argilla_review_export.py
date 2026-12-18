@@ -717,16 +717,21 @@ def section_law12(world: World, built: dict[str, Any]) -> None:
     h2 = item_hashes(env, q2)
     for position in range(3):
         world.respond(q2, position, src2, bob, "accept")
-    p_train = world.dataset("p-train", "training", P2.rows_n(200, "pt"), split=True)
-    p_val = world.dataset("p-val", "validation", P2.rows_n(40, "pv"), split=True)
-    # The queued record's own row is stored in the development source (FTF-0513-F1b).
+
+    # Unrelated records (random words, as the split proof seeds) so the scan is clear, and the
+    # queued record's own row stored in the development source (FTF-0513-F1b).
+    def unrelated(tag: str, n: int) -> list[dict[str, Any]]:
+        return [T._row(f"{tag}-{uuid.uuid4().hex[:8]}", i) for i in range(n)]
+
+    p_train = world.dataset("p-train", "training", unrelated("pt", 200), split=True)
+    p_val = world.dataset("p-val", "validation", unrelated("pv", 40), split=True)
     p_dev = world.dataset(
         "p-dev",
         "candidate_development",
-        [P2.rows_n(3, "l12dev")[1], *P2.rows_n(7, "pd")],
+        [P2.rows_n(3, "l12dev")[1], *unrelated("pd", 7)],
         split=True,
     )
-    p_held = world.dataset("p-held", "held_out_evaluation", P2.rows_n(8, "ph"), split=True)
+    p_held = world.dataset("p-held", "held_out_evaluation", unrelated("ph", 8), split=True)
     check(
         "X5: the stored development record's normalized hash is the queued record's",
         env.records[p_dev.id][0].normalized_sha256 == h2[f"{src2.id}:1"],

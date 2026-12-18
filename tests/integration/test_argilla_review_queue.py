@@ -271,6 +271,9 @@ class World:
             i=dataset.upload_session_id,
         )
         self.storage.objects[key] = data
+        # The split store and the Env read through the Env's storage, whatever this world's own
+        # storage is (the export proof's is S3).
+        env.memory.objects[key] = data
         env.stored_rows[dataset.id] = rows
         if report:
             env.quality(w, dataset)
@@ -619,10 +622,15 @@ def section_create_and_refusals(world: World) -> dict[str, Any]:
     )
 
     # a source of a locked FTF-0519 manifest
-    d_train = world.dataset("split-train", "training", rows_n(200, "st"), split=True)
-    d_val = world.dataset("split-val", "validation", rows_n(40, "sv"), split=True)
-    d_dev = world.dataset("split-dev", "candidate_development", rows_n(8, "sd"), split=True)
-    d_held = world.dataset("split-held", "held_out_evaluation", rows_n(8, "sh"), split=True)
+    # Split-only sources of unrelated records (random words, as the split proof seeds), so the
+    # leakage scan over the stored versions is clear.
+    def unrelated(tag: str, n: int) -> list[dict[str, Any]]:
+        return [T._row(f"{tag}-{uuid.uuid4().hex[:8]}", i) for i in range(n)]
+
+    d_train = world.dataset("split-train", "training", unrelated("st", 200), split=True)
+    d_val = world.dataset("split-val", "validation", unrelated("sv", 40), split=True)
+    d_dev = world.dataset("split-dev", "candidate_development", unrelated("sd", 8), split=True)
+    d_held = world.dataset("split-held", "held_out_evaluation", unrelated("sh", 8), split=True)
     manifest, error = env.propose(world.w, "campaign", [d_train, d_val, d_dev, d_held])
     check(f"I3: a split manifest proposes ({error!r})", error is None)
     if error is None:
