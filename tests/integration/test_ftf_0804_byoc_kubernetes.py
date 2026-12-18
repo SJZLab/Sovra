@@ -1009,9 +1009,10 @@ def wait_ready_or_dump(namespace: str, pod: str, timeout: float) -> None:
                 print(result.stdout, result.stderr, flush=True)
             except Exception as exc:  # the dump never replaces the readiness failure
                 print(f"diagnostic {args[2:]} failed: {exc!r}", flush=True)
-        node = f"{CLUSTER}-control-plane"
         try:
-            disk = npt.run("docker", "exec", node, "df", "-h", "/var", check=False, timeout=30)
+            disk = npt.run(
+                "docker", "exec", node_name(), "df", "-h", "/var", check=False, timeout=30
+            )
             print(disk.stdout, disk.stderr, flush=True)
         except Exception as exc:
             print(f"diagnostic df failed: {exc!r}", flush=True)
@@ -1153,6 +1154,7 @@ def run_p4(allowed_ip: str) -> None:
     undeclared endpoint is refused before any Job exists; the Secret's value never appears;
     the workload identity binding is checked on the live ServiceAccount."""
     tenant_key, tenant_secret = secrets.token_hex(10), secrets.token_hex(20)
+    pull_into_node(PYTHON_IMAGE)
     buckets = start_store(tenant_key, tenant_secret)
     store_ip = npt.get_pod_ip(CLUSTER, STORAGE_NS, "seaweedfs")
     psi.apply(CLUSTER, store_policy(allowed_ip, store_ip))
