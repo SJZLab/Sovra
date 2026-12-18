@@ -39,6 +39,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT), str(ROOT / "apps" / "api"), str(ROOT / "tests" / "tasks")]
 
+import collectors_guard  # noqa: E402  (FTF-TESTXMOD-F1)
 import test_ftf_1003_p2 as t2  # noqa: E402
 from packages.litellm_client import gateway_model_registration as gmr  # noqa: E402
 from workers.deploy import __main__ as cli  # noqa: E402
@@ -1012,13 +1013,17 @@ def test_store_functions() -> None:
 
 
 def main() -> None:
+    # FTF-TESTXMOD-F1: key_deletion() drives t2.run_mode, whose checks record into
+    # test_ftf_1003_p2's collector; the guard fails this run on any of them.
+    guard = collectors_guard.start(__file__)
     key_deletion()
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):
             fn()
-    if FAILURES:
-        print(f"{CID}: {len(FAILURES)} failed")
-        for failure in FAILURES:
+    failures = FAILURES + guard.foreign_failures()
+    if failures:
+        print(f"{CID}: {len(failures)} failed")
+        for failure in failures:
             print(f"  {failure}")
         sys.exit(1)
     print(f"{CID}: all checks passed")

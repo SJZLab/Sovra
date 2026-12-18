@@ -59,6 +59,7 @@ ORIGINAL_JOB_LEASES = worker.BYOC_JOB_LEASES
 ORIGINAL_IDENTITY_KEY = worker.BYOC_IDENTITY_KEY
 # The job identity signing key the tests sign with (the real one comes from the secret manager).
 IDENTITY_KEY = bytes(range(32))
+import collectors_guard  # noqa: E402  (FTF-TESTXMOD-F1)
 import workers.training.provisioning_security_policies as psp  # noqa: E402
 import yaml  # noqa: E402
 
@@ -6048,7 +6049,8 @@ def _load_0803_p2():
     mod = importlib.util.module_from_spec(spec)
     with redirect_stdout(io.StringIO()):
         spec.loader.exec_module(mod)
-    return mod
+    # FTF-TESTXMOD-F1: not in sys.modules, so hand it to the guard (its checks count).
+    return collectors_guard.track(mod)
 
 
 @contextlib.contextmanager
@@ -6767,6 +6769,9 @@ def section_p4() -> None:
 
 
 def main() -> None:
+    # FTF-TESTXMOD-F1: sections W, X and Y drive test_ftf_0803_p2 helpers, whose checks record
+    # into that module's collector; the guard fails this run on any of them.
+    guard = collectors_guard.start(__file__)
     os.environ.pop("KUBECONFIG", None)
     for section in (
         section_a,
@@ -6795,9 +6800,10 @@ def main() -> None:
         section_p4,
     ):
         section()
+    foreign = guard.foreign_failures()
     print(f"\n{_count - len(_failures)}/{_count} checks passed")
-    if _failures:
-        for f in _failures:
+    if _failures or foreign:
+        for f in _failures + foreign:
             print("FAILED:", f)
         sys.exit(1)
 

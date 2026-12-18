@@ -49,6 +49,8 @@ def _load(name: str, path: str) -> Any:
 
 h3 = _load("ftfh010p3_for_1006p2a", "tests/tasks/test_ftf_h010_p3.py")
 
+import collectors_guard  # noqa: E402  (FTF-TESTXMOD-F1)
+
 from app.model_versions import import_artifact_validators as validators  # noqa: E402
 from app.model_versions import model_import_weights_validation as weights  # noqa: E402
 from app.model_versions import model_version_schema as version_schema  # noqa: E402
@@ -306,12 +308,15 @@ def migration_run_suite() -> None:
 
 
 def main() -> None:
+    # FTF-TESTXMOD-F1: every failure test_ftf_h010_p3's helpers record during this run counts
+    # (it used to keep only the entries whose text happened to contain "1006").
+    guard = collectors_guard.start(__file__)
     infer_suite()
     writer_helper_suite()
     import_suite()
     schema_suite()
     migration_run_suite()
-    failures = FAILURES + [f for f in h3._failures if "1006" in f]
+    failures = FAILURES + guard.foreign_failures()
     if failures:
         print("\n".join(failures))
         print(f"{len(failures)} {CID} check(s) failed")
