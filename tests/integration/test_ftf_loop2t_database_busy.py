@@ -3,12 +3,16 @@
 PostgreSQL 16 (as sovra_app).
 
 M  the REAL `app.main.create_app()` (fresh process, non-production settings, its database URL
-   pointed at this PostgreSQL): every session of its engine runs under `lock_timeout` = 5 s
-   (`SHOW lock_timeout` on a connection of that engine), and the app carries the database_busy
-   handlers -- the wiring itself, not a copy of it.
+   pointed at this PostgreSQL): every session of its engine runs under `lock_timeout` = 5 s and
+   `statement_timeout` = 30 s (FTF-LOOP-2-T-F1; `SHOW` on a connection of that engine), and the
+   app carries the database_busy handlers -- the wiring itself, not a copy of it.
 L  a row lock held by another transaction for longer than the bound: a PATCH that must update
    that row answers 503 `database_busy` with `Retry-After: 5` in about 5 s (never a 500, never a
    hang); the row is unchanged; once the lock is released the same PATCH succeeds (200).
+S  FTF-LOOP-2-T-F1: a statement past `statement_timeout` (the API's own connect options, the bounds
+   swapped for the test so the statement bound, 2 s, comes before the lock bound, 60 s): a PATCH
+   waiting on a held row lock is cancelled at 2 s (SQLSTATE 57014) and answers 503
+   `database_busy` with `Retry-After: 5`; the row is unchanged.
 P  the pool exhausted (an engine of one connection, pool_timeout 2 s, the API's lock options):
    while the one connection waits on the held lock, another organization's request on the same
    route (target create, which runs off the event loop since FTF-LOOP1B3) gets no connection and
@@ -146,12 +150,15 @@ from app.main import create_app
 app = create_app()
 engines = [o for o in gc.get_objects() if isinstance(o, Engine)]
 settings = []
+statements = []
 for engine in engines:
     with engine.connect() as conn:
         settings.append(conn.exec_driver_sql("SHOW lock_timeout").scalar())
+        statements.append(conn.exec_driver_sql("SHOW statement_timeout").scalar())
 print(json.dumps({{
     "engines": len(engines),
     "lock_timeouts": settings,
+    "statement_timeouts": statements,
     "handlers": sorted(
         k.__name__ for k in app.exception_handlers if k in (DBAPIError, PoolTimeoutError)
     ),
@@ -174,10 +181,12 @@ def part_m(app_url: str) -> None:
     except (IndexError, ValueError):
         got = {"error": (proc.stderr or proc.stdout)[-300:]}
     check(
-        f"M the real create_app(): its engine runs under lock_timeout 5 s and the app answers a "
+        f"M the real create_app(): its engine runs under lock_timeout 5 s and statement_timeout "
+        f"30 s, and the app answers a "
         f"busy database with its handlers ({got})",
         got.get("engines") == 1
         and got.get("lock_timeouts") == ["5s"]
+        and got.get("statement_timeouts") == ["30s"]
         and got.get("handlers") == ["DBAPIError", "TimeoutError"],
     )
 
@@ -369,6 +378,45 @@ def _run(migration_url: str, app_url: str) -> None:
             f"L once the lock is released the same PATCH succeeds ({status} in {elapsed:.2f}s)",
             status == 200 and elapsed < 2.0,
         )
+
+    # S: a statement cancelled at statement_timeout (FTF-LOOP-2-T-F1). The API's own connect
+    # options, with the bounds swapped so the statement bound fires first.
+    import app.db.database_busy as busy_module
+
+    saved = (busy_module.API_LOCK_TIMEOUT_MS, busy_module.API_STATEMENT_TIMEOUT_MS)
+    busy_module.API_LOCK_TIMEOUT_MS = 60000  # type: ignore[misc]
+    busy_module.API_STATEMENT_TIMEOUT_MS = 2000  # type: ignore[misc]
+    try:
+        short = create_platform_engine(app_url, connect_args=busy_module.api_engine_connect_args())
+    finally:
+        busy_module.API_LOCK_TIMEOUT_MS, busy_module.API_STATEMENT_TIMEOUT_MS = saved  # type: ignore[misc]
+    with p1._running_app(_app(sessionmaker(bind=short))) as base:
+        port = int(base.rsplit(":", 1)[1])
+        lock = RowLock(owner, org_id, connection)
+        try:
+            status, answer, headers, elapsed = request(
+                port,
+                "PATCH",
+                f"{targets}/{connection}",
+                subject=admin,
+                body={"display_name": f"lt-statement-{suffix}"},
+            )
+        finally:
+            lock.release()
+        check(
+            f"S a PATCH whose statement passes statement_timeout (2 s here, lock bound 60 s) "
+            f"answers {status} {answer} Retry-After={headers.get('retry-after')} after "
+            f"{elapsed:.1f}s",
+            status == 503
+            and answer == {"detail": "database_busy"}
+            and headers.get("retry-after") == "5"
+            and 1.5 <= elapsed < 4.5,
+        )
+        check(
+            f"S the cancelled PATCH changed nothing ({_name_of(owner, org_id, connection)!r})",
+            _name_of(owner, org_id, connection) == f"lt-renamed-{suffix}",
+        )
+    short.dispose()
 
     # P: the pool exhausted -- one connection, a 2 s pool bound, the API's lock options.
     small = create_platform_engine(

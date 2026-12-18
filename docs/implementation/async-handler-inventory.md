@@ -656,3 +656,14 @@ Everything else is per request: the session (`tenant_scoped_session_for`, a fres
 **Follow-ups.**
 - FTF-LOOP2N-1-F2: still open (`respond`'s session held across the scope's DNS lookup and OpenBao read).
 - FTF-LOOP2N-1-F4: if the winner's OpenBao write fails after Argilla's `create_user`, the Argilla user is left without an identity row. That reviewer's later responds meet a create conflict and an empty poll, and now answer 503 `reviewer_identity_pending` again and again rather than 403. This predates the move; the user needs cleaning up, or adopting.
+
+## FTF-LOOP-2-T-F1 and -F2: a statement bound for the API engine; a busy claim is never a lost claim
+
+- F1: the API process's engine (`api_engine_connect_args`) also runs every statement under `statement_timeout` = 30 s (`API_STATEMENT_TIMEOUT_MS`). That is the same bound as the Argilla and GitHub handlers' capacity waits and their clients' read timeouts.
+  - A statement cancelled at the bound (SQLSTATE 57014) is the same busy condition as a lock wait past `lock_timeout` (55P03): `is_database_busy`, and the handler answers 503 `database_busy` with `Retry-After: 5`.
+  - Stores that need a different bound keep setting their own per transaction (`gateway_alias_binding_store`'s `SET LOCAL`).
+  - Workers' engines are unchanged.
+- F2: `model_import_validation.claim_model_import_job` caught every `DBAPIError` on the claim update as `job_already_claimed`, so a lock or statement timeout read as a lost claim. It now re-raises a busy-database error as itself, which becomes 503 `database_busy` where the API handles it, and keeps `job_already_claimed` for the trigger's refusal and any other database error. The claim has no production caller yet (dormant), so this fixes it before it gets one.
+- Proofs (extending the existing LOOP-2-T proofs, with no new CI step):
+  - `tests/tasks/test_ftf_loop2t.py`: A (the options and constants, `is_database_busy`), H (57014 answers 503), M (the claim re-raises 55P03 and 57014, and refuses P0001, 23514 and a driver error without SQLSTATE);
+  - `tests/integration/test_ftf_loop2t_database_busy.py`: M (the real `create_app()` engine shows `statement_timeout` 30 s); S (with the bounds swapped, a PATCH on a held row is cancelled at 2 s into 503 `database_busy` with `Retry-After: 5`, and the row is unchanged).
