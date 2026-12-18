@@ -1,0 +1,343 @@
+"""In-run checkpoint publication (FTF-0712-P3; FINE_TUNING_FACTORY_RELEASE_1.md Section 17).
+
+`CheckpointPublisher` runs inside `training_job.run_compiled_job`'s beating window, beside the
+metrics ingest (`watching()`), and publishes each `output/checkpoint-<N>` the trainer writes:
+
+1. only once its files are stable: the same names, sizes and modification times on two
+   consecutive polls (a directory still being written is never published), in step order;
+2. only after the FTF-0713 checks pass on it: the content check (`content_check`, the
+   supervisor's `checkpoint_check.py` judge, `partial_checkpoint` on refusal) and its manifest
+   entry (`entry_for`, `checkpoint_manifest`'s own entry from the files as hashed);
+3. `atomic_checkpoints.publish_checkpoint` (manifest v2: the generation and that entry, signed),
+   one file at a time through the object store (a file over the cap is
+   `checkpoint_shard_too_large`, never silently skipped), then the database pointer
+   (`advance_pointer` through `pointer`, compare-and-swap on the previous head).
+
+A directory that changes or disappears while it is published (Axolotl's `save_total_limit`
+rotates old checkpoints away) is a failed publication of that step
+(`checkpoint_changed_during_publish`): never a crash, never a pointer row. No publication starts
+once the lease is lost (`lease_lost`), and the pointer is never advanced after it. A failure
+never advances the pointer and is reported in the outcome (`outcome()`), which never changes the
+run's status: `PUBLISHED` (every stable checkpoint published), `PARTIAL` (some published, one or
+more failed), `FAILED` (none published, one or more failed), `NONE` (nothing to publish). Codes
+are content-free.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import contextvars
+import hashlib
+import hmac
+import re
+import threading
+import uuid
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Final, Protocol
+
+from workers.training import atomic_checkpoints as ac
+from workers.training.checkpoint_object_store import CheckpointStoreError, checkpoint_prefix
+
+__all__ = [
+    "CheckpointPublisher",
+    "CheckpointsOutcome",
+    "CheckpointsUnconfigured",
+    "PointerPort",
+    "PointerRefused",
+]
+
+_CHECKPOINT: Final = re.compile(r"checkpoint-([1-9][0-9]{0,8})")
+JOIN_SECONDS: Final = 30.0
+DEFAULT_MAX_SHARD_BYTES: Final = 1 << 30
+
+Snapshot = tuple[tuple[str, int, int], ...]
+
+
+@dataclass(frozen=True)
+class CheckpointsUnconfigured:
+    """Why the run has no checkpoint publishing; `training-job run` is then BLOCKED
+    `checkpoint_storage_unconfigured` with this reason, before the lease is read."""
+
+    reason: str
+
+
+class PointerRefused(Exception):
+    """The database refused to advance the pointer; `code` is the store's stable code."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+class PointerPort(Protocol):
+    def head_sha256(self) -> str | None: ...
+
+    def advance(
+        self,
+        *,
+        generation: int,
+        step: int,
+        manifest_prefix: str,
+        manifest_sha256: str,
+        previous_manifest_sha256: str | None,
+    ) -> None: ...
+
+
+@dataclass(frozen=True)
+class CheckpointsOutcome:
+    status: str
+    last_step: int | None = None
+    code: str | None = None
+    published: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {k: v for k, v in self.__dict__.items() if v is not None}
+
+
+class _Failed(Exception):
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+def _snapshot(directory: Path) -> Snapshot | None:
+    """The directory's plain files (name, size, mtime), or None when it is not a plain directory
+    of plain files (gone, a link, or holding anything else)."""
+    try:
+        if directory.is_symlink() or not directory.is_dir():
+            return None
+        rows = []
+        for entry in directory.iterdir():
+            info = entry.lstat()
+            if not entry.is_file() or entry.is_symlink():
+                return None
+            rows.append((entry.name, info.st_size, info.st_mtime_ns))
+    except OSError:
+        return None
+    return tuple(sorted(rows))
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+class _Shards(Mapping[str, bytes]):
+    """The checkpoint's files as the protocol's shards, read one at a time when taken; each must
+    still be the file that was hashed."""
+
+    def __init__(self, directory: Path, files: Sequence[tuple[str, int, str]], cap: int) -> None:
+        self._directory = directory
+        self._files = {name: (size, sha) for name, size, sha in files}
+        self._cap = cap
+
+    def __getitem__(self, name: str) -> bytes:
+        size, sha = self._files[name]
+        if size > self._cap:
+            raise _Failed("checkpoint_shard_too_large")
+        try:
+            data = (self._directory / name).read_bytes()
+        except OSError:
+            raise _Failed("checkpoint_changed_during_publish") from None
+        if len(data) != size or not hmac.compare_digest(hashlib.sha256(data).hexdigest(), sha):
+            raise _Failed("checkpoint_changed_during_publish")
+        return data
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._files)
+
+    def __len__(self) -> int:
+        return len(self._files)
+
+
+class CheckpointPublisher:
+    """Publishes one run's checkpoints; see the module docstring."""
+
+    def __init__(
+        self,
+        *,
+        store: ac.ObjectStore,
+        pointer: PointerPort,
+        signing_key: bytes,
+        organization_id: uuid.UUID,
+        job_id: uuid.UUID,
+        attempt_id: uuid.UUID,
+        generation: int,
+        fencing_epoch: int,
+        output_directory: Path,
+        entry_for: Callable[[int, Sequence[tuple[str, int, str]]], Mapping[str, Any]],
+        content_check: Callable[[int, Path], None],
+        lease_alive: Callable[[], bool],
+        poll_seconds: float,
+        max_shard_bytes: int = DEFAULT_MAX_SHARD_BYTES,
+    ) -> None:
+        self._store = store
+        self._pointer = pointer
+        self._key = signing_key
+        self._org = organization_id
+        self._job = job_id
+        self._attempt = attempt_id
+        self._generation = generation
+        self._epoch = fencing_epoch
+        self._output = output_directory
+        self._entry_for = entry_for
+        self._content_check = content_check
+        self._lease_alive = lease_alive
+        self._poll = poll_seconds
+        self._cap = max_shard_bytes
+        self._lock = threading.Lock()
+        self._seen: dict[int, Snapshot] = {}
+        self._done: set[int] = set()
+        self._previous: str | None = None
+        self._started = False
+        self.last_step: int | None = None
+        self.published = 0
+        self.failure: str | None = None
+
+    # -- one pass ------------------------------------------------------------------------------
+    def poll(self) -> None:
+        """Publishes, in step order, every checkpoint that is stable since the previous poll."""
+        with self._lock:
+            if not self._started:
+                try:
+                    self._previous = self._pointer.head_sha256()
+                except Exception:  # noqa: BLE001 -- an unreadable head publishes nothing
+                    self._fail("pointer_unavailable")
+                    self._done.update(self._steps())
+                    return
+                self._started = True
+            for step in self._steps():
+                if step in self._done:
+                    continue
+                now = _snapshot(self._output / f"checkpoint-{step}")
+                if now is None or not now:
+                    self._seen.pop(step, None)
+                    continue
+                if self._seen.get(step) != now:
+                    self._seen[step] = now
+                    continue  # stable only once two polls agree
+                self._done.add(step)
+                if not self._lease_alive():
+                    self._fail("lease_lost")
+                    continue
+                try:
+                    self._publish(step, now)
+                except _Failed as failed:
+                    self._fail(failed.code)
+
+    def _steps(self) -> list[int]:
+        try:
+            names = [entry.name for entry in self._output.iterdir()]
+        except OSError:
+            return []
+        return sorted(int(m.group(1)) for n in names if (m := _CHECKPOINT.fullmatch(n)))
+
+    def _fail(self, code: str) -> None:
+        if self.failure is None:
+            self.failure = code
+
+    def _publish(self, step: int, snapshot: Snapshot) -> None:
+        directory = self._output / f"checkpoint-{step}"
+        try:
+            self._content_check(step, directory)
+        except Exception as refused:  # noqa: BLE001 -- the judge's refusal is the step's failure
+            if _snapshot(directory) != snapshot:
+                raise _Failed("checkpoint_changed_during_publish") from None
+            raise _Failed(str(getattr(refused, "code", "partial_checkpoint"))) from None
+        try:
+            files = tuple(
+                (name, size, _sha256_file(directory / name)) for name, size, _t in snapshot
+            )
+        except OSError:
+            raise _Failed("checkpoint_changed_during_publish") from None
+        if _snapshot(directory) != snapshot:
+            raise _Failed("checkpoint_changed_during_publish")
+        entry = self._entry_for(step, files)
+        prefix = checkpoint_prefix(self._org, self._job, self._generation, self._attempt, step)
+        try:
+            published = ac.publish_checkpoint(
+                store=self._store,
+                prefix=prefix,
+                run_id=str(self._job),
+                step=step,
+                epoch=self._epoch,
+                shards=_Shards(directory, files, self._cap),
+                signing_key=self._key,
+                generation=self._generation,
+                checkpoint=entry,
+            )
+        except ac.CheckpointPublishError as refused:
+            raise _Failed(refused.code) from None
+        except CheckpointStoreError as refused:
+            raise _Failed(refused.code) from None
+        if _snapshot(directory) != snapshot:
+            # rotated or rewritten while it was uploaded: the objects stay as unreferenced
+            # leftovers, the pointer never names them
+            raise _Failed("checkpoint_changed_during_publish")
+        if not self._lease_alive():
+            raise _Failed("lease_lost")
+        try:
+            self._pointer.advance(
+                generation=self._generation,
+                step=step,
+                manifest_prefix=prefix,
+                manifest_sha256=published.manifest_sha256,
+                previous_manifest_sha256=self._previous,
+            )
+        except PointerRefused as refused:
+            raise _Failed(refused.code) from None
+        except Exception:  # noqa: BLE001 -- an unreachable database advances nothing
+            raise _Failed("pointer_unavailable") from None
+        self._previous = published.manifest_sha256
+        self.last_step = step
+        self.published += 1
+
+    # -- while the run runs ----------------------------------------------------------------------
+    @contextlib.contextmanager
+    def watching(self) -> Iterator[CheckpointPublisher]:
+        """Polls in a thread while the block runs (the trainer), then once more after it."""
+        stop = threading.Event()
+        context = contextvars.copy_context()
+
+        def loop() -> None:
+            # Only the run's own thread beats: a check child started here is recorded for the
+            # lease (the trainer-record hook is inherited) but never beats itself.
+            from workers.training.worker_heartbeat import RUN_HEARTBEAT
+
+            RUN_HEARTBEAT.set(None)
+            while not stop.wait(self._poll):
+                self.poll()
+
+        thread = threading.Thread(
+            target=lambda: context.run(loop), name="checkpoint-publisher", daemon=True
+        )
+        thread.start()
+        try:
+            yield self
+        finally:
+            stop.set()
+            thread.join(JOIN_SECONDS)
+            if thread.is_alive():
+                self._fail("checkpoint_publisher_stuck")
+            else:
+                # the trainer has exited: what it wrote last is stable now
+                self.poll()
+                self.poll()
+
+    def outcome(self) -> CheckpointsOutcome:
+        with self._lock:
+            if self.failure is None:
+                status = "PUBLISHED" if self.published else "NONE"
+            else:
+                status = "PARTIAL" if self.published else "FAILED"
+            return CheckpointsOutcome(
+                status=status,
+                last_step=self.last_step,
+                code=self.failure,
+                published=self.published,
+            )

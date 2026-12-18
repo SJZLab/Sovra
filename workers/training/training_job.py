@@ -71,6 +71,7 @@ The BYOC Job that would invoke this command is FTF-0804 / FTF-0801.
 from __future__ import annotations
 
 import dataclasses
+import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
@@ -80,6 +81,7 @@ from types import MappingProxyType
 from typing import Any, Final, Protocol
 
 from workers.training import worker_heartbeat as wh
+from workers.training.adapters.axolotl_adapter.checkpoint_manifest import checkpoint_entry
 from workers.training.adapters.axolotl_adapter.config_compiler import (
     AxolotlConfigError,
     CompiledJob,
@@ -89,11 +91,13 @@ from workers.training.adapters.axolotl_adapter.supervisor import (
     AxolotlRunError,
     EngineRunReceipt,
     QualifiedGpu,
+    checkpoint_content_check,
     published_state,
     require_compiled_base,
     resume_axolotl_run,
     supervise_axolotl_run,
 )
+from workers.training.checkpoint_publisher import CheckpointsUnconfigured
 from workers.training.nvidia_environment_validation import SupportedNvidiaProfile
 from workers.training.qlora_eligibility import QloraIneligible, judge_launch_gate
 from workers.training.run_metrics_ingest import CPU_DEVICE_INDEX as CPU_DEVICE_INDEX
@@ -147,6 +151,10 @@ class JobOutcome:
     # `status`, `code` or `receipt`.
     metrics: Mapping[str, Any] | None = None
     version: Mapping[str, Any] | None = None
+    # FTF-0712-P3: what became of the run's in-run checkpoint publications (PUBLISHED / PARTIAL /
+    # FAILED / NONE, the last step the pointer names, the first failure's code). It never changes
+    # `status`, `code` or `receipt`.
+    checkpoints: Mapping[str, Any] | None = None
 
     @property
     def ok(self) -> bool:
@@ -353,6 +361,7 @@ def run_compiled_job(
     profiles: Callable[[], HardwareProfiles | None],
     interpreter: str,
     packager: JobPackager | PackagerUnconfigured,
+    checkpoints: Any,
 ) -> JobOutcome:
     """Runs one compiled job under its lease; see the module docstring. Every refusal that needs
     no lease (the device, the inputs and their owner, CPU eligibility) comes first, then the
@@ -392,6 +401,10 @@ def run_compiled_job(
         return _blocked("heartbeat_store_not_configured")
     if isinstance(packager, PackagerUnconfigured):
         return _blocked("adapter_package_storage_unconfigured", packager.reason)
+    # FTF-0712-P3: every checkpoint the run writes is published to private storage and the
+    # pointer; a run that cannot publish never starts.
+    if isinstance(checkpoints, CheckpointsUnconfigured):
+        return _blocked("checkpoint_storage_unconfigured", checkpoints.reason)
     facts = _lease_facts(request, store)
     if isinstance(facts, JobOutcome):
         return facts
@@ -454,6 +467,22 @@ def run_compiled_job(
         output_directory=request.job_directory / "output",
         poll_seconds=float(store.settings.interval_seconds),
     )
+    # FTF-0712-P3: the in-run publisher, for the same generation and attempt as the metrics.
+    publisher = checkpoints.publisher(
+        organization_id=request.organization_id,
+        project_id=uuid.UUID(request.project_id),
+        job_id=uuid.UUID(request.job_id),
+        lease_id=uuid.UUID(request.lease_id),
+        holder_ref=facts.holder_ref,
+        fencing_epoch=facts.fencing_epoch,
+        generation=ingest.publication_generation,
+        attempt_id=ingest.attempt_id,
+        output_directory=request.job_directory / "output",
+        entry_for=lambda step, files: checkpoint_entry(step, files, compiled.config),
+        content_check=checkpoint_content_check(request.job_directory, interpreter=interpreter),
+        lease_alive=lambda: time.monotonic() < beater.deadline(),
+        poll_seconds=float(store.settings.interval_seconds),
+    )
     try:
         # FTF-0802-F1: every supervised child's process group is recorded for the lease (holder,
         # fencing epoch) before it may start, so a reap can find, kill and verify an orphan.
@@ -463,7 +492,7 @@ def run_compiled_job(
             fencing_epoch=facts.fencing_epoch,
         )
         with wh.beating(beater, record_trainer=record):
-            with ingest.watching():
+            with ingest.watching(), publisher.watching():
                 if state is None:
                     receipt = supervise_axolotl_run(
                         compiled,
@@ -492,12 +521,21 @@ def run_compiled_job(
     except (AxolotlRunError, AxolotlConfigError) as failed:
         status = "BLOCKED" if failed.state == "blocked" else "FAILED"
         return JobOutcome(
-            status=status, code=failed.code, reason=failed.reason, metrics=ingest.partial()
+            status=status,
+            code=failed.code,
+            reason=failed.reason,
+            metrics=ingest.partial(),
+            checkpoints=publisher.outcome().to_dict(),
         )
     # FTF-0711-P2 then FTF-0715-P3: the metrics end while the lease still beats (they never
     # change the status), then the adapter package; a refused package is FAILED and still
     # reports the metrics written.
-    completed = JobOutcome(status="COMPLETED", receipt=_receipt(receipt), metrics=metrics)
+    completed = JobOutcome(
+        status="COMPLETED",
+        receipt=_receipt(receipt),
+        metrics=metrics,
+        checkpoints=publisher.outcome().to_dict(),
+    )
     return _packaged(completed, beater, packager, job, request)
 
 
@@ -529,11 +567,14 @@ def _packaged(
             code="lease_lost",
             reason="lease_unconfirmed_before_packaging",
             metrics=published.metrics,
+            checkpoints=published.checkpoints,
         )
     try:
         version = packager.package(job, request)
     except PackagingRefused as refused:
-        return _validation_failed(refused, published.metrics)
+        return dataclasses.replace(
+            _validation_failed(refused, published.metrics), checkpoints=published.checkpoints
+        )
     return dataclasses.replace(published, version=dict(version))
 
 

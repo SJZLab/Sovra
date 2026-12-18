@@ -143,6 +143,7 @@ __all__ = [
     "check_quantization_facts",
     "qualified_headroom_bytes",
     "PreflightMemory",
+    "checkpoint_content_check",
     "child_environment",
     "published_state",
     "require_compiled_base",
@@ -1143,6 +1144,37 @@ def _check_checkpoints(
         raise _content_refused(code, "no_verdict")
     for step, path in checkpoints:
         check_checkpoint_facts(verdicts.get(str(path)), step, code=code)
+
+
+def checkpoint_content_check(
+    job_directory: Path, *, interpreter: str
+) -> Callable[[int, Path], None]:
+    """FTF-0712-P3: the same `checkpoint_check.py` judge for ONE checkpoint while the run runs, for
+    the in-run publisher: its own run directory (`<job>/publish`, so its report never mixes with the
+    supervisor's), no GPU, bounded by `CHECKPOINT_CHECK_SECONDS`; a refusal is
+    `partial_checkpoint`. Under a lease its child is recorded like every other supervised child."""
+    run_directory = job_directory / "publish"
+
+    def check(step: int, checkpoint: Path) -> None:
+        for sub in ("cwd", "home"):
+            (run_directory / sub).mkdir(mode=0o700, parents=True, exist_ok=True)
+        temporary = Path(tempfile.mkdtemp(prefix="sovra-pub-"))
+        try:
+            environment = child_environment(
+                run_directory, interpreter=interpreter, gpu_indices=(), temporary=temporary
+            )
+            _check_checkpoints(
+                deadline=time.monotonic() + CHECKPOINT_CHECK_SECONDS,
+                interpreter=interpreter,
+                checkpoints=[(step, checkpoint)],
+                environment=environment,
+                run_directory=run_directory,
+                code="partial_checkpoint",
+            )
+        finally:
+            shutil.rmtree(temporary, ignore_errors=True)
+
+    return check
 
 
 def trusted_resume_checkpoint(

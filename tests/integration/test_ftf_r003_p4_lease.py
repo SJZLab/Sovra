@@ -59,6 +59,9 @@ p2 = _load("ftf0803p2_real_for_r003p4", "tests/integration/test_ftf_0803_p2_devi
 
 from sqlalchemy import create_engine  # noqa: E402
 from sqlalchemy.orm import Session, sessionmaker  # noqa: E402
+
+sys.path.insert(0, str(ROOT / "tests" / "tasks"))
+from ftf_checkpoint_doubles import RecordingCheckpoints  # noqa: E402  (FTF-0712-P3)
 from workers.training import __main__ as cli_module  # noqa: E402
 from workers.training import auto_input_recording as recording  # noqa: E402
 from workers.training import local_nvidia_provider as lp  # noqa: E402
@@ -270,14 +273,24 @@ def main() -> None:
 
     def cli(*argv: str) -> tuple[int, dict[str, Any]]:
         out, err = io.StringIO(), io.StringIO()
-        saved = cli_module.BYOC_IDENTITY_KEY, cli_module.ADAPTER_PACKAGER
+        saved = (
+            cli_module.BYOC_IDENTITY_KEY,
+            cli_module.ADAPTER_PACKAGER,
+            cli_module.CHECKPOINT_PUBLISHING,
+        )
         cli_module.BYOC_IDENTITY_KEY = lambda environ: server_key  # the secret manager, swapped
         cli_module.ADAPTER_PACKAGER = lambda environ: RecordingPackager()
+        # FTF-0712-P3: the run's checkpoint publishing (its real-storage proof is FTF-0712-P3's)
+        cli_module.CHECKPOINT_PUBLISHING = lambda environ: RecordingCheckpoints()
         try:
             with redirect_stdout(out), redirect_stderr(err):
                 rc = cli_module.main(list(argv), cli_env, host=cast(Any, SimulatedGpuHost()))
         finally:
-            cli_module.BYOC_IDENTITY_KEY, cli_module.ADAPTER_PACKAGER = saved
+            (
+                cli_module.BYOC_IDENTITY_KEY,
+                cli_module.ADAPTER_PACKAGER,
+                cli_module.CHECKPOINT_PUBLISHING,
+            ) = saved
         try:
             return rc, json.loads(out.getvalue())
         except ValueError:

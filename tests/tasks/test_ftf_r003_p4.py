@@ -64,6 +64,9 @@ from workers.training import worker_heartbeat as wh  # noqa: E402
 from workers.training.adapters.axolotl_adapter import config_compiler as cc  # noqa: E402
 from workers.training.adapters.axolotl_adapter import supervisor as sv  # noqa: E402
 
+sys.path.insert(0, str(ROOT / "tests" / "tasks"))
+from ftf_checkpoint_doubles import RecordingCheckpoints  # noqa: E402  (FTF-0712-P3)
+
 CID = "FTF-R003-P4"
 FAILURES: list[str] = []
 KEY = b"k" * 48
@@ -238,6 +241,8 @@ def run_command(
         "TRAINING_INTERPRETER": lambda: interpreter,
         # FTF-0715-P3: the run's adapter packager; the package itself is FTF-0715-P3's proof.
         "ADAPTER_PACKAGER": lambda environ: RecordingPackager(),
+        # FTF-0712-P3: the run's checkpoint publishing; its storage proof is FTF-0712-P3's.
+        "CHECKPOINT_PUBLISHING": lambda environ: RecordingCheckpoints(),
     }
     saved = {name: getattr(cli, name) for name in patches}
     out, err = io.StringIO(), io.StringIO()
@@ -875,6 +880,7 @@ def edges_suite() -> None:
             profiles=lambda: None,
             interpreter="/nonexistent",
             packager=RecordingPackager(),
+            checkpoints=RecordingCheckpoints(),
         )
 
     for device in ("CPU", "cuda ", "tpu", ""):
@@ -894,6 +900,7 @@ def edges_suite() -> None:
                 server_key=KEY, store=ready, leased_device_uuid=lambda: None,
                 profiles=lambda: None, interpreter="/nonexistent",
                 packager=RecordingPackager(),
+                checkpoints=RecordingCheckpoints(),
             )  # fmt: skip
         check(
             f"a run refusal of state {state!r} is {status} with its code and reason",

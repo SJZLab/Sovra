@@ -2126,6 +2126,18 @@ def _adapter_packager(environ: Mapping[str, str]) -> Any:
 ADAPTER_PACKAGER: Callable[[Mapping[str, str]], Any] = _adapter_packager
 
 
+def _checkpoint_publishing(environ: Mapping[str, str]) -> Any:
+    """FTF-0712-P3: the run's checkpoint store, signing key and pointer, or why it has none."""
+    _api_on_path()
+    from workers.training.checkpoint_publishing import publishing_from_environment
+
+    return publishing_from_environment(environ, request_id=f"training-job-run-{uuid.uuid4()}")
+
+
+# The checkpoint store and pointer; the task test swaps it for a double.
+CHECKPOINT_PUBLISHING: Callable[[Mapping[str, str]], Any] = _checkpoint_publishing
+
+
 def _materialise_binding(environ: Mapping[str, str]) -> Any:
     """FTF-0716: (session factory, package storage) for `training-job materialise`, or why there
     is none (the package storage settings and key of `training-job run`, the app-role database)."""
@@ -2330,6 +2342,7 @@ def _training_job_run(
         profiles=lambda: HARDWARE_PROFILES(environ, org),
         interpreter=TRAINING_INTERPRETER(),
         packager=ADAPTER_PACKAGER(environ),
+        checkpoints=CHECKPOINT_PUBLISHING(environ),
     )
     print(json.dumps(outcome.to_dict(), sort_keys=True))
     return EXIT_SUPPORTED if outcome.ok else EXIT_BLOCKED

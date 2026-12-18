@@ -28,6 +28,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import ftf_r003_fixture as fix
+from ftf_checkpoint_doubles import RecordingCheckpoints  # FTF-0712-P3
 from packages.component_contracts.lease_heartbeat import verify_heartbeat
 from workers.training import __main__ as cli
 from workers.training import training_job_prepare as tp
@@ -264,6 +265,8 @@ def _seams(
         "LEASE_STORE": lambda environ, org: lease_rows,
         "HARDWARE_PROFILES": lambda environ, org: profiles,
         "ADAPTER_PACKAGER": lambda environ: chosen,
+        # FTF-0712-P3: the run's checkpoint publishing (its real-storage proof is FTF-0712-P3's)
+        "CHECKPOINT_PUBLISHING": lambda environ: RecordingCheckpoints(),
     }
 
 

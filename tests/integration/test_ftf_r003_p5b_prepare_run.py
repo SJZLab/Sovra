@@ -82,6 +82,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(API_ROOT))
 sys.path.insert(0, str(ROOT / "tests" / "tasks"))
 sys.path.insert(0, str(ROOT / "tests" / "integration"))
+from ftf_checkpoint_doubles import RecordingCheckpoints  # noqa: E402  (FTF-0712-P3)
 
 
 def _load(name: str, rel: str) -> Any:
@@ -551,6 +552,8 @@ class Live:
             patches["JOB_SOURCE"] = self._job_source
         if not self.real_packager:
             patches["ADAPTER_PACKAGER"] = lambda environ: _RecordingPackager(self.packaged)
+        # FTF-0712-P3: the run's checkpoint publishing (its real-storage proof is FTF-0712-P3's)
+        patches["CHECKPOINT_PUBLISHING"] = lambda environ: RecordingCheckpoints()
         saved = {name: getattr(cli, name) for name in patches}
         saved_boundary = os.environ.get(pb.BOUNDARY_ENV_VAR)
         out, err = io.StringIO(), io.StringIO()
