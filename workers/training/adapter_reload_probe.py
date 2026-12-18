@@ -62,6 +62,13 @@ from app.artifacts.adapter_package_identity import materialised_location
 from app.artifacts.artifact_crud import ActorInfo, ArtifactNotFoundError, get_artifact
 from app.auth.audit_event_writer import write_audit_event
 from app.db.tenant_context import TenantContext, tenant_scoped_session_for
+from app.model_versions.adapter_reload_record import (
+    SMOKE_FAILED,
+    SMOKE_PASSED,
+    AdapterReloadRecordError,
+    add_reload_record,
+    latest_reload_record,
+)
 from app.model_versions.model_version_crud import ModelVersionNotFoundError, get_model_version
 from workers.deploy.adapters.vllm_adapter.lora_loading import PARITY_DECODING, PARITY_PROMPT
 from workers.training import artifact_reload_inference as ari
@@ -79,6 +86,7 @@ __all__ = [
     "ReloadProbeError",
     "probe_reload",
     "probe_reload_version",
+    "reload_status_version",
 ]
 
 RELOAD_PROBE_ERROR_CODES: Final = (
@@ -346,8 +354,13 @@ def _audit(
     action: str,
     version_id: uuid.UUID,
     details: dict[str, object],
+    record: dict[str, Any] | None = None,
 ) -> None:
+    """The audit event, and (FTF-0716-P4) the reload record when the probe ran, in ONE transaction:
+    neither is written without the other."""
     with tenant_scoped_session_for(session_factory, context) as session:
+        if record is not None:
+            add_reload_record(session, context, **record)
         write_audit_event(
             session,
             organization_id=context.organization_id,
@@ -374,6 +387,8 @@ def probe_reload_version(
 ) -> ReloadProbe:
     """See the module docstring."""
     context = TenantContext(organization_id=organization_id)
+    copies: _Copies | None = None
+    ran = False
     try:
         if not serving_roots or not all(root.is_absolute() for root in serving_roots):
             raise ReloadProbeError("serving_root_invalid", "serving_roots_must_be_absolute")
@@ -384,6 +399,7 @@ def probe_reload_version(
         base_directory = _real_directory(copies.base_root, copies.base_location)
         if base_directory is None:
             raise ReloadProbeError("base_not_servable", "base_is_not_a_directory_in_its_root")
+        ran = True
         answers = run(
             base_directory=base_directory,
             adapter_directory=adapter_directory,
@@ -395,6 +411,12 @@ def probe_reload_version(
         if not _verified(copies.base_root, copies.base_location, copies.base_digest):
             raise ReloadProbeError("base_not_servable", "base_changed_during_the_reload")
     except ReloadProbeError as refused:
+        # a probe that ran and failed is recorded (smoke_failed): a newer failure supersedes an
+        # older pass; a refusal before the child ran has no binding to record
+        failed = None
+        if ran and copies is not None:
+            failed = _record_of(project_id, model_version_id, copies, actor, SMOKE_FAILED)
+            failed["failure_code"] = refused.code
         with contextlib.suppress(SQLAlchemyError):
             _audit(
                 session_factory,
@@ -407,6 +429,7 @@ def probe_reload_version(
                     "failure_code": refused.code,
                     "serving_profile": SERVING_PROFILE,
                 },
+                record=failed,
             )
         raise
     probe = ReloadProbe(
@@ -427,6 +450,13 @@ def probe_reload_version(
         max_logit_delta=answers.max_logit_delta,
         adapter_tensors=answers.adapter_tensors,
     )
+    passed = _record_of(project_id, model_version_id, copies, actor, SMOKE_PASSED)
+    passed.update(
+        max_logit_delta=probe.max_logit_delta,
+        answer_sha256=probe.answer_sha256,
+        base_answer_sha256=probe.base_answer_sha256,
+        answer_token_ids=list(probe.answer_token_ids),
+    )
     try:
         _audit(
             session_factory,
@@ -445,8 +475,107 @@ def probe_reload_version(
                 "simulated": probe.simulated,
                 "answer_sha256": probe.answer_sha256,
                 "base_answer_sha256": probe.base_answer_sha256,
+                "status": SMOKE_PASSED,
+                "max_logit_delta": probe.max_logit_delta,
             },
+            record=passed,
         )
     except SQLAlchemyError:
         raise ReloadProbeError("registry_unavailable", "audit_event_not_written") from None
     return probe
+
+
+def _record_of(
+    project_id: uuid.UUID,
+    model_version_id: uuid.UUID,
+    copies: _Copies,
+    actor: ActorInfo,
+    status: str,
+) -> dict[str, Any]:
+    """The reload record's fields for this probe's binding (FTF-0716-P4); a failure carries no
+    answers and no change (the child's result was not judged a pass)."""
+    return {
+        "project_id": project_id,
+        "model_version_id": model_version_id,
+        "base_model_version_id": copies.base_version_id,
+        "adapter_weights_digest": copies.adapter_digest,
+        "base_weights_digest": copies.base_digest,
+        "probe_prompt_sha256": PROBE_PROMPT_SHA256,
+        "decoding_sha256": DECODING_SHA256,
+        "serving_profile": SERVING_PROFILE,
+        "simulated": False,
+        "status": status,
+        "failure_code": None,
+        "max_logit_delta": None,
+        "answer_sha256": None,
+        "base_answer_sha256": None,
+        "answer_token_ids": None,
+        "created_by": actor.actor_id,
+    }
+
+
+@dataclass(frozen=True)
+class ReloadStatus:
+    """What the newest reload record of a version's binding says (FTF-0716-P4)."""
+
+    model_version_id: uuid.UUID
+    serving_profile: str
+    status: str
+    max_logit_delta: float | None
+    answer_sha256: str | None
+    simulated: bool
+    record_id: uuid.UUID
+
+
+def reload_status_version(
+    session_factory: Any,
+    *,
+    organization_id: uuid.UUID,
+    project_id: uuid.UUID,
+    model_version_id: uuid.UUID,
+    serving_profile: str = SERVING_PROFILE,
+) -> ReloadStatus:
+    """`training-job reload-status`: the decision of the NEWEST record of the version's binding
+    (its registered base's digest, the serving probe's prompt and decoding, the profile), read as
+    the restricted app role under row-level security. A version that is not a factory adapter with
+    a recorded base is `not_a_factory_adapter`; no record, a newest record that failed, or a
+    simulated one are the reader's own codes (`app.model_versions.adapter_reload_record`)."""
+    context = TenantContext(organization_id=organization_id)
+    refused = ReloadProbeError("not_a_factory_adapter", "no_factory_adapter_package_version")
+    try:
+        with tenant_scoped_session_for(session_factory, context) as session:
+            try:
+                adapter = get_model_version(session, context, project_id, model_version_id)
+                if not adapter.adapter_only or adapter.parent_model_version_id is None:
+                    raise refused
+                base = get_model_version(
+                    session, context, project_id, adapter.parent_model_version_id
+                )
+            except ModelVersionNotFoundError:
+                raise refused from None
+            if type(base.weights_digest) is not str:
+                raise refused
+            try:
+                newest = latest_reload_record(
+                    session,
+                    context,
+                    project_id,
+                    model_version_id,
+                    serving_profile=serving_profile,
+                    probe_prompt_sha256=PROBE_PROMPT_SHA256,
+                    decoding_sha256=DECODING_SHA256,
+                    base_weights_digest=base.weights_digest,
+                )
+            except AdapterReloadRecordError as unread:
+                raise ReloadProbeError(unread.code, "newest_record_of_the_binding") from None
+            return ReloadStatus(
+                model_version_id=model_version_id,
+                serving_profile=newest.serving_profile,
+                status=newest.status,
+                max_logit_delta=newest.max_logit_delta,
+                answer_sha256=newest.answer_sha256,
+                simulated=newest.simulated,
+                record_id=newest.id,
+            )
+    except SQLAlchemyError:
+        raise ReloadProbeError("registry_unavailable", "registry_read_failed") from None

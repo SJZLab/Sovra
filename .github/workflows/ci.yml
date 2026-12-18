@@ -4474,6 +4474,8 @@ jobs:
         run: uv run --no-sync python3 tests/tasks/test_ftf_0716_p1.py
       - name: Prove the final adapter reloaded on CPU over its verified base, changing the model (FTF-0716-P2)
         run: uv run --no-sync python3 tests/tasks/test_ftf_0716_p2.py
+      - name: Reload records, writer and reader (FTF-0716-P4)
+        run: uv run --no-sync python3 tests/tasks/test_ftf_0716_p4.py
       - name: Prove training-job run (inputs digest, lease refusals, resume, idempotence, lost lease) (FTF-R003-P4)
         run: uv run --no-sync python3 tests/tasks/test_ftf_r003_p4.py
       - name: Prove the real CPU run, resume and re-run started by training-job run (FTF-R003-P4)
@@ -6579,6 +6581,8 @@ jobs:
         run: uv run --no-sync python3 tests/integration/test_ftf_0716_p1_materialise.py
       - name: Prove a trained adapter reloaded for inference through training-job reload-probe on SeaweedFS and PostgreSQL (FTF-0716-P2)
         run: uv run --no-sync python3 tests/integration/test_ftf_0716_p2_reload.py
+      - name: Append-only reload records on Postgres (FTF-0716-P4)
+        run: uv run --no-sync python3 tests/integration/test_ftf_0716_p4_records.py
 
   model-import-validation-integration:
     # FTF-H010-P2: real Postgres + a real local TLS gateway for the import-validation activity
