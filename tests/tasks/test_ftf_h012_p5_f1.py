@@ -776,7 +776,7 @@ def outage_problems() -> list[str]:
         # constraint propagates as itself (the update's database work replaced by its refusal)
         from types import SimpleNamespace
 
-        for constraint, expected in (
+        for constraint, wanted in (
             ("uq_dataset_source_connections_project_id_display_name", "409 display_name_taken"),
             ("ck_dataset_source_connections_security_classification", "IntegrityError"),
         ):
@@ -802,15 +802,15 @@ def outage_problems() -> list[str]:
                     f"{uuid.uuid4()}",
                     json={"display_name": "taken"},
                 )
-                got = f"{reply.status_code} {reply.json().get('detail')}"
+                renamed = f"{reply.status_code} {reply.json().get('detail')}"
             except IntegrityError:
-                got = "IntegrityError"
+                renamed = "IntegrityError"
             except Exception as exc:  # noqa: BLE001 -- any other error is the finding
-                got = type(exc).__name__
+                renamed = type(exc).__name__
             finally:
                 restore()
-            if got != expected:
-                found.append(f"a rename refused by {constraint}: {got}, not {expected}")
+            if renamed != wanted:
+                found.append(f"a rename refused by {constraint}: {renamed}, not {wanted}")
         # ...and every other answer of the edit route, so the handler is pinned whole
         from app.auth.tenant_isolation_query_guards import TenantContextError
 
@@ -822,7 +822,7 @@ def outage_problems() -> list[str]:
 
             return edit
 
-        for label, outcome, expected in (
+        for label, outcome, want in (
             ("an edit applied", "edited-row", (200, {"row": "edited-row"})),
             (
                 "an unknown source",
@@ -861,14 +861,14 @@ def outage_problems() -> list[str]:
                     json={"display_name": "x"},
                 )
                 try:
-                    got = (reply.status_code, reply.json())
+                    answered = (reply.status_code, reply.json())
                 except ValueError:
-                    got = (reply.status_code, None)
+                    answered = (reply.status_code, None)
             finally:
                 for undo in restores_edit:
                     undo()
-            if got != expected:
-                found.append(f"edit, {label}: {got}, not {expected}")
+            if answered != want:
+                found.append(f"edit, {label}: {answered}, not {want}")
         # the same create with the backend up: stored and inserted with the request's own values
         backend = _Backend(_kv())
         sessions.append(_Session())
