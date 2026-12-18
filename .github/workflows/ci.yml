@@ -4476,7 +4476,7 @@ jobs:
         run: uv run --no-sync python3 tests/tasks/test_ftf_0716_p2.py
       - name: Prove training-job run (inputs digest, lease refusals, resume, idempotence, lost lease) (FTF-R003-P4)
         run: uv run --no-sync python3 tests/tasks/test_ftf_r003_p4.py
-      - name: Prove the in-run checkpoint publisher, the v2 manifest and the pointer (FTF-0712-P3)
+      - name: FTF-0712-P3 publisher
         run: uv run --no-sync python3 tests/tasks/test_ftf_0712_p3_publish.py
       - name: Prove the real CPU run, resume and re-run started by training-job run (FTF-R003-P4)
         run: uv run --no-sync python3 tests/integration/test_ftf_r003_p4_real_run.py
@@ -6555,7 +6555,7 @@ jobs:
         run: uv run --no-sync python3 tests/tasks/test_ftf_r003_p5c.py
       - name: Prove prepare then run on PostgreSQL, the object store and the real Axolotl (FTF-R003-P5b)
         run: uv run --no-sync python3 tests/integration/test_ftf_r003_p5b_prepare_run.py --object-store seaweedfs
-      - name: Prove the in-run checkpoint publisher on the real pointer and the live object store (FTF-0712-P3)
+      - name: FTF-0712-P3 publisher, real stores
         run: uv run --no-sync python3 tests/integration/test_ftf_0712_p3_publish.py --object-store seaweedfs
       - name: Prove the run receipt carries the checkpoint manifest and base hashes (FTF-0713-P2)
         run: uv run --no-sync python3 tests/tasks/test_ftf_0713_p2.py
