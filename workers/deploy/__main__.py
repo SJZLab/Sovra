@@ -192,6 +192,18 @@ def _parser() -> argparse.ArgumentParser:
         sub.add_argument("--deployment-id", required=True)
     register.add_argument("--connection-id", required=True)
     register.add_argument("--alias", required=True)
+    # FTF-1008-P2: stage a registered deployment as a candidate (never production adoption)
+    stage = serving.add_parser("stage")
+    stage.set_defaults(starting=False, act=None, staging=True, unstaging=False)
+    stage.add_argument("--organization-id", required=True)
+    stage.add_argument("--project-id", required=True)
+    stage.add_argument("--deployment-id", required=True)
+    stage.add_argument("--binding-id", required=True)
+    unstage = serving.add_parser("unstage")
+    unstage.set_defaults(starting=False, act=None, staging=True, unstaging=True)
+    unstage.add_argument("--organization-id", required=True)
+    unstage.add_argument("--project-id", required=True)
+    unstage.add_argument("--staging-id", required=True)
     pod = serving.add_parser("pod")  # FTF-1003-P4: inside the BYOC serving Job's container
     pod.set_defaults(starting=False, act=None)
     pod.add_argument("--plan-part", action="append", required=True)
@@ -524,6 +536,102 @@ def _gateway_command(
     return EXIT_OK if all(o.ok for o in outcomes) else EXIT_BLOCKED
 
 
+def _approved_roots(environ: Mapping[str, str]) -> tuple[Path, ...]:
+    """The serving approved roots when configured (absolute paths only), for an adapter's gate."""
+    raw = environ.get("SOVRA_SERVING_APPROVED_ROOTS", "")
+    roots = tuple(Path(p) for p in raw.split(os.pathsep) if p)
+    return roots if all(root.is_absolute() for root in roots) else ()
+
+
+def _staging_command(
+    args: argparse.Namespace,
+    environ: Mapping[str, str],
+    organization_id: uuid.UUID,
+    project_id: uuid.UUID,
+    options: Mapping[str, Any],
+) -> int:
+    """`serving stage` / `serving unstage` (FTF-1008-P2): one JSON answer, never a key."""
+    import secrets as _secrets
+
+    from packages.litellm_client.gateway_model_registration import gateway_http
+    from packages.litellm_client.litellm_registration_capability_detection import (
+        default_capability_detection_policy,
+    )
+
+    from app.litellm.connection_crud import ConnectionNotFoundError
+    from app.serving.deployment_staging_store import DeploymentStagingError
+    from app.serving.serving_deployment_store import ServingDeploymentError
+    from workers.deploy import staging_deployment
+    from workers.deploy.adapters.vllm_adapter.tool_call_compatibility_validation import (
+        ToolCallCompatibility,
+    )
+    from workers.deploy.gateway_registration import served_model_name
+
+    store = options.get("staging_store")
+    if store is None:
+        from workers.deploy.staging_deployment_binding import SqlStagingStore
+
+        store = SqlStagingStore.from_environment(
+            environ,
+            organization_id,
+            request_id=f"staging-{uuid.uuid4()}",
+            approved_roots=_approved_roots(environ),
+        )
+    policy = options.get("policy") or default_capability_detection_policy(
+        name="litellm-model-registration"
+    )
+    http = gateway_http(policy)
+
+    def gateway_chat(base_url: str, model: str, api_key: str, nonce: str) -> Any:
+        from workers.deploy.staging_deployment_binding import gateway_http_with_headers
+
+        return staging_deployment.gateway_chat(
+            gateway_http_with_headers(policy), base_url, model, api_key, nonce
+        )
+
+    def gateway_route(base_url: str, model: str, management_key: str) -> Any:
+        from workers.deploy.staging_deployment_binding import gateway_http_with_headers
+
+        return staging_deployment.gateway_route(
+            gateway_http_with_headers(policy), base_url, model, management_key
+        )
+
+    def gateway_probe(base_url: str, model: str, management_key: str) -> Any:
+        return ToolCallCompatibility(http=http).check_gateway(
+            base_url=base_url, model=model, api_key=management_key
+        )
+
+    # a proof's harness may stand in for the secret backend or the gateway calls (never the
+    # command line or the environment)
+    resolve = options.get("resolve") or OpenBaoSecretSource(environ).resolve
+    try:
+        if args.unstaging:
+            outcome = staging_deployment.unstage(
+                store=store, project_id=project_id, staging_id=_uuid(args.staging_id)
+            )
+        else:
+            outcome = staging_deployment.stage_candidate(
+                store=store,
+                resolve=resolve,
+                engine_models=options.get("engine_models", served_model_name),
+                gateway_chat=options.get("gateway_chat", gateway_chat),
+                gateway_route=options.get("gateway_route", gateway_route),
+                gateway_probe=options.get("gateway_probe", gateway_probe),
+                project_id=project_id,
+                deployment_id=_uuid(args.deployment_id),
+                binding_id=_uuid(args.binding_id),
+                nonce=_secrets.token_hex(16),
+            )
+    except (ServingDeploymentError, DeploymentStagingError) as exc:
+        _print({"status": "BLOCKED", "code": str(exc)})
+        return EXIT_BLOCKED
+    except ConnectionNotFoundError:
+        _print({"status": "BLOCKED", "code": "connection_not_found"})
+        return EXIT_BLOCKED
+    _print(outcome.to_dict())
+    return EXIT_OK if outcome.ok else EXIT_BLOCKED
+
+
 def _closed_by_stop(result: Any) -> bool:
     """A stop that left the deployment terminated -- whatever closed it (a clean stop, or a
     controller found gone): it serves nothing now, so its gateway bindings go."""
@@ -649,6 +757,8 @@ def _main(
                 return EXIT_BLOCKED
         if vars(args).get("gateway"):
             return _gateway_command(args, environ, organization_id, project_id, gateway_options)
+        if vars(args).get("staging"):
+            return _staging_command(args, environ, organization_id, project_id, gateway_options)
         if environ.get("SOVRA_SERVING_PROVIDER", "local_nvidia") == "byoc_kubernetes":
             return _byoc(args, environ, organization_id, project_id, store, controller_options)
         settings = ServingSettings.from_environment(environ)
