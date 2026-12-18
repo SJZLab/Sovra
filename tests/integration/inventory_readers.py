@@ -19,6 +19,7 @@ import ast
 import functools
 import json
 from typing import Any
+from urllib.parse import urlsplit
 
 PLACEMENT = "tests/integration/test_internal_placement.py"
 PRODUCTION = "tests/integration/test_internal_production.py"
@@ -234,14 +235,22 @@ def license_findings(
                 )
             if spdx == "proprietary":
                 continue
-            if not (spdx and version and source.startswith("https://") and version in source):
+            segments = urlsplit(source).path.split("/")
+            if not (
+                spdx
+                and version
+                and source.startswith("https://")
+                and any(version in g for g in segments)
+            ):
                 found.append(f"{tag}: {name} has no licence file at its pinned version {version!r}")
                 continue
             pin, where = node.get("pin", ""), node.get("pinned_in", "")
             lines = pin_texts.get(where, "").splitlines()
             if group == "images":
                 lines = [ln for ln in lines if f"{name}@sha256:" in ln]
-            if not pin or version not in pin or not any(pin in ln for ln in lines):
+            # an image: every line that pins it carries the pin; a build file: some line does
+            held = all if group == "images" else any
+            if not pin or version not in pin or not lines or not held(pin in ln for ln in lines):
                 found.append(f"{tag}: {name}: {where} no longer pins {pin!r}")
     for label, inv in sorted(inventories.items()):
         for entry in inv.get("entries", []):

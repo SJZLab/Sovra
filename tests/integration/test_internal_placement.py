@@ -2641,6 +2641,24 @@ FAULTS: list[tuple[str, Callable[[Texts], Texts], str]] = [
         "S26",
     ),
     (
+        "one of two python lines is bumped",
+        _re(
+            "compose",
+            r"(seaweedfs-tls:\n(?:.*\n)*?    image: python@sha256:[0-9a-f]+) # 3\.11-slim",
+            r"\1 # 3.13-slim",
+        ),
+        "S26",
+    ),
+    (
+        "a licence source that names the version only in its query",
+        _sub(
+            "third_party_licenses",
+            "https://raw.githubusercontent.com/redis/redis/7.2.13/COPYING",
+            "https://raw.githubusercontent.com/redis/redis/unstable/COPYING?v=7.2.13",
+        ),
+        "S26",
+    ),
+    (
         "the schema no longer pins schema_version",
         _sub("schema", '"schema_version": {"const": 1},', '"schema_version": {"type": "integer"},'),
         "S25",
