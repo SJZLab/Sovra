@@ -82,6 +82,14 @@ from app.datasets.dataset_object_source import DatasetObjectStorage  # noqa: E40
 from app.db.tenant_context import TenantContext  # noqa: E402
 
 CID = "FTF-R006-P2"
+# CI selection (scripts/ci_policy.py reads dotted module names from the files a job runs): the
+# review routes and the Argilla handlers' gate drive the stores this real-server suite proves, so a
+# change to any of them runs it (FTF-LOOP2N-1-F1; the suite was skipped for route-only changes).
+EXERCISES = (
+    "apps.api.app.reviews.review_queue_routes",
+    "apps.api.app.reviews.review_export_routes",
+    "apps.api.app.reviews.argilla_threads",
+)
 FAILURES: list[str] = []
 ISSUER = "https://issuer.example"
 BAO_ADDRESS = "http://127.0.0.1:18502"

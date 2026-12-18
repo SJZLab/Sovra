@@ -8,8 +8,8 @@ async-handler-inventory.md, class `awaits_then_blocks`): mapping `probe`, `works
 reads the body on the loop and then makes ONE call, `await run_in_threadpool(_<name>_off_loop,
 ...)`, whose function holds the rest of the old body unchanged.
 
-S  tests/security/async_handler_check.py on the real app: 151 routes, 131 async handlers (33
-   `awaits_then_blocks`, 0 `awaits_then_net`, 70 `no_await_db`, 0 `no_await_net`, 28
+S  tests/security/async_handler_check.py on the real app: 151 routes, 134 async handlers (33
+   `awaits_then_blocks`, 0 `awaits_then_net`, 70 `no_await_db`, 0 `no_await_net`, 31
    `truly_async` since FTF-LOOP1B2, FTF-LOOP1B3, FTF-LOOP2-B1 and FTF-LOOP2N-1 moved eighteen
    more), no problem; each
    of the nine is `truly_async`, its own body awaits exactly one `run_in_threadpool` call, whose
@@ -102,14 +102,14 @@ def part_s() -> None:
         f"the real app: {walked} routes, {len(found)} async handlers {counts}, problems {problems}",
         walked == 151
         and problems == []
-        and len(found) == len(ahc.ASYNC_HANDLERS) == 131
+        and len(found) == len(ahc.ASYNC_HANDLERS) == 134
         and counts
         == {
             "awaits_then_blocks": 33,
             "awaits_then_net": 0,
             "no_await_db": 70,
             "no_await_net": 0,
-            "truly_async": 28,
+            "truly_async": 31,
         },
     )
     endpoints = {
