@@ -894,8 +894,9 @@ def find_replayable_run(
         and existing.purpose == purpose
         and existing.model_version_id == model_version_id
         and existing.baseline_catalog_entry_id == baseline_catalog_entry_id
-        # F2C-A: present AND equal -- a key the stored run lacks never reads as a stored None
-        and all(key in stored and stored[key] == value for key, value in identity.items())
+        # F2C-A: every (key, value) present AND equal in the stored tuple -- a key the stored run
+        # lacks never reads as a stored None
+        and identity.items() <= stored.items()
         and existing.suite_sha256 == _locked_hash(session, context, project_id, suite_id, purpose)
     )
     if not same:
