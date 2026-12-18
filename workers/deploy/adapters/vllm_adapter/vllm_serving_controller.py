@@ -128,6 +128,7 @@ __all__ = [
     "ServingStatus",
     "engine_environment",
     "readiness_probe",
+    "startup_failure_code",
     "resolve_adapter_versions",
 ]
 
@@ -276,6 +277,14 @@ class EngineProbe(Protocol):
     def probe(
         self, endpoint: str, served_model_name: str, api_key: str, engine: str | None = None
     ) -> ProbeResult: ...
+
+
+def startup_failure_code(probe: EngineProbe) -> str:
+    """FTF-1006-P2b-A2: why a deployment that never got ready ended. The tool-call round trip's
+    own latest code when that probe (`ToolCallReadinessProbe.last_code`, from its closed
+    `READINESS_CODES`) refused one; `startup_timeout` otherwise."""
+    code = getattr(probe, "last_code", None)
+    return code if type(code) is str else "startup_timeout"
 
 
 def readiness_probe(
@@ -1283,7 +1292,9 @@ class ServingController:
             elif not supervision.ever_ready and (
                 self._clock() - started > self._settings.startup_timeout_s
             ):
-                return self._terminate_and_close("startup_timeout")
+                cause = startup_failure_code(probe)
+                self._log("warning", cause, supervision.row.id)
+                return self._terminate_and_close(cause)
             self._stop.wait(self._settings.probe_interval_s)
         return self._terminate_and_close(None)
 

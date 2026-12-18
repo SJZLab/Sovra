@@ -72,6 +72,7 @@ __all__ = [
     "MAX_TOKENS",
     "PROBE_STEPS",
     "PROBE_TAG",
+    "READINESS_CODES",
     "TOOL_ARGUMENTS_SCHEMA",
     "TOOL_NAME",
     "TargetReport",
@@ -138,6 +139,26 @@ class ToolCallReport:
             "serving": self.serving.to_dict(),
             "litellm": self.litellm.to_dict(),
         }
+
+
+# FTF-1006-P2b-A2: every code a failed tool-call round trip reports (`_Refused`), the closed set a
+# deployment that never gets ready may close with instead of `startup_timeout`.
+READINESS_CODES: Final = frozenset(
+    {
+        "target_url_invalid",
+        "tool_arguments_invalid",
+        "tool_call_finish_invalid",
+        "tool_call_in_text",
+        "tool_call_invalid",
+        "tool_call_not_issued",
+        "tool_call_request_failed",
+        "tool_call_response_invalid",
+        "tool_call_truncated",
+        "tool_call_usage_invalid",
+        "tool_name_invalid",
+        "tool_result_not_consumed",
+    }
+)
 
 
 class _Refused(Exception):
@@ -419,7 +440,9 @@ class ToolCallReadinessProbe:
     it reads ready, one tool-call round trip through the same serving address must pass before
     this probe ever reads ready. The configuration is immutable for the process, so a passed
     round trip is not repeated on later rounds; a failed one is retried and the deployment is
-    never ready while it fails (its code is the probe's code)."""
+    never ready while it fails (its code is the probe's code). `last_code` keeps the latest failed
+    round trip's code (one of `READINESS_CODES`, FTF-1006-P2b-A2); a base or adapter result this
+    probe passes through never sets it."""
 
     def __init__(
         self,
@@ -431,6 +454,7 @@ class ToolCallReadinessProbe:
         self._max_tokens = max_output_tokens
         self._check = check if check is not None else ToolCallCompatibility()
         self._passed = False
+        self.last_code: str | None = None
 
     def probe(
         self, endpoint: str, served_model_name: str, api_key: str, engine: str | None = None
@@ -445,6 +469,7 @@ class ToolCallReadinessProbe:
             max_tokens=self._max_tokens,
         )
         if not report.ok:
+            self.last_code = report.code if report.code in READINESS_CODES else None
             return ProbeResult(False, report.code)
         self._passed = True
         return result

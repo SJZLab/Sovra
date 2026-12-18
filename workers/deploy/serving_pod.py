@@ -58,6 +58,7 @@ from workers.deploy.adapters.vllm_adapter.vllm_serving_controller import (
     process_start_time,
     readiness_probe,
     readiness_window_s,
+    startup_failure_code,
     stop_process_group,
 )
 
@@ -491,6 +492,7 @@ def _supervise(
         else:
             state.ready = False
             if state.last_ready_at is None and clock() - started > startup_timeout_s:
-                return "startup_timeout"
+                # FTF-1006-P2b-A2: the tool-call round trip's own code, as the controller records
+                return startup_failure_code(probe)
         stop.wait(probe_interval_s)
     return None
