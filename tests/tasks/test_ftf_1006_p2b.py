@@ -1396,30 +1396,33 @@ def status_suite(gate: Any, factory: Any) -> None:
         and binding.tool_calls(p2.PROJECT, uuid.uuid4()) == "unknown"
         and binding.tool_calls(p2.PROJECT, p2.VERSION) == "unknown",
     )
-    with factory() as session:
-        refused = None
-        try:
-            deployment_store.create_deployment(
-                session,
-                TenantContext(p2.ORG),
-                deployment_store.ServingDeploymentActor("user", "a1", "r"),
-                project_id=p2.PROJECT,
-                model_version_id=p2.VERSION,
-                deployment_key="a1-unpinned",
-                serving_provider="local_nvidia",
-                serving_config_sha256="0" * 64,
-                weights_digest="sha256:" + "0" * 64,
-                vllm_version="0.34.0",
-                endpoint="127.0.0.1:1",
-                health_endpoint="127.0.0.1:2",
-                provider_ref="lease-unpinned",
-                tool_call_parser="pythonic",
-            )
-        except deployment_store.ServingDeploymentError as exc:
-            refused = exc.code
+    refusals: dict[str, str | None] = {}
+    for unpinned in ("pythonic", "HERMES", " hermes", "hermes "):
+        with factory() as session:
+            refused = None
+            try:
+                deployment_store.create_deployment(
+                    session,
+                    TenantContext(p2.ORG),
+                    deployment_store.ServingDeploymentActor("user", "a1", "r"),
+                    project_id=p2.PROJECT,
+                    model_version_id=p2.VERSION,
+                    deployment_key="a1-unpinned",
+                    serving_provider="local_nvidia",
+                    serving_config_sha256="0" * 64,
+                    weights_digest="sha256:" + "0" * 64,
+                    vllm_version="0.34.0",
+                    endpoint="127.0.0.1:1",
+                    health_endpoint="127.0.0.1:2",
+                    provider_ref="lease-unpinned",
+                    tool_call_parser=unpinned,
+                )
+            except deployment_store.ServingDeploymentError as exc:
+                refused = exc.code
+            refusals[unpinned] = refused
     check(
-        f"store: a compiled parser that is not a pinned name is refused at create ({refused})",
-        refused == "invalid_request",
+        f"store: a compiled parser that is not exactly a pinned name is refused at create ({refusals})",
+        set(refusals.values()) == {"invalid_request"},
     )
     gate.version.tool_call_parser = "hermes"
     row = vc.DeploymentRow(
