@@ -75,6 +75,11 @@ PASS1_RETAINED_BYTES_PER_RECORD = 1.0
 SEMANTIC_BYTES_PER_RECORD = 8.0 + 1.0
 BUCKET_MEMBER_BYTES = 620  # declared: the scan's memory per member of the current bucket
 TIME_RATIO_LIMIT = 1.2  # declared: time per record at 10x the records may grow at most 20%
+# declared: CPU time per record (this process and its workers) at 10x the records may grow at
+# most 10% (FTF-0513-F1d). Wall time hides per-record work the parent does while it waits on
+# the workers; CPU time does not (measured x1.00-x1.04 clean; a sorted re-insert per record in
+# pass 1 moved it x1.20 while wall time moved x1.22, just over its own limit).
+CPU_RATIO_LIMIT = 1.1
 FAILURES: list[str] = []
 
 
@@ -684,7 +689,19 @@ def scale(sizes: tuple[int, int], processes: int, work: Path) -> dict[str, Any]:
             f"x{ratio:.2f} (limit x{TIME_RATIO_LIMIT})",
             ratio <= TIME_RATIO_LIMIT,
         )
-    return {"runs": runs, "time_ratio_limit": TIME_RATIO_LIMIT}
+    if "cpu_ms_per_record" in small and "cpu_ms_per_record" in large:
+        cpu_ratio = large["cpu_ms_per_record"] / small["cpu_ms_per_record"]
+        check(
+            "SCALE",
+            f"CPU time per record is stable: {large['records']} vs {small['records']} records "
+            f"x{cpu_ratio:.2f} (limit x{CPU_RATIO_LIMIT})",
+            cpu_ratio <= CPU_RATIO_LIMIT,
+        )
+    return {
+        "runs": runs,
+        "time_ratio_limit": TIME_RATIO_LIMIT,
+        "cpu_ratio_limit": CPU_RATIO_LIMIT,
+    }
 
 
 def main() -> None:
