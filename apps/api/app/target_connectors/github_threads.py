@@ -11,7 +11,7 @@ get their own bounded set:
   default limiter's tokens;
 * a request past the bound waits ON THE LOOP (holding no thread) for at most
   `GITHUB_CAPACITY_WAIT_S`, then answers a typed 503 `github_capacity_exhausted` (Law 17: visible,
-  never hung).
+  never hung) with `Retry-After: GITHUB_RETRY_AFTER_S` (FTF-LOOP1B3-F1).
 
 `_GATE` is the bound that waits with a deadline; `_THREADS` is the limiter the thread call runs
 under (only a holder of a `_GATE` token reaches it, so it never blocks).
@@ -26,10 +26,17 @@ import anyio
 from anyio import to_thread
 from fastapi import HTTPException
 
-__all__ = ["GITHUB_CAPACITY_WAIT_S", "GITHUB_THREAD_LIMIT", "run_github_off_loop"]
+__all__ = [
+    "GITHUB_CAPACITY_WAIT_S",
+    "GITHUB_RETRY_AFTER_S",
+    "GITHUB_THREAD_LIMIT",
+    "run_github_off_loop",
+]
 
 GITHUB_THREAD_LIMIT: Final = 8
 GITHUB_CAPACITY_WAIT_S: Final = 30.0
+# FTF-LOOP1B3-F1: the gate's 503 says when to try again (05-interface F5 uses the same 5 s).
+GITHUB_RETRY_AFTER_S: Final = 5
 
 _GATE = anyio.CapacityLimiter(GITHUB_THREAD_LIMIT)
 _THREADS = anyio.CapacityLimiter(GITHUB_THREAD_LIMIT)
@@ -44,7 +51,11 @@ async def run_github_off_loop(function: Callable[..., _T], *args: object) -> _T:
         with anyio.fail_after(GITHUB_CAPACITY_WAIT_S):
             await _GATE.acquire()
     except TimeoutError as exc:
-        raise HTTPException(status_code=503, detail="github_capacity_exhausted") from exc
+        raise HTTPException(
+            status_code=503,
+            detail="github_capacity_exhausted",
+            headers={"Retry-After": str(GITHUB_RETRY_AFTER_S)},
+        ) from exc
     try:
         return await to_thread.run_sync(function, *args, limiter=_THREADS)
     finally:

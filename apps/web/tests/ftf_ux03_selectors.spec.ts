@@ -1835,6 +1835,23 @@ const REAL_CASES: RealCase[] = [
     ar: "تحقق من الرمز",
   },
   {
+    // FTF-LOOP1B3-F1: the Factory's own GitHub threads are all busy.
+    name: "503 GitHub capacity exhausted",
+    status: 503,
+    body: { detail: "github_capacity_exhausted" },
+    en: "Too many GitHub requests are running right now, and nothing was changed. Wait a few seconds",
+    ar: "يجري الآن عدد كبير جدًا من طلبات GitHub، ولم يتغير شيء. انتظر بضع ثوانٍ",
+    only: ["04A03 list", "04A04 branches", "04A04 resolve"],
+  },
+  {
+    name: "503 another outage",
+    status: 503,
+    body: { detail: "storage_unavailable" },
+    en: "The service had a problem (503)",
+    ar: "واجهت الخدمة مشكلة (503)",
+    only: ["04A03 list", "04A04 branches", "04A04 resolve"],
+  },
+  {
     name: "502 GitHub upstream",
     status: 502,
     body: { detail: "GitHub returned an unexpected response (HTTP 500)" },
@@ -1949,6 +1966,34 @@ describe("[UX03-R3] real backend failure bodies are worded for the user, never e
       selectorFailureMessage({ kind: "http", status: 401, detail: "not_authenticated" }, "en"),
     ).toContain("Sign in again");
   });
+});
+
+describe("[LOOP1B3-F1] a busy GitHub gate is announced, focused and in the page's language", () => {
+  for (const driver of DRIVERS.filter(
+    (d) => d.name.startsWith("04A03") || d.name.startsWith("04A04"),
+  )) {
+    for (const locale of ["en", "ar"] as const) {
+      test(`${driver.name} [${locale}]`, async () => {
+        fetchMock().mockResolvedValueOnce(refused(503, { detail: "github_capacity_exhausted" }));
+        await driver.run(locale);
+        const error = await screen.findByTestId(driver.errorId);
+        // announced: the message sits in a role=alert live region (H9, WCAG 4.1.3)
+        const alert =
+          error.querySelector('[role="alert"]') ??
+          (error.getAttribute("role") === "alert" ? error : null);
+        expect(alert, "role=alert").not.toBeNull();
+        expect(alert!.textContent).toContain(
+          locale === "en" ? "Too many GitHub requests" : "عدد كبير جدًا من طلبات GitHub",
+        );
+        // keyboard: focus moves to the error, so a keyboard or screen-reader user lands on it
+        await waitFor(() => expect(document.activeElement).toBe(error));
+        // the error renders inside the component's own lang/dir (RTL for Arabic)
+        const root = error.closest("[dir]");
+        expect(root?.getAttribute("dir")).toBe(locale === "ar" ? "rtl" : "ltr");
+        expect(root?.getAttribute("lang")).toBe(locale);
+      });
+    }
+  }
 });
 
 describe("[UX03-R3] cheap advisories pinned", () => {

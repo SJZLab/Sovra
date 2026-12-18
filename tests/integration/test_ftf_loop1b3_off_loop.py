@@ -241,7 +241,9 @@ def request(
     subject: str | None = None,
     body: object = None,
     timeout: float = IN_FLIGHT_S,
+    headers_out: dict[str, str] | None = None,
 ) -> tuple[Any, Any, float]:
+    """`headers_out`, when given, receives the response headers (FTF-LOOP1B3-F1: Retry-After)."""
     began = time.monotonic()
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     sent = {"Content-Type": "application/json"}
@@ -253,6 +255,8 @@ def request(
         )
         response = conn.getresponse()
         raw = response.read()
+        if headers_out is not None:
+            headers_out.update({k.lower(): v for k, v in response.getheaders()})
         try:
             answer = json.loads(raw or b"null")
         except ValueError:
@@ -527,9 +531,11 @@ def _budget(
     routing["github"] = peer.port
     body = {"credential": "ghp_loop1b3", "repository_identity": "acme/widgets", "ref": "main"}
     answers: list[tuple[Any, Any, float]] = []
+    retry_after: list[str | None] = []  # FTF-LOOP1B3-F1: each typed 503's Retry-After
     lock = threading.Lock()
 
     def capture() -> None:
+        headers: dict[str, str] = {}
         got = request(
             port,
             "POST",
@@ -537,9 +543,12 @@ def _budget(
             subject=admin,
             body=body,
             timeout=300,
+            headers_out=headers,
         )
         with lock:
             answers.append(got)
+            if got[0] == 503:
+                retry_after.append(headers.get("retry-after"))
 
     senders = [threading.Thread(target=capture, daemon=True) for _ in range(CAPTURES)]
     began = time.monotonic()
@@ -581,6 +590,12 @@ def _budget(
         and len(typed) == CAPTURES - limit
         and wait <= elapsed < wait + 15
         and github_threads._THREADS.borrowed_tokens == limit,
+    )
+    check(
+        f"B3 each typed 503 says when to retry (FTF-LOOP1B3-F1): Retry-After "
+        f"{sorted(set(map(str, retry_after)))} on {len(retry_after)} answers",
+        len(retry_after) == CAPTURES - limit
+        and set(retry_after) == {str(github_threads.GITHUB_RETRY_AFTER_S)},
     )
     peer.release()
     for sender in senders:

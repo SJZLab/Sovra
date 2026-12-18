@@ -335,6 +335,17 @@ const STATES: UiState[] = [
     steps: token,
     ready: '[data-testid="github-repository-error"]',
   },
+  // FTF-LOOP1B3-F1: the Factory's own GitHub threads are all busy (503 github_capacity_exhausted).
+  {
+    id: "04A03 error github busy",
+    component: "04A03",
+    props: P03,
+    routes: [
+      { method: "POST", path: R03, status: 503, body: { detail: "github_capacity_exhausted" } },
+    ],
+    steps: token,
+    ready: '[data-testid="github-repository-error"]',
+  },
   {
     id: "04A03 error network",
     component: "04A03",
@@ -412,6 +423,26 @@ const STATES: UiState[] = [
     props: P04,
     routes: [{ method: "POST", path: R04, status: 503, body: {} }],
     steps: [{ click: "github-load-branches-button" }],
+    ready: '[data-testid="github-branch-ref-error"]',
+  },
+  {
+    id: "04A04 error github busy (branches)",
+    component: "04A04",
+    props: P04,
+    routes: [
+      { method: "POST", path: R04, status: 503, body: { detail: "github_capacity_exhausted" } },
+    ],
+    steps: [{ click: "github-load-branches-button" }],
+    ready: '[data-testid="github-branch-ref-error"]',
+  },
+  {
+    id: "04A04 error github busy (resolve)",
+    component: "04A04",
+    props: P04,
+    routes: [
+      { method: "POST", path: R04R, status: 503, body: { detail: "github_capacity_exhausted" } },
+    ],
+    steps: [{ click: "github-resolve-ref-button" }],
     ready: '[data-testid="github-branch-ref-error"]',
   },
   {
