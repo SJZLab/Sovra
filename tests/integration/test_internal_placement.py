@@ -2628,8 +2628,10 @@ ARGV_SLOW_PASS = (
 def argv_wait_selftest(value: str) -> int:
     """S24 (FTF-R008-P2a2b-F4, U1): the control's two-pass wait carries the result. Against a
     sampler slowed to about 50 ms between listing /proc and reading it, the real control is still
-    counted, while the same control with no wait (0 passes) and the old 30 ms control are not --
-    so a control whose wait is removed turns RED here deterministically."""
+    counted, while the same control with no wait (0 passes) is not -- so a control whose wait is
+    removed turns RED here deterministically. (The old fixed 30 ms control is not asserted here:
+    python's start-up plus 30 ms sits at the 50 ms gap, so under heavy load it is sometimes
+    counted, which would fail a correct tree.)"""
     missed = 0
     if ARGV_SAMPLER.count(ARGV_PASS) != 1:
         print("FAIL S24 the sampler's pass loop is not where the slowed copy expects it")
@@ -2638,11 +2640,6 @@ def argv_wait_selftest(value: str) -> int:
     for label, step, want_hit in (
         ("the control (two passes)", argv_control(ARGV_CONTROL_SECRET), True),
         ("the control with no wait (0 passes)", argv_control(ARGV_CONTROL_SECRET, passes=0), False),
-        (
-            "the old 30 ms control",
-            'python3 -c "import time; time.sleep(0.03)" ' + ARGV_CONTROL_SECRET,
-            False,
-        ),
     ):
         samples, hits, out = run_argv_sampler(step, value, slow)
         ok = bool(samples) and (bool(hits) if want_hit else hits == 0)
@@ -2653,6 +2650,9 @@ def argv_wait_selftest(value: str) -> int:
         )
         missed += 0 if ok else 1
     return missed
+
+
+ARGV_COPY_PATH = "tests/integration/test_internal_production.py"
 
 
 def argv_copies_selftest() -> int:
@@ -2674,11 +2674,13 @@ def argv_copies_selftest() -> int:
         return found
 
     here = parts(Path(__file__))
-    there = parts(Path(__file__).with_name("test_internal_production.py"))
+    # The repository path below is load-bearing twice: it locates the copy, and its literal is
+    # what makes ci_gate_step.decide run this static step when only the production file changes.
+    there = parts(Path(__file__).resolve().parents[2] / ARGV_COPY_PATH)
     names = ("argv_control", "ARGV_CONTROL_SECRET", "ARGV_CONTROL_PLAIN")
     differ = [n for n in names if not here.get(n) or here.get(n) != there.get(n)]
     print(
-        f"{'ok  ' if not differ else 'FAIL'} S24 tests/integration/test_internal_production.py's "
+        f"{'ok  ' if not differ else 'FAIL'} S24 {ARGV_COPY_PATH}'s "
         f"control is byte for byte this file's {differ or ''}"
     )
     return 1 if differ else 0
