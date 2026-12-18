@@ -1850,3 +1850,20 @@ def test_gate_shard_rebalance_packs_longest_first():
     assert set(assignment.values()) == set(gsh.PROOF_LEGS)
     assert max(load.values()) == 400 and min(load.values()) == 300
     assert gsh.coverage_findings(workflow, assignment) == []
+
+
+def test_the_gate_legs_read_the_base_branch_leg_map():
+    setup = next(
+        s
+        for s in _gate_job()["steps"]
+        if s.get("name") == "Use the base branch's gate-step scripts"
+    )
+    run = setup["run"]
+    assert (
+        'git show "origin/${BASE_REF}:ci/gate-shards.json" > "$RUNNER_TEMP/gate-shards.json"' in run
+    )
+    assert 'echo "SOVRA_GATE_SHARDS=$RUNNER_TEMP/gate-shards.json" >> "$GITHUB_ENV"' in run
+    assert (
+        'git show "origin/${BASE_REF}:scripts/ci_gate_shard.py" > "$RUNNER_TEMP/ci_gate_step.py"'
+        in run
+    )
