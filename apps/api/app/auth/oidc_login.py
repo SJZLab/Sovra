@@ -114,7 +114,10 @@ def web_front_door_url(settings: OidcSettings, path: str) -> str:
     turn it into an open redirect."""
     if not is_internal_redirect_path(path):
         raise ValueError(f"not a same-origin redirect path: {path!r}")
-    return settings.allowed_origin.rstrip("/") + path
+    origin = settings.allowed_origin
+    if origin.endswith("/"):
+        origin = origin[:-1]
+    return origin + path
 
 
 _SESSION_SALT = "sovra-oidc-session"

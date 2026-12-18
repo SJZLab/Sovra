@@ -95,10 +95,8 @@ def is_internal_redirect_path(raw: str) -> bool:
     An absolute URL, "//host" or "/\\host" would be an open-redirect primitive."""
     if not raw.startswith("/") or raw.startswith("//") or "\\" in raw:
         return False
-    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in raw):
-        return False
-    parts = urlsplit(raw)
-    return not parts.scheme and not parts.netloc
+    # With one leading "/" and none of the above, no scheme or host can parse out of it.
+    return not any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in raw)
 
 
 def _validate_redirect_path(name: str, raw: str) -> str:
