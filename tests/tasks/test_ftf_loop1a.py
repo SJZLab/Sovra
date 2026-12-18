@@ -313,7 +313,6 @@ def part_e() -> None:
 
     import app.litellm.model_catalog_routes as _mcr
     from app.auth.rbac_middleware import AuthenticatedPrincipal, Role
-    from app.projects.project_crud import ProjectNotFoundError
 
     mcr: Any = _mcr
     ids = [uuid.UUID(int=n) for n in range(1, 40)]
@@ -419,14 +418,27 @@ def part_e() -> None:
         seen["second"] is seen["first"] and blocked,
     )
 
-    # (e) The real router: one registry per router at the module cap; probe requests for more
-    # distinct connections than the cap leave exactly the cap.
+    # (e) The real router: one registry per router at the module cap. Only a connection the
+    # caller's tenant resolves gets a record: a probe that 404s creates and evicts nothing, so one
+    # tenant's probes of unknown ids cannot push another tenant's idle record out of the registry.
+    import datetime as _dt
     import types
 
-    names = ("tenant_scoped_session_for", "get_project", "get_connection", "_revoked_snapshot")
+    from app.litellm.connection_crud import ConnectionNotFoundError
+
+    names = (
+        "tenant_scoped_session_for",
+        "get_project",
+        "get_connection",
+        "_revoked_snapshot",
+        "require_model_access",
+        "probe_chat",
+    )
     saved = {name: getattr(mcr, name) for name in names}
     pins_seen: dict[str, list[int]] = {"probe": [], "catalog": []}
     registry: Any = None
+    # Connections that exist in the calling tenant; every other id is "not yours" -> 404.
+    resolvable: set[uuid.UUID] = set()
 
     def pins_now() -> int:
         return sum(rec.pins for rec in registry._records.values())
@@ -435,12 +447,12 @@ def part_e() -> None:
     def session_for(_factory: Any, _ctx: Any) -> Any:
         yield object()
 
-    def no_project(*_a: Any, **_k: Any) -> Any:
-        # Called inside the probe's pinned block: the request's record is pinned right now.
-        pins_seen["probe"].append(pins_now())
-        raise ProjectNotFoundError("no such project")
+    def project_found(*_a: Any, **_k: Any) -> Any:
+        return object()
 
-    def revoked_connection(*_a: Any, **_k: Any) -> Any:
+    def tenant_connection(_session: Any, _ctx: Any, connection_id: uuid.UUID) -> Any:
+        if connection_id not in resolvable:
+            raise ConnectionNotFoundError("not in this organization")
         return types.SimpleNamespace(base_url="http://gw", secret_ref="ref", status="revoked")
 
     real_revoked_snapshot = saved["_revoked_snapshot"]
@@ -450,8 +462,25 @@ def part_e() -> None:
         pins_seen["catalog"].append(pins_now())
         return real_revoked_snapshot(held)
 
-    mcr.tenant_scoped_session_for, mcr.get_project = session_for, no_project
-    mcr.get_connection, mcr._revoked_snapshot = revoked_connection, revoked_snapshot
+    def access_allowed(*_a: Any, **_k: Any) -> None:
+        # Called inside the probe's pinned block, with the record's guarded catalog.
+        pins_seen["probe"].append(pins_now())
+
+    def chat_probe(**_k: Any) -> Any:
+        pins_seen["probe"].append(pins_now())
+        return types.SimpleNamespace(
+            state=types.SimpleNamespace(value="succeeded"),
+            route_identity_state=types.SimpleNamespace(value="matched"),
+            resolved_model="m",
+            usage=None,
+            latency_ms=1,
+            detail=None,
+            probed_at=_dt.datetime.now(_dt.UTC),
+        )
+
+    mcr.tenant_scoped_session_for, mcr.get_project = session_for, project_found
+    mcr.get_connection, mcr._revoked_snapshot = tenant_connection, revoked_snapshot
+    mcr.require_model_access, mcr.probe_chat = access_allowed, chat_probe
     try:
         router = mcr.build_model_catalog_router(
             lambda: None,
@@ -464,7 +493,17 @@ def part_e() -> None:
         client = TestClient(app)
         registry = router.catalog_registry
         base = f"/api/v1/organizations/{uuid.UUID(int=0xA)}/connections/litellm"
-        catalog = client.get(f"{base}/{uuid.UUID(int=9_999)}/catalog")
+        project = uuid.UUID(int=1)
+
+        def probe(connection_id: uuid.UUID) -> int:
+            return client.post(
+                f"{base}/{connection_id}/models/m/probe?project_id={project}",
+                json={"probe_type": "chat"},
+            ).status_code
+
+        first = uuid.UUID(int=9_999)
+        resolvable.add(first)
+        catalog = client.get(f"{base}/{first}/catalog")
         check(
             "E",
             f"the catalog route holds its record pinned while it uses it "
@@ -472,33 +511,54 @@ def part_e() -> None:
             f", status {catalog.status_code}) and releases it after ({pins_now()})",
             catalog.status_code == 200 and pins_seen["catalog"] == [1] and pins_now() == 0,
         )
-        org = uuid.UUID(int=0xA)
+
         extra = 20
-        for n in range(mcr.CATALOG_REGISTRY_CAP + extra):
-            client.post(
-                f"/api/v1/organizations/{org}/connections/litellm/{uuid.UUID(int=10_000 + n)}"
-                f"/models/m/probe?project_id={uuid.UUID(int=1)}",
-                json={"probe_type": "chat"},
-            )
+        fill = [uuid.UUID(int=10_000 + n) for n in range(mcr.CATALOG_REGISTRY_CAP + extra)]
+        resolvable.update(fill)
+        for connection_id in fill:
+            client.get(f"{base}/{connection_id}/catalog")
         check(
             "E",
             f"the router's registry is capped at {mcr.CATALOG_REGISTRY_CAP}: "
-            f"{mcr.CATALOG_REGISTRY_CAP + extra} distinct connections leave {len(registry)}",
+            f"{len(fill)} distinct connections leave {len(registry)}",
             mcr.CATALOG_REGISTRY_CAP == 1024 and len(registry) == 1024,
         )
-        probe_pins = set(pins_seen["probe"])
+
+        # Another tenant's connection, idle and the least recently used record in the registry.
+        other_tenant = fill[extra]
+        resolvable.discard(other_tenant)
+        before = len(registry)
+        kept = registry._records.get(other_tenant)
+        unknown = [uuid.UUID(int=1_000_000 + n) for n in range(2_000)]
+        statuses = {probe(connection_id) for connection_id in unknown}
         check(
             "E",
-            f"every probe holds its record pinned while it uses it (pins {sorted(probe_pins)} over "
-            f"{len(pins_seen['probe'])} probes) and releases it after ({pins_now()})",
-            len(pins_seen["probe"]) == mcr.CATALOG_REGISTRY_CAP + extra
-            and probe_pins == {1}
-            and pins_now() == 0,
+            f"2000 probes of ids the caller's tenant does not own ({statuses}) leave the registry "
+            f"at {len(registry)} (was {before}) and the other tenant's idle record in place "
+            f"({kept is not None and registry._records.get(other_tenant) is kept})",
+            statuses == {404}
+            and len(registry) == before
+            and kept is not None
+            and registry._records.get(other_tenant) is kept
+            and not any(cid in registry._records for cid in unknown),
+        )
+
+        own = fill[-1]
+        own_record = registry._records.get(own)
+        status = probe(own)
+        check(
+            "E",
+            f"a probe of the caller's own connection works ({status}), holds its record pinned "
+            f"while it uses it (pins {pins_seen['probe']}) and releases it after ({pins_now()})",
+            status == 200
+            and pins_seen["probe"] == [1, 1]
+            and pins_now() == 0
+            and own_record is not None
+            and registry._records.get(own) is own_record,
         )
     finally:
         for name, value in saved.items():
             setattr(mcr, name, value)
-
     # (f) The pin count is only ever changed under the registry lock (read from the source).
     tree = ast.parse(inspect.getsource(mcr._CatalogRegistry))
     outside: list[int] = []

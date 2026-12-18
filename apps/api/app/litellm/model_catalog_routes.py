@@ -86,7 +86,7 @@ import threading
 import uuid
 from collections import OrderedDict
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Final, cast
@@ -579,11 +579,11 @@ def build_model_catalog_router(
         probe_type: str,
         tenant_context: TenantContext,
     ) -> JSONResponse:
-        # FTF-LOOP1A-F1: pinned for the whole request (never evicted while in use).
-        with _pinned(connection_id) as record:
-            # FTF-LOOP1A: `catalog` may be updating this connection's pair on a worker thread.
-            guarded = cast(LastKnownGoodCatalog, _LockedCatalog(record.catalog, record.lock))
-
+        # FTF-LOOP1A-F1: the record is pinned only once the tenant-scoped project and connection
+        # checks pass (a 404 creates and evicts nothing, so one tenant's probes of unknown ids
+        # cannot push another tenant's records out of the capped registry), and it stays pinned
+        # for the rest of the request (never evicted while in use).
+        with ExitStack() as pin:
             try:
                 with tenant_scoped_session_for(session_factory, tenant_context) as session:
                     try:
@@ -594,6 +594,13 @@ def build_model_catalog_router(
                     connection = get_connection(session, tenant_context, connection_id)
                     base_url = connection.base_url
                     secret_ref = connection.secret_ref
+
+                    record = pin.enter_context(_pinned(connection_id))
+                    # FTF-LOOP1A: `catalog` may be updating this connection's pair on a worker
+                    # thread.
+                    guarded = cast(
+                        LastKnownGoodCatalog, _LockedCatalog(record.catalog, record.lock)
+                    )
 
                     try:
                         require_model_access(
