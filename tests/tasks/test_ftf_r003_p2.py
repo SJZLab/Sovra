@@ -96,6 +96,12 @@ tr = tp
 DEVICE_OF = {"cpu_proof": "cpu", "gpu": "cuda"}
 
 
+def _identical_copy(source: Path, target: Path) -> Path:
+    shutil.rmtree(target, ignore_errors=True)
+    shutil.copytree(source, target)
+    return target
+
+
 def check(description: str, condition: bool) -> None:
     if not condition:
         FAILURES.append(f"FAIL [{CID}] {description}")
@@ -1721,7 +1727,13 @@ def advisory_suite() -> None:
         publication.write_text(json.dumps(document if document else []))
         expect(
             f"trusted_resume_checkpoint: {label}",
-            functools.partial(sv.trusted_resume_checkpoint, job, out / f"checkpoint-{step}", tcs),
+            functools.partial(
+                sv.trusted_resume_checkpoint,
+                job,
+                out / f"checkpoint-{step}",
+                tcs,
+                config=compiled.config,
+            ),
             "resume_incompatible",
             reason,
         )
@@ -1736,14 +1748,93 @@ def advisory_suite() -> None:
     ):
         expect(
             f"trusted_resume_checkpoint: {label}",
-            functools.partial(sv.trusted_resume_checkpoint, job, path, tcs),
+            functools.partial(sv.trusted_resume_checkpoint, job, path, tcs, config=compiled.config),
             "resume_incompatible",
             "checkpoint_is_not_a_published_location",
         )
     check(
         "trusted_resume_checkpoint returns this job's own checkpoint",
-        sv.trusted_resume_checkpoint(job, out / "checkpoint-8", tcs) == out / "checkpoint-8",
+        sv.trusted_resume_checkpoint(job, out / "checkpoint-8", tcs, config=compiled.config)
+        == out / "checkpoint-8",
     )
+    # FTF-0713-F1: the base the checkpoint was trained on is the base the config names, on disk
+    # now; FTF-0713-F2: the recorded dataloader position is the compiled config's.
+    base_dir = Path(compiled.config["base_model"])
+    other_base = job.parent / f"{job.name}-other-base"
+    shutil.rmtree(other_base, ignore_errors=True)
+    shutil.copytree(base_dir, other_base)
+    first = sorted(p for p in other_base.rglob("*") if p.is_file())[0]
+    first.write_bytes(first.read_bytes() + b"\n")
+    extra_base = job.parent / f"{job.name}-extra-base"
+    shutil.rmtree(extra_base, ignore_errors=True)
+    shutil.copytree(base_dir, extra_base)
+    (extra_base / "extra.txt").write_text("x")
+    seed = compiled.config["seed"]
+    for label, change, reason in (
+        (
+            "a base with one file changed",
+            {"base_model": str(other_base)},
+            "checkpoint_from_another_base",
+        ),
+        (
+            "a base with one file added",
+            {"base_model": str(extra_base)},
+            "checkpoint_from_another_base",
+        ),
+        ("another seed", {"seed": seed + 1}, "dataloader_position_differs_from_compiled_config"),
+        (
+            "the seed as text",
+            {"seed": str(seed)},
+            "dataloader_position_differs_from_compiled_config",
+        ),
+        (
+            "sample packing on",
+            {"sample_packing": True},
+            "dataloader_position_differs_from_compiled_config",
+        ),
+        (
+            "sample packing unset",
+            {"sample_packing": None},
+            "dataloader_position_differs_from_compiled_config",
+        ),
+        (
+            "one dataloader worker",
+            {"dataloader_num_workers": 1},
+            "dataloader_position_differs_from_compiled_config",
+        ),
+        (
+            "dataloader workers as False",
+            {"dataloader_num_workers": False},
+            "dataloader_position_differs_from_compiled_config",
+        ),
+    ):
+        expect(
+            f"trusted_resume_checkpoint (FTF-0713-F1/F2): {label}",
+            functools.partial(
+                sv.trusted_resume_checkpoint,
+                job,
+                out / "checkpoint-8",
+                tcs,
+                config={**compiled.config, **change},
+            ),
+            "resume_incompatible",
+            reason,
+        )
+    check(
+        "FTF-0713-F1: an identical copy of the base elsewhere is the same base",
+        sv.trusted_resume_checkpoint(
+            job,
+            out / "checkpoint-8",
+            tcs,
+            config={
+                **compiled.config,
+                "base_model": str(_identical_copy(base_dir, job.parent / f"{job.name}-same-base")),
+            },
+        )
+        == out / "checkpoint-8",
+    )
+    for directory in (other_base, extra_base, job.parent / f"{job.name}-same-base"):
+        shutil.rmtree(directory, ignore_errors=True)
     check("an untrusted resume never launched the trainer", not (record / "launched").exists())
     expect(
         "resume from this job's own unchanged published checkpoint reaches the launch",
