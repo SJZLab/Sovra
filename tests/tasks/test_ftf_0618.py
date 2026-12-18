@@ -463,6 +463,39 @@ def test_ids_are_case_sensitive() -> None:
     )
 
 
+def test_every_model_effect_reason_is_relabeled() -> None:
+    for reason in (
+        "tool_policy_violation",
+        "tool_policy_denied",
+        "loop_detected",
+        "max_steps_exceeded",
+        "unreported_tool_call",
+        "reported_call_not_observed",
+        "halted_after_policy_violation",
+    ):
+        for label in ("pass", "infra_error", "timeout", "cancelled", "not_run"):
+            attempts = full()
+            attempts[0] = att("c1", 0, label, termination_reason=reason)
+            r = aggregate_results(spec(purpose="final_qualification"), attempts)
+            check(
+                CID,
+                f"{label}+{reason} is a model_fail",
+                "relabeled_model_effect" in r.issues
+                and r.category_counts["model_fail"] == 1
+                and not r.final_ready
+                and r.passed == 3,
+            )
+    ok = full()
+    ok[0] = att("c1", 0, "pass", termination_reason="completed")
+    check(CID, "a pass that completed is untouched", aggregate_results(spec(), ok).complete)
+    for bad in ("Loop_Detected", "loop_detected ", "made_up"):
+        check(
+            CID,
+            f"unknown reason {bad!r} raises",
+            raises(lambda b=bad: aggregate_results(spec(), [att("c1", 0, termination_reason=b)])),
+        )
+
+
 def test_result_is_frozen_and_deterministic() -> None:
     a = aggregate_results(spec(), full())
     b = aggregate_results(spec(), list(reversed(full())))

@@ -77,9 +77,34 @@ CATEGORIES: Final = (
 )
 # termination reasons that are a model or tool effect: never an infrastructure outcome
 _MODEL_EFFECTS: Final = frozenset(
-    {"tool_policy_violation", "tool_policy_denied", "loop_detected", "max_steps_exceeded"}
+    {
+        "tool_policy_violation",
+        "tool_policy_denied",
+        "loop_detected",
+        "max_steps_exceeded",
+        "unreported_tool_call",
+        "reported_call_not_observed",
+        "halted_after_policy_violation",
+    }
 )
-_NOT_AN_ANSWER: Final = frozenset({"infra_error", "timeout", "cancelled", "not_run"})
+# the closed termination vocabulary (job_runner.OUTCOMES, the store's TERMINATION_REASONS);
+# any other reason is refused, never passed through unexamined
+_REASONS: Final = _MODEL_EFFECTS | frozenset(
+    {
+        "completed",
+        "error",
+        "preflight_refused",
+        "case_deadline_exceeded",
+        "run_deadline_exceeded",
+        "cancelled",
+        "adapter_exception",
+        "adapter_contract_violation",
+        "halted_after_hung_case",
+        "model_request_failed",
+    }
+)
+# a model effect hides under these labels; a pass that carries one is the same relabel
+_NOT_AN_ANSWER: Final = frozenset({"pass", "infra_error", "timeout", "cancelled", "not_run"})
 # lookups, never re-compared strings: once validated against the closed set, a case- or
 # whitespace-tolerant comparison could not differ
 _IS_ESTIMATE: Final = {"measured": False, "estimated": True}
@@ -211,8 +236,9 @@ def _checked(spec: object, attempts: object) -> tuple[AggregationSpec, tuple[Att
             raise AggregationError("category must be one of the seven outcome categories")
         if type(item.accepted) is not bool:
             raise AggregationError("category must be one of the seven outcome categories")
-        if item.termination_reason is not None:
-            _text(item.termination_reason, "termination_reason")
+        reason = item.termination_reason
+        if reason is not None and (not isinstance(reason, str) or reason not in _REASONS):
+            raise AggregationError("termination_reason is not a known termination reason")
         if not isinstance(item.cost_source, str) or item.cost_source not in _IS_ESTIMATE:
             raise AggregationError(f"cost_source must be one of {sorted(_IS_ESTIMATE)}")
         _text(item.currency, "currency")
