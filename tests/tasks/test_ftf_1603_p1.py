@@ -46,6 +46,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT), str(ROOT / "apps" / "api")]
 
+from scripts import postgres_backup as pgb  # noqa: E402
 from scripts import restore_automation as ra  # noqa: E402
 from sqlalchemy.exc import IntegrityError, OperationalError  # noqa: E402
 from workers import effect_gate  # noqa: E402
@@ -133,7 +134,7 @@ def answer(stdout: str) -> dict[str, Any]:
 # ------------------------------------------------------------------------------ entry points
 
 
-def lease_provision(tripwire: Any) -> Callable[[], Any]:
+def lease_provision(tripwire: Any, env: dict[str, str] | None = None) -> Callable[[], Any]:
     return lambda: training_main.main(
         [
             "device-lease",
@@ -147,7 +148,7 @@ def lease_provision(tripwire: Any) -> Callable[[], Any]:
             "--min-free-storage-gb",
             "1",
         ],
-        {},
+        env or {},
         tripwire,
         tripwire,
     )
@@ -230,13 +231,13 @@ def prepare_environment() -> dict[str, str]:
     return values
 
 
-def training_job(command: str) -> Callable[[], Any]:
+def training_job(command: str, env: dict[str, str] | None = None) -> Callable[[], Any]:
     if command == "prepare":
-        return lambda: training_main.main(prepare_args(), prepare_environment())
-    return lambda: training_main.main(job_args(command), {})
+        return lambda: training_main.main(prepare_args(), {**prepare_environment(), **(env or {})})
+    return lambda: training_main.main(job_args(command), env or {})
 
 
-def byoc(command: str) -> Callable[[], Any]:
+def byoc(command: str, env: dict[str, str] | None = None) -> Callable[[], Any]:
     scope = [
         "--context",
         "ctx",
@@ -278,10 +279,10 @@ def byoc(command: str) -> Callable[[], Any]:
         ]
     else:
         rest = ["--lease-id", str(LEASE)]
-    return lambda: training_main.main(["byoc-kubernetes", command, *scope, *rest], {})
+    return lambda: training_main.main(["byoc-kubernetes", command, *scope, *rest], env or {})
 
 
-def serving(command: str, tripwire: Any) -> Callable[[], Any]:
+def serving(command: str, tripwire: Any, env: dict[str, str] | None = None) -> Callable[[], Any]:
     scope = ["--organization-id", str(ORG), "--project-id", str(PROJECT)]
     if command == "start":
         rest = [
@@ -305,7 +306,7 @@ def serving(command: str, tripwire: Any) -> Callable[[], Any]:
         rest = ["--deployment-id", str(DEPLOYMENT)]
     return lambda: deploy_main.main(
         ["serving", command, *scope, *rest],
-        {},
+        env or {},
         host=tripwire,
         lease_store=tripwire,
         store=tripwire,
@@ -315,7 +316,7 @@ def serving(command: str, tripwire: Any) -> Callable[[], Any]:
     )
 
 
-def suite(with_route: bool) -> Callable[[], Any]:
+def suite(with_route: bool, env: dict[str, str] | None = None) -> Callable[[], Any]:
     argv = [
         "run-development-suite",
         "--organization-id",
@@ -345,18 +346,20 @@ def suite(with_route: bool) -> Callable[[], Any]:
     ]
     if with_route:
         argv += ["--model-route", "alias", "--gateway-connection-id", str(uuid.uuid4())]
-    return lambda: evaluation_main.main(argv, {})
+    return lambda: evaluation_main.main(argv, env or {})
 
 
-def entries(tripwire: Any) -> list[tuple[str, Callable[[], Any]]]:
+def entries(
+    tripwire: Any, env: dict[str, str] | None = None
+) -> list[tuple[str, Callable[[], Any]]]:
     return [
-        ("device-lease provision", lease_provision(tripwire)),
-        ("training-job run", training_job("run")),
-        ("training-job prepare", training_job("prepare")),
-        ("byoc-kubernetes submit", byoc("submit")),
-        ("serving start", serving("start", tripwire)),
-        ("serving register", serving("register", tripwire)),
-        ("run-development-suite with a route", suite(True)),
+        ("device-lease provision", lease_provision(tripwire, env)),
+        ("training-job run", training_job("run", env)),
+        ("training-job prepare", training_job("prepare", env)),
+        ("byoc-kubernetes submit", byoc("submit", env)),
+        ("serving start", serving("start", tripwire, env)),
+        ("serving register", serving("register", tripwire, env)),
+        ("run-development-suite with a route", suite(True, env)),
     ]
 
 
@@ -891,26 +894,514 @@ def part_d_orchestrator() -> None:
         code == 3
         and answer(out.getvalue()) == {"status": "BLOCKED", "code": "target_database_not_clean"},
     )
-    check("D: a missing option is a usage error (exit 2)", ra.main(["restore"]) == 2)
     check(
-        "D: an object backup without its buckets is a usage error",
-        ra.main(
-            [
-                "restore",
-                "--dsn",
-                "d",
-                "--backup-file",
-                "b",
-                "--metadata-file",
-                "m",
-                "--database-name",
-                "d",
-                "--object-backup",
-                "o=b",
-            ]
-        )
-        in (2, 3),
+        "D: a missing option is a usage error (exit 2)", call(lambda: ra.main(["restore"]))[0] == 2
     )
+
+
+# ------------------------------------------------------------- the database helpers (doubles)
+
+
+class FakeResult:
+    def __init__(self, scalar: Any = None, rows: list[Any] | None = None) -> None:
+        self.scalar, self.rows = scalar, rows or []
+
+    def scalar_one(self) -> Any:
+        return self.scalar
+
+    def scalar_one_or_none(self) -> Any:
+        return self.scalar
+
+    def all(self) -> list[Any]:
+        return self.rows
+
+
+class FakeConn:
+    def __init__(self, script: list[Any]) -> None:
+        self.script, self.ran = list(script), []
+
+    def __enter__(self) -> FakeConn:
+        return self
+
+    def __exit__(self, *_: Any) -> bool:
+        return False
+
+    def execute(self, statement: Any, params: Any = None) -> Any:
+        self.ran.append((str(statement), params))
+        step = self.script.pop(0)
+        if isinstance(step, Exception):
+            raise step
+        return step
+
+
+class FakeEngine:
+    def __init__(self, conn: FakeConn, connect_error: Exception | None = None) -> None:
+        self.conn, self.connect_error, self.disposed = conn, connect_error, False
+
+    def connect(self) -> FakeConn:
+        if self.connect_error:
+            raise self.connect_error
+        return self.conn
+
+    def dispose(self) -> None:
+        self.disposed = True
+
+
+@contextlib.contextmanager
+def engines(*made: FakeEngine) -> Iterator[list[tuple[str, dict[str, Any]]]]:
+    asked: list[tuple[str, dict[str, Any]]] = []
+    queue = list(made)
+    original = ra.create_engine
+
+    def create(dsn: str, **kw: Any) -> FakeEngine:
+        asked.append((dsn, kw))
+        return queue.pop(0)
+
+    ra.create_engine = create  # type: ignore[assignment]
+    try:
+        yield asked
+    finally:
+        ra.create_engine = original  # type: ignore[assignment]
+
+
+def refusal(fn: Callable[[], Any]) -> str | None:
+    try:
+        fn()
+    except ra.RestoreRefused as exc:
+        return exc.code
+    return None
+
+
+DSN = "postgresql+psycopg://owner@h/d"
+DOWN = OperationalError("s", {}, Exception("down"))
+
+
+def part_f_helpers() -> None:
+    # _engine: the operator role is requested at connection time, never for the plain owner read
+    with engines(FakeEngine(FakeConn([])), FakeEngine(FakeConn([]))) as asked:
+        ra._engine(DSN)
+        ra._engine(DSN, as_operator=True)
+    check(
+        "F: _engine adds `-c role=sovra_restore_operator` for the operator and nothing for the owner",
+        asked[0] == (DSN, {})
+        and asked[1] == (DSN, {"connect_args": {"options": "-c role=sovra_restore_operator"}}),
+    )
+    # assert_target_clean
+    for relations, code in ((0, None), (3, "target_database_not_clean")):
+        engine = FakeEngine(FakeConn([FakeResult(relations)]))
+        with engines(engine):
+            got = refusal(lambda: ra.assert_target_clean(DSN))
+        sql = engine.conn.ran[0][0] if engine.conn.ran else ""
+        check(
+            f"F: assert_target_clean with {relations} relations: {code or 'passes'}; counts user schemas only; disposes the engine",
+            got == code
+            and engine.disposed
+            and "n.nspname NOT IN ('pg_catalog', 'information_schema')" in sql
+            and "pg\\_toast%" in sql
+            and "relkind IN ('r', 'p', 'v', 'm', 'S', 'f')" in sql,
+        )
+    engine = FakeEngine(FakeConn([]), connect_error=DOWN)
+    with engines(engine):
+        got = refusal(lambda: ra.assert_target_clean(DSN))
+    check(
+        "F: an unreadable target is target_database_unreadable (engine disposed)",
+        got == "target_database_unreadable" and engine.disposed,
+    )
+    try:
+        with engines(FakeEngine(FakeConn([FakeResult(2)]))):
+            ra.assert_target_clean(DSN)
+        detail = ""
+    except ra.RestoreRefused as exc:
+        detail = exc.detail
+    check("F: the refusal says how many relations were found", detail == "2 relations")
+    # assert_sees_every_tenant
+    for value, code in (
+        (True, None),
+        (False, "restore_role_cannot_see_all_tenants"),
+        (None, "restore_role_cannot_see_all_tenants"),
+    ):
+        engine = FakeEngine(FakeConn([FakeResult(value)]))
+        with engines(engine):
+            got = refusal(lambda: ra.assert_sees_every_tenant(DSN))
+        check(
+            f"F: assert_sees_every_tenant with rolsuper/bypassrls={value}: {code or 'passes'}",
+            got == code
+            and engine.disposed
+            and "rolsuper OR rolbypassrls" in engine.conn.ran[0][0]
+            and "current_user" in engine.conn.ran[0][0],
+        )
+    engine = FakeEngine(FakeConn([]), connect_error=DOWN)
+    with engines(engine):
+        got = refusal(lambda: ra.assert_sees_every_tenant(DSN))
+    check(
+        "F: assert_sees_every_tenant on an unreadable target is target_database_unreadable",
+        got == "target_database_unreadable" and engine.disposed,
+    )
+    # assert_operator_role
+    for value, code in (
+        (True, None),
+        (False, "restore_operator_role_unavailable"),
+        (None, "restore_operator_role_unavailable"),
+    ):
+        engine = FakeEngine(FakeConn([FakeResult(value)]))
+        with engines(engine):
+            got = refusal(lambda: ra.assert_operator_role(DSN))
+        check(
+            f"F: assert_operator_role with usable={value}: {code or 'passes'}; asks about sovra_restore_operator",
+            got == code
+            and engine.disposed
+            and engine.conn.ran[0][1] == {"r": "sovra_restore_operator"},
+        )
+    engine = FakeEngine(FakeConn([]), connect_error=DOWN)
+    with engines(engine):
+        got = refusal(lambda: ra.assert_operator_role(DSN))
+    check(
+        "F: assert_operator_role on an unreadable target is target_database_unreadable",
+        got == "target_database_unreadable" and engine.disposed,
+    )
+    # _organizations
+    one, two = uuid.UUID(int=7), uuid.UUID(int=9)
+    engine = FakeEngine(FakeConn([FakeResult(True), FakeResult(rows=[(one,), (two,)])]))
+    with engines(engine):
+        found = ra._organizations(DSN)
+    check(
+        "F: _organizations checks the hold table exists, then lists every organization in order",
+        found == [one, two]
+        and engine.disposed
+        and engine.conn.ran[0][1] == {"t": "public.restore_effect_holds"}
+        and "FROM organizations ORDER BY id" in engine.conn.ran[1][0],
+    )
+    engine = FakeEngine(FakeConn([FakeResult(False)]))
+    with engines(engine):
+        got = refusal(lambda: ra._organizations(DSN))
+    check(
+        "F: a database without the hold table (a backup older than migration 0074) is restore_hold_table_missing, before any organization is read",
+        got == "restore_hold_table_missing" and len(engine.conn.ran) == 1 and engine.disposed,
+    )
+    engine = FakeEngine(FakeConn([]), connect_error=DOWN)
+    with engines(engine):
+        got = refusal(lambda: ra._organizations(DSN))
+    check(
+        "F: _organizations on an unreadable target is target_database_unreadable",
+        got == "target_database_unreadable" and engine.disposed,
+    )
+    part_f_holds(one, two)
+    part_f_results_and_cli(one, two)
+
+
+@contextlib.contextmanager
+def tenant_sessions() -> Iterator[list[uuid.UUID]]:
+    """Replace the tenant-scoped session and the sessionmaker: record which organization each
+    transaction was opened for."""
+    opened: list[uuid.UUID] = []
+    saved = (ra.tenant_scoped_session_for, ra.sessionmaker)
+
+    @contextlib.contextmanager
+    def scoped(factory: Any, context: Any) -> Iterator[Any]:
+        opened.append(context.organization_id)
+        yield SimpleNamespace(for_org=context.organization_id)
+
+    ra.tenant_scoped_session_for = scoped  # type: ignore[assignment]
+    ra.sessionmaker = lambda **kw: SimpleNamespace(**kw)  # type: ignore[assignment]
+    try:
+        yield opened
+    finally:
+        ra.tenant_scoped_session_for, ra.sessionmaker = saved  # type: ignore[assignment]
+
+
+def part_f_holds(one: uuid.UUID, two: uuid.UUID) -> None:
+    placed: list[Any] = []
+    saved = ra.holds.place_hold
+
+    def place(session: Any, organization_id: uuid.UUID, **kw: Any) -> Any:
+        assert session.for_org == organization_id
+        placed.append((organization_id, kw))
+        return eh.EffectHold(organization_id, kw["restore_id"], kw["backup_id"], False, None, None)
+
+    ra.holds.place_hold = place  # type: ignore[assignment]
+    engine = FakeEngine(FakeConn([]))
+    try:
+        with engines(engine) as asked, tenant_sessions() as opened:
+            got = ra.place_holds(DSN, [one, two], restore_id=JOB, backup_id="b-9")
+    finally:
+        ra.holds.place_hold = saved
+    check(
+        "F: place_holds opens one tenant-scoped transaction per organization as the restore operator and places each hold for this restore, backup and actor",
+        [h.organization_id for h in got] == [one, two]
+        and opened == [one, two]
+        and placed
+        == [
+            (one, {"restore_id": JOB, "backup_id": "b-9", "actor": "restore-automation"}),
+            (two, {"restore_id": JOB, "backup_id": "b-9", "actor": "restore-automation"}),
+        ]
+        and asked == [(DSN, {"connect_args": {"options": "-c role=sovra_restore_operator"}})]
+        and engine.disposed,
+    )
+    for error in (OperationalError("s", {}, Exception("x")), eh.EffectsPaused(one, (JOB,))):
+        ra.holds.place_hold = lambda *a, error=error, **k: (_ for _ in ()).throw(error)  # type: ignore[assignment]
+        engine = FakeEngine(FakeConn([]))
+        try:
+            with engines(engine), tenant_sessions():
+                code = refusal(lambda: ra.place_holds(DSN, [one], restore_id=JOB, backup_id="b"))
+        finally:
+            ra.holds.place_hold = saved
+        check(
+            f"F: a hold that cannot be placed ({type(error).__name__}) is hold_not_placed and the engine is disposed",
+            code == "hold_not_placed" and engine.disposed,
+        )
+    with engines(FakeEngine(FakeConn([]))), tenant_sessions() as opened:
+        none = ra.place_holds(DSN, [], restore_id=JOB, backup_id="b")
+    check("F: no organizations place no hold", none == [] and opened == [])
+    # read_holds
+    saved_of = ra.holds.holds_of
+    ra.holds.holds_of = lambda session, org: [eh.EffectHold(org, JOB, "b", False, None, None)]  # type: ignore[assignment]
+    engine = FakeEngine(FakeConn([]))
+    try:
+        with engines(engine) as asked, tenant_sessions() as opened:
+            read = ra.read_holds(DSN, [one, two])
+    finally:
+        ra.holds.holds_of = saved_of
+    check(
+        "F: read_holds reads each organization's holds in its own tenant-scoped transaction as the operator",
+        [h.organization_id for h in read] == [one, two]
+        and opened == [one, two]
+        and asked == [(DSN, {"connect_args": {"options": "-c role=sovra_restore_operator"}})]
+        and engine.disposed,
+    )
+    ra.holds.holds_of = lambda session, org: (_ for _ in ()).throw(
+        OperationalError("s", {}, Exception("x"))
+    )  # type: ignore[assignment]
+    engine = FakeEngine(FakeConn([]))
+    try:
+        with engines(engine), tenant_sessions():
+            code = refusal(lambda: ra.read_holds(DSN, [one]))
+    finally:
+        ra.holds.holds_of = saved_of
+    check(
+        "F: an unreadable hold table is target_database_unreadable",
+        code == "target_database_unreadable" and engine.disposed,
+    )
+
+
+def part_f_results_and_cli(one: uuid.UUID, two: uuid.UUID) -> None:
+    result = ra.RestoreResult(
+        status="S",
+        restore_id="r",
+        backup_id="b",
+        organizations=("o1", "o2"),
+        holds=({"h": 1},),
+        database={"d": 1},
+        objects=({"o": 1},),
+    )
+    check(
+        "F: RestoreResult.to_dict carries every field",
+        result.to_dict()
+        == {
+            "status": "S",
+            "restore_id": "r",
+            "backup_id": "b",
+            "organizations": ["o1", "o2"],
+            "holds": [{"h": 1}],
+            "database": {"d": 1},
+            "objects": [{"o": 1}],
+        },
+    )
+    hold = eh.EffectHold(one, JOB, "b-1", True, "op", "ab" * 32)
+    check(
+        "F: EffectHold.to_dict carries the organization, restore, backup, release state, releaser and evidence digest",
+        hold.to_dict()
+        == {
+            "organization_id": str(one),
+            "restore_id": str(JOB),
+            "backup_id": "b-1",
+            "released": True,
+            "released_by": "op",
+            "release_evidence_sha256": "ab" * 32,
+        },
+    )
+
+    # _object_plan
+    def args(**kw: Any) -> Any:
+        base = {"object_backup": [], "backup_bucket": None, "restore_bucket": None}
+        return SimpleNamespace(**{**base, **kw})
+
+    check("F: no --object-backup means no object plan", ra._object_plan(args()) is None)
+    for label, bad in (
+        ("no buckets", args(object_backup=["o=b"])),
+        ("only the backup bucket", args(object_backup=["o=b"], backup_bucket="B")),
+        ("only the restore bucket", args(object_backup=["o=b"], restore_bucket="R")),
+        ("no equals sign", args(object_backup=["ob"], backup_bucket="B", restore_bucket="R")),
+        ("no organization", args(object_backup=["=b"], backup_bucket="B", restore_bucket="R")),
+        ("no backup id", args(object_backup=["o="], backup_bucket="B", restore_bucket="R")),
+    ):
+        try:
+            ra._object_plan(bad)
+            raised = False
+        except ValueError:
+            raised = True
+        check(f"F: an object plan with {label} is a usage error", raised)
+    saved_client, saved_store = ra.osb._client_from_env, ra.osb.S3ObjectStore
+    ra.osb._client_from_env = lambda: "client"  # type: ignore[assignment]
+    ra.osb.S3ObjectStore = lambda client, bucket: (client, bucket)  # type: ignore[assignment]
+    try:
+        plan = ra._object_plan(
+            args(object_backup=["o1=b1", "o2=b2"], backup_bucket="B", restore_bucket="R")
+        )
+    finally:
+        ra.osb._client_from_env, ra.osb.S3ObjectStore = saved_client, saved_store
+    check(
+        "F: the object plan reads the backups from the backup bucket and rebuilds into the restore bucket",
+        plan is not None
+        and plan.backup_ids == {"o1": "b1", "o2": "b2"}
+        and plan.backup_store == ("client", "B")
+        and plan.destination == ("client", "R"),
+    )
+    # the command line
+    saved_restore, saved_status = ra.restore, ra.status
+    ra.status = lambda dsn: {"paused": True, "dsn": dsn}  # type: ignore[assignment]
+    code, out, _ = call(lambda: ra.main(["status", "--dsn", "D"]))
+    check(
+        "F: `status` prints the read-back and exits 0",
+        code == 0 and answer(out) == {"paused": True, "dsn": "D"},
+    )
+    ra.status = saved_status  # type: ignore[assignment]
+    ra.restore = lambda *a, **k: result  # type: ignore[assignment]
+    os.environ["SOVRA_BACKUP_ENCRYPTION_KEY"] = "k" * 32
+    base = [
+        "restore",
+        "--dsn",
+        "D",
+        "--backup-file",
+        "b",
+        "--metadata-file",
+        "m",
+        "--database-name",
+        "d",
+    ]
+    try:
+        code, out, _ = call(lambda: ra.main(base))
+        check(
+            "F: a restore prints its result and exits 0",
+            code == 0 and answer(out) == result.to_dict(),
+        )
+        for error, want in (
+            (pgb.BackupError("x"), {"status": "FAILED", "code": "BackupError"}),
+            (
+                ra.osb.ObjectStorageBackupError("x"),
+                {"status": "FAILED", "code": "ObjectStorageBackupError"},
+            ),
+        ):
+            ra.restore = lambda *a, error=error, **k: (_ for _ in ()).throw(error)  # type: ignore[assignment]
+            code, out, _ = call(lambda: ra.main(base))
+            check(
+                f"F: a {type(error).__name__} is reported FAILED with exit 3",
+                code == 3 and answer(out) == want,
+            )
+        code, out, _ = call(lambda: ra.main([*base, "--object-backup", "o=b"]))
+        check(
+            "F: an object backup without its buckets is a usage error (exit 2), nothing restored",
+            code == 2,
+        )
+        os.environ.pop("SOVRA_BACKUP_ENCRYPTION_KEY")
+        code, out, _ = call(lambda: ra.main(base))
+        check(
+            "F: no encryption key in the environment is reported FAILED, never a traceback",
+            code == 3 and answer(out).get("status") == "FAILED",
+        )
+    finally:
+        ra.restore, ra.status = saved_restore, saved_status  # type: ignore[assignment]
+        os.environ.pop("SOVRA_BACKUP_ENCRYPTION_KEY", None)
+    code, _, _ = call(lambda: ra.main(["--help"]))
+    check("F: --help exits 0", code == 0)
+    code, _, _ = call(lambda: ra.main(["status"]))
+    check("F: a missing option is a usage error (exit 2)", code == 2)
+
+
+def part_g_store_extras() -> None:
+    # holds_of / release_hold: the statements are scoped to this organization (and restore)
+    other = uuid.UUID(int=5)
+    seen: list[Any] = []
+    original = eh.execute_tenant_scoped
+
+    def capture(session: Any, organization_id: Any, statement: Any) -> Any:
+        seen.append(
+            (organization_id, str(statement.compile(compile_kwargs={"literal_binds": True})))
+        )
+        return FakeRows([hold_row(released=False, restore=JOB)])
+
+    eh.execute_tenant_scoped = capture
+    try:
+        eh.holds_of(Tripwire(), ORG)
+        listed = seen[0]
+        seen.clear()
+        eh.release_hold(Tripwire(), ORG, restore_id=JOB, actor="op", evidence_sha256="ab" * 32)
+    finally:
+        eh.execute_tenant_scoped = original
+    check(
+        "G: holds_of selects only this organization's holds, oldest first",
+        listed[0] == ORG
+        and f"WHERE restore_effect_holds.organization_id = '{ORG.hex}' ORDER BY"
+        in " ".join(listed[1].split())
+        and "ORDER BY restore_effect_holds.created_at, restore_effect_holds.restore_id"
+        in " ".join(listed[1].split()),
+    )
+    update = " ".join(seen[0][1].split())
+    check(
+        "G: release_hold updates only an unreleased hold of this organization and restore, with the actor and the evidence",
+        f"WHERE restore_effect_holds.organization_id = '{ORG.hex}' AND restore_effect_holds.restore_id = '{JOB.hex}' AND restore_effect_holds.released_at IS NULL"
+        in update
+        and "released_by='op'" in update
+        and f"release_evidence_sha256='{'ab' * 32}'" in update
+        and seen[0][0] == ORG,
+    )
+    # release_hold returns the released hold, not another of the organization's
+    mine, theirs = (
+        hold_row(released=True, restore=JOB),
+        hold_row(released=True, restore=uuid.uuid4()),
+    )
+
+    def two_rows(session: Any, organization_id: Any, statement: Any) -> Any:
+        return (
+            FakeRows([theirs, mine])
+            if "SELECT" in str(statement)
+            else FakeRows([hold_row(released=False, restore=JOB)])
+        )
+
+    eh.execute_tenant_scoped = two_rows
+    try:
+        got = eh.release_hold(
+            Tripwire(), ORG, restore_id=JOB, actor="op", evidence_sha256="ab" * 32
+        )
+    finally:
+        eh.execute_tenant_scoped = original
+    check(
+        "G: release_hold returns the hold it released, not another of the organization's",
+        got.restore_id == JOB and got.released,
+    )
+    del other
+    # the environment gate calls the gate with the session it opened, about this organization
+    calls: list[tuple[Any, uuid.UUID]] = []
+    saved = (eh.tenant_scoped_session_for, eh.assert_effects_released)
+
+    @contextlib.contextmanager
+    def scoped(factory: Any, context: Any) -> Iterator[Any]:
+        yield ("session", context.organization_id, factory)
+
+    eh.tenant_scoped_session_for = scoped  # type: ignore[assignment]
+    eh.assert_effects_released = lambda session, org: calls.append((session, org))  # type: ignore[assignment]
+    try:
+        eh.assert_effects_released_from_environment({}, ORG, session_factory="factory")  # type: ignore[arg-type]
+    finally:
+        eh.tenant_scoped_session_for, eh.assert_effects_released = saved  # type: ignore[assignment]
+    check(
+        "G: the environment gate runs the hold check in a tenant-scoped session for this organization",
+        calls == [(("session", ORG, "factory"), ORG)],
+    )
+    factory = eh._session_factory("postgresql+psycopg://u:p@127.0.0.1:1/d")
+    check(
+        "G: the production reader's sessions never expire their rows on commit",
+        factory.kw["expire_on_commit"] is False,
+    )  # type: ignore[attr-defined]
 
 
 # ----------------------------------------------------------------------------- migration
@@ -1025,6 +1516,8 @@ def main() -> None:
     part_b_default_reader()
     part_c_store()
     part_d_orchestrator()
+    part_f_helpers()
+    part_g_store_extras()
     part_e_migration()
     if FAILURES:
         print(f"{CRITERION}: {len(FAILURES)} failure(s)")
