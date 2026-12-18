@@ -50,6 +50,8 @@ import json
 import logging
 import sys
 import uuid
+from collections.abc import Callable
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -315,15 +317,73 @@ def _discard_secrets(
         )
 
 
+@dataclass(frozen=True)
+class CreatedConnectionSecrets:
+    """FTF-H012-F6: what a create's cleanup needs, read from the new row while its session is
+    open (before the COMMIT). After a COMMIT that went through and then raised, the ORM row is
+    expired and detached: reading it then fails, so the cleanup never reads the row object."""
+
+    connection_id: uuid.UUID
+    organization_id: uuid.UUID
+    holds_secrets: bool
+
+
+def created_connection_secrets(connection: DatasetSourceConnection) -> CreatedConnectionSecrets:
+    return CreatedConnectionSecrets(
+        connection_id=connection.id,
+        organization_id=connection.organization_id,
+        holds_secrets=bool(
+            connection.credential_secret_ref or connection.connection_config_encrypted_ref
+        ),
+    )
+
+
+def _definitely_uncommitted(
+    fresh_session: Callable[[], AbstractContextManager[Session]],
+    context: TenantContext,
+    connection: CreatedConnectionSecrets,
+) -> bool:
+    """FTF-H012-F6: True only when a fresh session (the caller's own tenant scope) definitely reads
+    no row with this connection's id. A COMMIT that raised may still have committed (the server
+    committed, then the connection dropped): the row then exists and its secrets must stay. A
+    check that fails is not an answer, so it is False (keep: the backstop sweep owns what is
+    left) and logged by exception class only."""
+    try:
+        with fresh_session() as session:
+            statement = select(DatasetSourceConnection.id).where(
+                DatasetSourceConnection.id == connection.connection_id
+            )
+            found = execute_tenant_scoped(session, context.organization_id, statement).first()
+    except Exception as exc:  # noqa: BLE001 -- an unknown outcome keeps the secrets
+        _LOGGER.warning(
+            "could not tell whether dataset source %s was committed; its secrets are kept: %s",
+            connection.connection_id,
+            type(exc).__name__,
+        )
+        return False
+    return found is None
+
+
 def discard_connection_secrets(
-    secret_manager_config: OpenBaoConfig | None, connection: DatasetSourceConnection
+    secret_manager_config: OpenBaoConfig | None,
+    connection: CreatedConnectionSecrets,
+    *,
+    fresh_session: Callable[[], AbstractContextManager[Session]],
+    context: TenantContext,
 ) -> None:
     """FTF-H012-F5: best-effort removal of a created connection's secrets when its create was not
-    committed after all (the caller's COMMIT failed). Nothing to do for a connection that holds no
-    secret ref; a failure to remove is logged, never raised over the caller's own error."""
-    holds = connection.credential_secret_ref or connection.connection_config_encrypted_ref
-    if holds and secret_manager_config is not None:
-        _discard_secrets(secret_manager_config, connection.organization_id, connection.id)
+    committed after all (the caller's COMMIT, or anything after the create, failed). Nothing to do
+    for a connection that holds no secret ref; a failure to remove is logged, never raised over
+    the caller's own error. FTF-H012-F6: removed only when a fresh session reads no such row (a
+    COMMIT error is ambiguous: the row may have been committed, and its secrets are then kept)."""
+    if (
+        connection.holds_secrets
+        and secret_manager_config is not None
+        and _definitely_uncommitted(fresh_session, context, connection)
+    ):
+        _discard_secrets(
+            secret_manager_config, connection.organization_id, connection.connection_id
+        )
 
 
 def validate_connection_config(source_type: str, connection_config: object) -> None:

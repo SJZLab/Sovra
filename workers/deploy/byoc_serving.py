@@ -67,6 +67,9 @@ from workers.deploy.byoc_serving_manifests import (
 )
 from workers.deploy.serving_pod import (
     POD_OUTCOME_CODES,
+    POD_PROBE_INTERVAL_S,
+    POD_STARTUP_FLOOR_S,
+    POD_STOP_GRACE_S,
     TERMINATION_MESSAGE_MAX_BYTES,
     PodPlan,
     plan_arguments,
@@ -432,6 +435,10 @@ class ByocServingSettings:
     max_serving_seconds: int
     startup_timeout_s: float = 900.0
     poll_interval_s: float = 5.0
+    # FTF-1006-P2b-A2-F1: allowance for clock skew between this controller and the pod's node
+    # (normal NTP skew) and for reporting, kept between the pod's deadline and this controller's
+    # own close (`SOVRA_SERVING_POD_DEADLINE_BUFFER_S`)
+    pod_deadline_buffer_s: float = 30.0
 
     def __post_init__(self) -> None:
         if not _DIGEST_IMAGE.fullmatch(self.image):
@@ -445,6 +452,31 @@ class ByocServingSettings:
             or not 60 <= self.max_serving_seconds <= 7 * 24 * 3600
         ):
             raise ValueError("the maximum serving duration must lie in [60 s, 7 days]")
+        if not 0 <= self.pod_deadline_buffer_s <= 600:
+            raise ValueError("the pod deadline buffer must lie in [0 s, 600 s]")
+        if not self.startup_timeout_s - self.pod_deadline_margin_s >= POD_STARTUP_FLOOR_S:
+            raise ValueError(
+                "the startup timeout leaves a pod less than its startup floor before its "
+                "deadline: raise it or lower the pod deadline buffer"
+            )
+
+    @property
+    def pod_deadline_margin_s(self) -> float:
+        """FTF-1006-P2b-A2-F1: how far ahead of this controller's own close the pod's absolute
+        deadline is set, so this controller reads the pod's own ending first: past its deadline
+        the pod notices within one probe round (`readiness_window_s` at its probe interval),
+        stops its engine within its stop grace, and this controller reads the ended Job within
+        one poll interval; the declared buffer covers clock skew between the two."""
+        from workers.deploy.adapters.vllm_adapter.vllm_serving_controller import (
+            readiness_window_s,
+        )
+
+        return (
+            self.pod_deadline_buffer_s
+            + readiness_window_s(POD_PROBE_INTERVAL_S)
+            + POD_STOP_GRACE_S
+            + self.poll_interval_s
+        )
 
     @classmethod
     def from_environment(cls, env: Mapping[str, str]) -> ByocServingSettings:
@@ -484,6 +516,7 @@ class ByocServingSettings:
             max_serving_seconds=int(required("SOVRA_SERVING_BYOC_MAX_SERVING_SECONDS")),
             startup_timeout_s=float(env.get("SOVRA_SERVING_STARTUP_TIMEOUT_S", "900")),
             poll_interval_s=float(env.get("SOVRA_SERVING_PROBE_INTERVAL_S", "5")),
+            pod_deadline_buffer_s=float(env.get("SOVRA_SERVING_POD_DEADLINE_BUFFER_S", "30")),
         )
 
     @property
@@ -505,6 +538,7 @@ class ByocServingController:
         pod_entry: tuple[str, ...],
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
+        wall_clock: Callable[[], float] = time.time,
         emit: Callable[[dict[str, object]], None] = lambda _event: None,
     ) -> None:
         self._organization_id = organization_id
@@ -515,6 +549,7 @@ class ByocServingController:
         self._pod_entry = pod_entry
         self._clock = clock
         self._sleep = sleep
+        self._wall_clock = wall_clock
         self._emit = emit
 
     # -- start ---------------------------------------------------------------------------------
@@ -596,6 +631,12 @@ class ByocServingController:
             engine_port=self._settings.engine_port,
             deployment_id=str(deployment_id),
             adapters=references,
+            # FTF-1006-P2b-A2-F1: an absolute deadline ahead of this controller's own close (which
+            # starts later, once the Job exists): the pod's schedule and pull time come out of
+            # its budget, so it always ends first and reports its own cause
+            startup_deadline_utc=self._wall_clock()
+            + self._settings.startup_timeout_s
+            - self._settings.pod_deadline_margin_s,
         )
         job = KubernetesJobRequest(
             holder_ref=f"serving:{project_id}:{deployment_key}",

@@ -49,6 +49,10 @@ export const DATABASE_BUSY = "database_busy";
  * FTF-LOOP-0-F1). */
 export const DATABASE_UNAVAILABLE = "database_unavailable";
 
+/** FTF-LOOP0-F2: the API's code for a database connection lost during COMMIT (503, no
+ * `Retry-After`): the change may have landed, so the user checks before retrying. */
+export const DATABASE_OUTCOME_UNKNOWN = "database_outcome_unknown";
+
 /** True for the API's busy-database answer: a 5xx whose code is `database_busy`. */
 export function isDatabaseBusy(status: number, detail: string | null | undefined): boolean {
   return isServerFailure(status) && detail === DATABASE_BUSY;
@@ -76,6 +80,13 @@ export function serverError(
       message: phrase("databaseBusy", locale),
       kind: "retry",
       recoveryText: phrase("databaseBusyNext", locale),
+    };
+  }
+  if (detail === DATABASE_OUTCOME_UNKNOWN) {
+    return {
+      message: phrase("databaseOutcomeUnknown", locale),
+      kind: "verify-state",
+      recoveryText: phrase("databaseOutcomeUnknownNext", locale),
     };
   }
   if (detail === DATABASE_UNAVAILABLE) {

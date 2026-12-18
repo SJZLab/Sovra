@@ -234,6 +234,8 @@ def part_r() -> None:
         "tenant_scoped_session_for": session_for,
         "create_dataset_source_connection": create,
         "_serialize": lambda row: {"row": row},
+        # FTF-H012-F6: the route snapshots what its cleanup needs from the created row
+        "created_connection_secrets": lambda row: row,
     }
     saved = {name: getattr(dsr, name) for name in replaced}
     for name, value in replaced.items():

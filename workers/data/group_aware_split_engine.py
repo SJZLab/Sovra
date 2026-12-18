@@ -31,6 +31,9 @@ Negative acceptance ("Same conversation/template/customer case family cannot
 cross split boundaries; no final-driven reshuffling"): `verify_manifest`
 recomputes the hash and independently re-checks that no group spans two roles
 and that the counts match, so a tampered or hand-edited manifest is refused.
+Its assignments must be strictly ascending by record_id (every producer sorts
+them): an out-of-order manifest is refused with "manifest assignments are not
+in record_id order" (FTF-0517-F1), even when its hash and counts match.
 The engine accepts no outcome, score or metric input at all, so a final result
 cannot drive a reshuffle; changing the seed or strategy is a new manifest, not
 an edit. A role with no records makes the manifest `insufficient` (never
@@ -303,29 +306,119 @@ def _check_manifest_shape(manifest: SplitManifest) -> None:
             raise SplitEngineError("manifest has a malformed assignment")
 
 
-def verify_manifest(manifest: SplitManifest) -> None:
-    """Raise SplitEngineError unless the manifest is untampered and group-isolated."""
-    if not isinstance(manifest, SplitManifest):
-        raise SplitEngineError("manifest must be a SplitManifest")
-    _check_manifest_shape(manifest)
-    if manifest.manifest_sha256 != compute_manifest_sha256(manifest):
-        raise SplitEngineError("manifest hash does not match its content")
+def _stream_manifest_sha256(manifest: SplitManifest) -> str:
+    """`compute_manifest_sha256` without building the body or its JSON text: sha256 is fed the
+    same bytes `json.dumps(body, sort_keys=True, separators=(",", ":"))` produces, piece by
+    piece (keys in sorted order: assignments, cutoff, ratios, seed, strategy). The shape must
+    already have been checked (`_check_manifest_shape`)."""
+    digest = hashlib.sha256(b'{"assignments":[')
+    assignments = manifest.assignments
+    for start in range(0, len(assignments), _HASH_CHUNK):
+        # A chunk's JSON list without its brackets is exactly its slice of the whole list.
+        chunk = json.dumps(
+            [list(entry) for entry in assignments[start : start + _HASH_CHUNK]],
+            separators=(",", ":"),
+        )
+        digest.update((b"," if start else b"") + chunk[1:-1].encode())
+    digest.update(b'],"cutoff":' + json.dumps(manifest.cutoff).encode())
+    digest.update(b',"ratios":' + json.dumps(list(manifest.ratios), separators=(",", ":")).encode())
+    digest.update(b',"seed":' + json.dumps(manifest.seed).encode())
+    digest.update(b',"strategy":' + json.dumps(manifest.strategy).encode() + b"}")
+    return digest.hexdigest()
+
+
+_ROLE_INDEX = {role: index for index, role in enumerate(ROLES)}
+_HASH_CHUNK = 4096  # entries encoded at a time by the streamed hash (bounded temporary text)
+
+
+def _group_digest(group_id: str) -> int:
+    return int.from_bytes(
+        hashlib.blake2b(group_id.encode("utf-8", "surrogatepass"), digest_size=16).digest(), "big"
+    )
+
+
+def _exact_groups(
+    manifest: SplitManifest, only: frozenset[int] | None = None
+) -> tuple[bool, tuple[tuple[str, int, int], ...] | None]:
+    """The exact pass: whether a group spans two roles and, over every entry (`only` is None),
+    the exact counts. With `only`, just the entries whose group digest is in it are read (the
+    crossing confirmation) and no counts are returned."""
     roles_in_group: dict[str, set[str]] = {}
     role_by_record: dict[str, str] = {}
     group_by_record: dict[str, str] = {}
-    for entry in manifest.assignments:
-        # Entry structure and field types were validated by _check_manifest_shape.
-        record_id, role, group_id = entry
-        if role not in _IS_EVAL:
-            raise SplitEngineError("manifest has an unknown role")
+    for record_id, role, group_id in manifest.assignments:
+        if only is not None and _group_digest(group_id) not in only:
+            continue
         roles_in_group.setdefault(group_id, set()).add(role)
-        role_by_record[record_id] = role
-        group_by_record[record_id] = group_id
-    if any(len(roles) > 1 for roles in roles_in_group.values()):
-        raise SplitEngineError("a group crosses a split boundary")
-    if len(role_by_record) != len(manifest.assignments):
-        raise SplitEngineError("manifest has a duplicate record_id")
-    counts = _counts(role_by_record, group_by_record)
+        if only is None:
+            role_by_record[record_id] = role
+            group_by_record[record_id] = group_id
+    crossing = any(len(roles) > 1 for roles in roles_in_group.values())
+    return crossing, None if only is not None else _counts(role_by_record, group_by_record)
+
+
+def verify_manifest(manifest: SplitManifest) -> None:
+    """Raise SplitEngineError unless the manifest is untampered and group-isolated.
+
+    Memory (FTF-0517-F1): beyond the manifest the caller holds, one 128-bit digest of each
+    entry's group packed with its role, about 57 B per record in a list sorted in place, so
+    about 57 MB at 1,000,000 records; the hash is streamed. Assignments must be strictly
+    ascending by record_id (every producer sorts them): an equal neighbour is "manifest has a
+    duplicate record_id", any other step back "manifest assignments are not in record_id
+    order". Those two checks, and "manifest has an unknown role", run in the first pass, so on
+    a manifest with several defects they are reported before a crossing group (the certified
+    verifier reported the crossing first); every defect is still refused, and one defect alone
+    gives the certified message.
+    Groups are checked on the sorted digests: a digest seen with two roles, or per-role counts
+    that differ from the manifest's, are confirmed by an exact pass before anything is refused
+    (the flagged digests' groups for a crossing; every entry for the counts), so a digest
+    collision never refuses a valid manifest. A collision can only merge two groups' digests;
+    a false accept would need such a collision (probability about n^2 / 2^129, below 1e-26 at
+    1,000,000 groups) to coincide with tampered counts that match the merged ones."""
+    if not isinstance(manifest, SplitManifest):
+        raise SplitEngineError("manifest must be a SplitManifest")
+    _check_manifest_shape(manifest)
+    if manifest.manifest_sha256 != _stream_manifest_sha256(manifest):
+        raise SplitEngineError("manifest hash does not match its content")
+    keys: list[int] = []
+    records = [0] * len(ROLES)
+    previous: str | None = None
+    for record_id, role, group_id in manifest.assignments:
+        # Entry structure and field types were validated by _check_manifest_shape.
+        index = _ROLE_INDEX.get(role)
+        if index is None:
+            raise SplitEngineError("manifest has an unknown role")
+        if previous is not None and record_id <= previous:
+            if record_id == previous:
+                raise SplitEngineError("manifest has a duplicate record_id")
+            raise SplitEngineError("manifest assignments are not in record_id order")
+        previous = record_id
+        records[index] += 1
+        keys.append(_group_digest(group_id) << 2 | index)
+    keys.sort()
+    groups = [0] * len(ROLES)
+    flagged: set[int] = set()
+    last_digest = last_role = -1
+    for key in keys:
+        digest, index = key >> 2, key & 3
+        if digest != last_digest:
+            groups[index] += 1
+        elif index != last_role:
+            flagged.add(digest)
+            groups[index] += 1
+        last_digest, last_role = digest, index
+    del keys
+    counts = tuple((role, records[i], groups[i]) for i, role in enumerate(ROLES))
+    exact_counts = False
+    if flagged:
+        crossing, _ = _exact_groups(manifest, frozenset(flagged))
+        if crossing:
+            raise SplitEngineError("a group crosses a split boundary")
+        exact_counts = True  # a collision: the digest-based group counts may be off
+    if exact_counts or manifest.counts != counts:
+        _, exact = _exact_groups(manifest)
+        assert exact is not None
+        counts = exact
     if manifest.counts != counts:
         raise SplitEngineError("manifest counts do not match its assignments")
     if manifest.status != _status(counts):

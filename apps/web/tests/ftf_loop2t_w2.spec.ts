@@ -6,6 +6,7 @@ import { describe, expect, test } from "vitest";
 
 import {
   DATABASE_BUSY,
+  DATABASE_OUTCOME_UNKNOWN,
   DATABASE_UNAVAILABLE,
   isServerFailure,
   serverError,
@@ -83,5 +84,29 @@ describe("[LOOP2TW2-MANDATE] project / budget failures on a 5xx", () => {
         mandateFailureMessage({ kind: "http", status: 500, detail: DATABASE_BUSY }, area, locale),
       ).toBe(serverFailureText(500, DATABASE_BUSY, locale));
     }
+  });
+});
+
+// FTF-LOOP0-F2 (A6): a database connection lost during COMMIT -- the change may have landed. The
+// shared text says so and asks the user to check before retrying (verify-state, never "try
+// again" alone), en and ar, never the raw code. Reverting the branch gives the generic "(503)"
+// text with "Wait a minute, then try again": red.
+describe("[LOOP0F2-OUTCOME-UNKNOWN] the shared text for a change that may or may not have landed", () => {
+  test.each(["en", "ar"] as const)("%s", (locale) => {
+    expect(DATABASE_OUTCOME_UNKNOWN).toBe("database_outcome_unknown");
+    const error = serverError(503, DATABASE_OUTCOME_UNKNOWN, locale);
+    expect(error).toEqual({
+      message: PHRASES.databaseOutcomeUnknown[locale],
+      kind: "verify-state",
+      recoveryText: PHRASES.databaseOutcomeUnknownNext[locale],
+    });
+    const text = serverFailureText(503, DATABASE_OUTCOME_UNKNOWN, locale);
+    expect(text).not.toContain("database_outcome_unknown");
+    expect(text).not.toContain(PHRASES.serverProblemNext[locale]);
+    expect(text).not.toContain(PHRASES.databaseBusyNext[locale]);
+  });
+  test("the Arabic text is Arabic", () => {
+    expect(PHRASES.databaseOutcomeUnknown.ar).toMatch(/[؀-ۿ]/);
+    expect(PHRASES.databaseOutcomeUnknownNext.ar).toMatch(/[؀-ۿ]/);
   });
 });

@@ -1146,13 +1146,20 @@ def _check_checkpoints(
 
 
 def trusted_resume_checkpoint(
-    job_directory: Path, checkpoint: Path, training_config_sha256: str
+    job_directory: Path,
+    checkpoint: Path,
+    training_config_sha256: str,
+    *,
+    config: Mapping[str, Any],
 ) -> Path:
     """`checkpoint` -- the exact path the resume config names -- is a checkpoint this supervisor
     published for this job (`<job>/output/checkpoint-N`, the only place it publishes), unchanged
     since: its files re-hash to the published manifest, and it was trained under the same
     resolved config. FTF-0713-P1: none of it is a symbolic link, and the publication's checkpoint
-    hash manifest judges it full-resume eligible (`resume_eligibility`). Anything else is
+    hash manifest judges it full-resume eligible (`resume_eligibility`). FTF-0713-F1: the base the
+    checkpoint was trained on (its manifest's `base_manifest_sha256`) is the base `config` names,
+    as it is on disk now. FTF-0713-F2: the dataloader position the manifest recorded for the step
+    (seed, sample packing, dataloader workers) is the compiled config's. Anything else is
     `resume_incompatible` (Section 17: never a silent restart)."""
     match = _CHECKPOINT.fullmatch(checkpoint.name)
     if match is None or checkpoint.parent != job_directory / "output":
@@ -1182,6 +1189,20 @@ def trusted_resume_checkpoint(
     eligible, reasons = resume_eligibility(document, step)
     if not eligible:
         raise _fail("resume_incompatible", f"not_full_resume_eligible_{reasons[0]}")
+    # The manifest is whole and the publication's own here (resume_eligibility).
+    manifest = document["manifest"]
+    if not same_digest(
+        manifest["model"]["base_manifest_sha256"],
+        base_manifest_sha256(Path(config["base_model"])),
+    ):
+        raise _fail("resume_incompatible", "checkpoint_from_another_base")
+    (entry,) = (e for e in manifest["checkpoints"] if e["step"] == step)
+    position = entry["dataloader_position"]
+    if any(
+        type(position[key]) is not type(config.get(key)) or position[key] != config.get(key)
+        for key in ("seed", "sample_packing", "dataloader_num_workers")
+    ):
+        raise _fail("resume_incompatible", "dataloader_position_differs_from_compiled_config")
     return checkpoint
 
 
@@ -1261,7 +1282,10 @@ def _check_inputs(compiled: CompiledAxolotlInputs, config: Mapping[str, Any], jo
         raise _fail("prepared_cache_present", "prepared_dataset_path_not_empty")
     if "resume_from_checkpoint" in config:
         trusted_resume_checkpoint(
-            job, Path(config["resume_from_checkpoint"]), compiled.training_config_sha256
+            job,
+            Path(config["resume_from_checkpoint"]),
+            compiled.training_config_sha256,
+            config=compiled.config,
         )
 
 
@@ -1546,7 +1570,9 @@ def resume_axolotl_run(
     checkpoint = job_directory / "output" / f"checkpoint-{step}"
     # The resumed run's base is the compiled one, checked before the resume config is written.
     require_compiled_base(compiled.config, compiled_base_sha256)
-    trusted_resume_checkpoint(job_directory, checkpoint, compiled.training_config_sha256)
+    trusted_resume_checkpoint(
+        job_directory, checkpoint, compiled.training_config_sha256, config=compiled.config
+    )
     resumed = compile_resume_config(compiled, job_directory=job_directory, checkpoint=checkpoint)
     return supervise_axolotl_run(
         resumed,

@@ -420,6 +420,16 @@ def section_resume(job: Job, uninterrupted: dict[int, float]) -> None:
         and receipt.get("manifest_sha256") == cm.manifest_sha256(manifest)
         and document.get("generation") == 2,
     )
+    # FTF-0713-F1: the resume ran on the compiled base, and its publication names that base.
+    base = cc.load_compiled_inputs(job.directory, job.digest).base_manifest_sha256
+    check(
+        f"L2 the resume's receipt and its manifest name the base the compile recorded "
+        f"({receipt.get('base_manifest_sha256')} vs {base})",
+        isinstance(base, str)
+        and receipt.get("base_manifest_sha256") == base
+        and manifest.get("model", {}).get("base_manifest_sha256") == base
+        and document.get("base_manifest_sha256") == base,
+    )
     check(
         f"L2 every checkpoint of the new publication is full-resume eligible "
         f"({[(e.get('step'), e.get('not_eligible_reasons')) for e in manifest.get('checkpoints', [])]})",
