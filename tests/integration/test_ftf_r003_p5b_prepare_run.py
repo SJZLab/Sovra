@@ -58,6 +58,7 @@ Run as CI does: uv run --no-sync python3 tests/integration/test_ftf_r003_p5b_pre
 from __future__ import annotations
 
 import argparse
+import base64
 import contextlib
 import dataclasses
 import hashlib
@@ -66,6 +67,7 @@ import io
 import ipaddress
 import json
 import os
+import secrets
 import shutil
 import sys
 import tempfile
@@ -123,6 +125,66 @@ CHECKS = [0]
 GIB = 1 << 30
 HOLDER, WORKER = "holder-r003p5b", "worker-r003p5b"
 HEARTBEATS = "compute_lease_heartbeats"
+
+
+def _check_published_checkpoints(
+    live: Any, job: str, directory: Path, result: dict[str, Any]
+) -> None:
+    """FTF-0712-P3 on the real stores: the run published its checkpoints to the live SeaweedFS
+    bucket and advanced the real pointer; the head is the last checkpoint, its sha the stored
+    manifest's, and the pointer's checkpoint reads back whole through `read_through_pointer`."""
+    from workers.training.checkpoint_object_store import CheckpointStorage, S3CheckpointStore
+    from workers.training.checkpoint_publisher import read_through_pointer
+
+    from app.db.tenant_context import tenant_scoped_session_for
+    from app.training.checkpoint_pointer_store import checkpoint_head
+
+    steps = sorted(
+        int(p.name.split("-")[1]) for p in (directory / "output").iterdir()
+        if p.name.startswith("checkpoint-")
+    )  # fmt: skip
+    outcome = result.get("checkpoints") or {}
+    check(
+        f"L2 FTF-0712-P3 the run published its checkpoints ({outcome}, local {steps})",
+        outcome.get("status") == "PUBLISHED" and steps and outcome.get("last_step") == steps[-1],
+    )
+    if not steps:
+        return
+    factory = live.env.factory
+    with tenant_scoped_session_for(factory, live.w.ctx) as session:
+        head = checkpoint_head(session, live.w.ctx, uuid.UUID(job))
+    check(
+        f"L2 FTF-0712-P3 the real pointer's head is the last checkpoint ({head})",
+        head is not None and head.step == steps[-1] and head.generation == 1,
+    )
+    if head is None:
+        return
+    endpoint = dataclasses.replace(live.artifact_endpoint)
+    storage = CheckpointStorage(
+        endpoint=endpoint, credentials=live.checkpoint_credentials,
+        bucket=live.checkpoint_bucket, sse_c_key=live.checkpoint_sse_c,
+    )  # fmt: skip
+    raw = S3Client(endpoint, live.checkpoint_credentials)
+    manifest, _meta = raw.get_object(
+        live.checkpoint_bucket, f"{head.manifest_prefix}/manifest.json",
+        sse_c_headers=storage.sse_c_headers(),
+    )  # fmt: skip
+    check(
+        "L2 FTF-0712-P3 the head's sha is the stored manifest's (SSE-C, live bucket)",
+        hashlib.sha256(manifest).hexdigest() == head.manifest_sha256,
+    )
+    got = read_through_pointer(
+        store=S3CheckpointStore(storage, live.org), manifest_prefix=head.manifest_prefix,
+        manifest_sha256=head.manifest_sha256, run_id=job, min_epoch=head.fencing_epoch,
+        signing_key=live.signing_key,
+    )  # fmt: skip
+    local = directory / "output" / f"checkpoint-{steps[-1]}"
+    check(
+        "L2 FTF-0712-P3 the pointer's checkpoint reads back whole and equals the local files",
+        got.step == steps[-1]
+        and {n: d for n, d in got.shards.items()}
+        == {p.name: p.read_bytes() for p in local.iterdir()},
+    )
 
 
 def s3_fixture() -> tuple[Any, Any]:
@@ -292,6 +354,7 @@ class Live:
             "SOVRA_HEARTBEAT_EXPIRY_SECONDS": "60",
             "SOVRA_TRAINING_WORK_DIR": str(self.work),
             **self._storage_environment(artifact_credentials),
+            **self._checkpoint_environment(artifact_credentials),
         }
         self.boundary_file = self._write_boundary(training=True)
         self.boundary_without_training = self._write_boundary(training=False)
@@ -365,6 +428,42 @@ class Live:
                 }
             )
         return environ
+
+    def _checkpoint_environment(self, credentials: Any) -> dict[str, str]:
+        """FTF-0712-P3, with a live object store: the run publishes its checkpoints for real, to a
+        private checkpoint bucket of this run on the same SeaweedFS (`SOVRA_CHECKPOINT_*`), with
+        the pointer in the real database. The signing key is the secret manager's, swapped (as
+        the identity key is)."""
+        self.signing_key = secrets.token_bytes(32)
+        self.checkpoint_sse_c = secrets.token_bytes(32)
+        if self.object_store != "seaweedfs":
+            return {}
+        endpoint = self.artifact_endpoint
+        self.checkpoint_bucket = f"ftf-ckpt-{uuid.uuid4().hex[:12]}"
+        S3Client(endpoint, credentials).create_bucket(self.checkpoint_bucket)
+        self.checkpoint_credentials = credentials
+        return {
+            "SOVRA_CHECKPOINT_STORE_SCHEME": endpoint.scheme,
+            "SOVRA_CHECKPOINT_STORE_HOST": endpoint.host,
+            "SOVRA_CHECKPOINT_STORE_PORT": str(endpoint.port),
+            "SOVRA_CHECKPOINT_STORE_REGION": endpoint.region,
+            "SOVRA_CHECKPOINT_STORE_ACCESS_KEY": credentials.access_key,
+            "SOVRA_CHECKPOINT_STORE_SECRET_KEY": credentials.secret_key,
+            "SOVRA_CHECKPOINT_STORE_BUCKET": self.checkpoint_bucket,
+            "SOVRA_CHECKPOINT_SSE_C_KEY": base64.b64encode(self.checkpoint_sse_c).decode(),
+            "SOVRA_CHECKPOINT_SIGNING_KEY_REF": "openbao://secret/data/ftf-r003-p5b#checkpoint",
+        }
+
+    def _checkpoints(self, environ: Any) -> Any:
+        if self.object_store != "seaweedfs":
+            return RecordingCheckpoints()
+        from workers.training.checkpoint_publishing import publishing_from_environment
+
+        return publishing_from_environment(
+            environ,
+            request_id=f"ftf-r003-p5b-{uuid.uuid4()}",
+            resolve_signing_key=lambda _environ: self.signing_key,  # the secret manager, swapped
+        )
 
     def _write_boundary(self, *, training: bool) -> Path:
         """A private boundary manifest FILE, as a deployed placement has: the platform database
@@ -552,8 +651,9 @@ class Live:
             patches["JOB_SOURCE"] = self._job_source
         if not self.real_packager:
             patches["ADAPTER_PACKAGER"] = lambda environ: _RecordingPackager(self.packaged)
-        # FTF-0712-P3: the run's checkpoint publishing (its real-storage proof is FTF-0712-P3's)
-        patches["CHECKPOINT_PUBLISHING"] = lambda environ: RecordingCheckpoints()
+        # FTF-0712-P3: with a live object store the run publishes its checkpoints to real storage
+        # and the real pointer; without one, to the in-memory doubles
+        patches["CHECKPOINT_PUBLISHING"] = self._checkpoints
         saved = {name: getattr(cli, name) for name in patches}
         saved_boundary = os.environ.get(pb.BOUNDARY_ENV_VAR)
         out, err = io.StringIO(), io.StringIO()
@@ -762,6 +862,8 @@ def section_prepare_and_run(live: Live) -> None:
         and receipt.get("training_config_sha256") == live.experiment.config_sha256
         and receipt.get("publication_generation") == 1,
     )
+    if live.object_store == "seaweedfs":
+        _check_published_checkpoints(live, job, directory, result)
     check(
         "L2 the publication the receipt names exists",
         (directory / "publication.json").is_file()
