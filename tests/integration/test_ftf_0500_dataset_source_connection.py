@@ -24,6 +24,12 @@ credential/connection_config value supplied at connection-creation time is
 proven to reach a real OpenBao KV v2 path, resolved back directly against
 that same live server, never merely asserted from this task's own claim.
 
+FTF-H012-F2, on the same real services: create with OpenBao unreachable (nothing listens at the
+configured address) and with OpenBao refusing the Factory's token (a real read-only policy, 403)
+answers 503 `secret_manager_unavailable`; a create whose real row insert fails after both secrets
+reached the real OpenBao (a taken display name) leaves no secret path behind; no row in any case.
+FTF-H012-F3: that taken display name answers 409 `display_name_taken`, as target create does.
+
 Requires a real Postgres reachable at `SOVRA_DATABASE_URL` (the migration
 owner role) plus `SOVRA_APP_DB_PASSWORD`, and a `bao` (or `vault`-API-
 compatible) binary on `PATH` (or `SOVRA_BAO_BINARY` pointing at one
@@ -221,6 +227,31 @@ def _request(
 
 BAO_ADDRESS = "http://127.0.0.1:18500"
 BAO_ROOT_TOKEN = f"sovra-ci-test-{uuid.uuid4().hex}"
+
+
+def _bao(method: str, path: str, token: str, body: dict[str, object] | None = None) -> Any:
+    """One request to the real OpenBao dev server; None for a 404 (an absent path)."""
+    request = urllib.request.Request(
+        f"{BAO_ADDRESS}{path}",
+        method=method,
+        data=None if body is None else json.dumps(body).encode("utf-8"),
+        headers={"X-Vault-Token": token, "Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:  # noqa: S310 -- loopback
+            raw = response.read()
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return None
+        raise
+    return json.loads(raw) if raw else {}
+
+
+def _stored_connection_paths(org_id: uuid.UUID) -> set[str]:
+    """FTF-H012-F2: every connection path the real OpenBao holds for an organization
+    (`secret/metadata/dataset-sources/<org>/`, listed with the root token)."""
+    listed = _bao("LIST", f"/v1/secret/metadata/dataset-sources/{org_id}/", BAO_ROOT_TOKEN)
+    return set(listed["data"]["keys"]) if listed else set()
 
 
 def _wait_for_bao_health(timeout_seconds: float = 15.0) -> None:
@@ -729,6 +760,100 @@ def _run_checks(migration_url: str, app_password: str) -> None:
             "dangling connection with no real credential behind its ref",
             leaked == 0,
         )
+
+    # -- FTF-H012-F2: the secret manager down, refusing the token, or a create failing after its
+    # secrets were written -- a typed 503 where the backend failed, and in every case no row and
+    # no secret left in the real OpenBao --
+    def router_with(config: smi.OpenBaoConfig) -> FastAPI:
+        built = FastAPI()
+        built.include_router(
+            build_dataset_source_connection_router(
+                session_factory,
+                principal_resolver=fixture.principal_resolver,
+                role_lookup=fixture.role_lookup,
+                secret_manager_config_factory=lambda: config,
+            )
+        )
+        return built
+
+    def rows_named(name: str) -> int:
+        with Session(owner_engine) as session:
+            return session.execute(
+                text("select count(*) from dataset_source_connections where display_name = :n"),
+                {"n": name},
+            ).scalar_one()
+
+    def create(base: str, name: str) -> _Response:
+        return _request(
+            base,
+            "POST",
+            collection_path(org1_id, project1_id),
+            principal=org1_mle,
+            payload={
+                "source_type": "upload",
+                "display_name": name,
+                "allowed_purposes": ["training"],
+                "security_classification": "internal",
+                "credential": "h012-f2-credential",
+                "connection_config": {"note": "h012-f2"},
+            },
+        )
+
+    # a read-only token: it may read a path (the merge read) but never write one
+    _bao(
+        "PUT",
+        "/v1/sys/policies/acl/h012-f2-read-only",
+        BAO_ROOT_TOKEN,
+        {"policy": 'path "secret/*" { capabilities = ["read", "list"] }'},
+    )
+    read_only = _bao(
+        "POST",
+        "/v1/auth/token/create",
+        BAO_ROOT_TOKEN,
+        {"policies": ["h012-f2-read-only"], "no_default_policy": True},
+    )["auth"]["client_token"]
+    down = smi.OpenBaoConfig(address=f"http://127.0.0.1:{free_port()}", token=BAO_ROOT_TOKEN)
+    for label, config, name in (
+        ("OpenBao unreachable (nothing listens at the configured address)", down, "h012-f2-down"),
+        (
+            "OpenBao refusing the Factory's token (403, a read-only policy)",
+            smi.OpenBaoConfig(address=BAO_ADDRESS, token=read_only),
+            "h012-f2-denied",
+        ),
+    ):
+        before = _stored_connection_paths(org1_id)
+        with _running_app(router_with(config)) as base_url:
+            r = create(base_url, name)
+        check(
+            "FTF-H012-F2",
+            f"{label}: create answers 503 secret_manager_unavailable ({r.status} {r.body[:120]!r})",
+            r.status == 503 and json.loads(r.body) == {"detail": "secret_manager_unavailable"},
+        )
+        after = _stored_connection_paths(org1_id)
+        check(
+            "FTF-H012-F2",
+            f"{label}: no row and no secret afterwards ({rows_named(name)} row(s), "
+            f"new paths {sorted(after - before)})",
+            rows_named(name) == 0 and after == before,
+        )
+    # both fields written to the real OpenBao, then the real row insert fails (the project's
+    # display name is taken: the unique constraint): the create's own path is gone afterwards
+    before = _stored_connection_paths(org1_id)
+    with _running_app(router_with(bao_config)) as base_url:
+        r = create(base_url, "prod-support-bucket")
+    after = _stored_connection_paths(org1_id)
+    check(
+        "FTF-H012-F2",
+        f"a create whose row insert fails after both secrets were written leaves no secret in "
+        f"the real OpenBao ({r.status}, new paths {sorted(after - before)})",
+        after == before and rows_named("prod-support-bucket") == 1,
+    )
+    check(
+        "FTF-H012-F3",
+        f"... and that taken display name answers 409 display_name_taken, as target create does "
+        f"({r.status} {r.body[:80]!r})",
+        r.status == 409 and json.loads(r.body) == {"detail": "display_name_taken"},
+    )
 
     # -- grant-surface: the restricted sovra_app role cannot DELETE a
     # dataset_source_connections row directly --

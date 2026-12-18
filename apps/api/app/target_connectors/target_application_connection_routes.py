@@ -55,6 +55,7 @@ if str(_REPO_ROOT) not in sys.path:
 
 from packages.litellm_client.secret_manager_integration import (  # noqa: E402
     OpenBaoConfig,
+    SecretAccessDeniedError,
     SecretBackendError,
     SecretManagerConfigurationError,
 )
@@ -252,9 +253,10 @@ def build_target_application_connection_router(
             raise HTTPException(status_code=404, detail="project_not_found") from exc
         except TargetApplicationConnectionConfigurationError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
-        except SecretBackendError as exc:
+        except (SecretAccessDeniedError, SecretBackendError) as exc:
             # FTF-LOOP-F2: the secret manager failed (unreachable, refused, malformed): a typed
-            # outage, never an untyped 500 (Law 17). No row was written.
+            # outage, never an untyped 500 (Law 17). No row was written. FTF-H012-F2: its refusal
+            # of the Factory's own token (403) too, as ingestion start answers the same pair.
             raise HTTPException(status_code=503, detail="secret_manager_unavailable") from exc
         except IntegrityError as exc:
             # FTF-LOOP-F2: the display name is already used in this project.
