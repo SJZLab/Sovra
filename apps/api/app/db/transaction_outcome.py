@@ -41,22 +41,32 @@ _STATUS = text("SELECT pg_xact_status(CAST(CAST(:transaction_id AS text) AS xid8
 
 
 def current_transaction_id(session: Session) -> int | None:
-    """The id of `session`'s open transaction (`txid_current()`), or None when it cannot be read
-    (not PostgreSQL, or the read failed): the caller then never removes anything on a COMMIT
-    error. Called after the transaction has written, so it already has an id. The read runs
-    under a SAVEPOINT: a failed statement (a query cancel, a timeout) would otherwise leave the
-    whole transaction aborted, and its COMMIT then rolls back without raising, so the create
-    would answer success for a row never committed. Rolled back to the savepoint, the create's
-    own writes still commit (with no id, so a later COMMIT error keeps its secrets).
-    `txid_current()` inside a savepoint is still the top-level transaction's id."""
+    """The id of `session`'s open transaction (`txid_current()`), or None when it is not
+    PostgreSQL or the read itself failed: the caller then never removes anything on a COMMIT
+    error. Called after the transaction has written, so it already has an id.
+
+    Only the read's own failure is absorbed, and only once its SAVEPOINT has rolled back: a
+    failed statement (a query cancel, a timeout) leaves the whole transaction aborted, its COMMIT
+    then rolls back without raising, and the create would answer success for a row never
+    committed. Rolled back to the savepoint, the create's own writes still commit (with no id,
+    so a later COMMIT error keeps its secrets). A failure of the SAVEPOINT, its RELEASE or its
+    ROLLBACK TO is not absorbed: the transaction may be aborted, so the error propagates and the
+    create fails visibly (its stored secrets are left to the backstop sweep). SQLAlchemy emits
+    the SAVEPOINT with the first statement inside it, so its failure surfaces as the read's:
+    after the rollback, `SELECT 1` proves the transaction still usable, and raises (propagated)
+    when it is aborted. `txid_current()` inside a savepoint is still the top-level id."""
+    if session.get_bind().dialect.name != "postgresql":
+        return None
+    savepoint = session.begin_nested()
     try:
-        if session.get_bind().dialect.name != "postgresql":
-            return None
-        with session.begin_nested():
-            return int(session.execute(text("SELECT txid_current()")).scalar_one())
+        transaction_id = int(session.execute(text("SELECT txid_current()")).scalar_one())
     except Exception as exc:  # noqa: BLE001 -- no id: a later COMMIT error keeps everything
+        savepoint.rollback()
+        session.execute(text("SELECT 1"))  # raises when the transaction is aborted
         _LOGGER.warning("could not read the transaction id: %s", type(exc).__name__)
         return None
+    savepoint.commit()
+    return transaction_id
 
 
 def transaction_outcome(

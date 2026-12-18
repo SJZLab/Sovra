@@ -1480,24 +1480,33 @@ def outcome_problems() -> list[str]:
     if (txo.IN_PROGRESS_RETRIES, txo.IN_PROGRESS_WAIT_SECONDS) != (3, 0.2):
         found.append("the in-progress retries are not the ruled 3 x 200 ms")
 
-    def bound(dialect: str, result: Any = 41) -> Any:
+    def bound(dialect: str, result: Any = 41, fails: str = "") -> Any:
         ran: list[str] = []
+
+        def step(name: str) -> None:
+            ran.append(name)
+            if name == fails:
+                raise OperationalError(name, {}, Exception("canceling statement"))
+
+        class _Savepoint:
+            def commit(self) -> None:
+                step("RELEASE SAVEPOINT")
+
+            def rollback(self) -> None:
+                step("ROLLBACK TO SAVEPOINT")
 
         class _S:
             def get_bind(self) -> Any:
                 return SimpleNamespace(dialect=SimpleNamespace(name=dialect))
 
-            @contextlib.contextmanager
-            def begin_nested(self) -> Any:  # a SAVEPOINT: released, or rolled back on an error
-                ran.append("SAVEPOINT")
-                try:
-                    yield
-                except BaseException:
-                    ran.append("ROLLBACK TO SAVEPOINT")
-                    raise
-                ran.append("RELEASE SAVEPOINT")
+            def begin_nested(self) -> Any:
+                step("SAVEPOINT")
+                return _Savepoint()
 
             def execute(self, statement: Any) -> Any:
+                if str(statement) == "SELECT 1":  # the usable-transaction probe
+                    step("SELECT 1")
+                    return None
                 ran.append(str(statement))
                 if isinstance(result, Exception):
                     raise result
@@ -1514,10 +1523,25 @@ def outcome_problems() -> list[str]:
         session, ran = bound(other)
         if txo.current_transaction_id(session) is not None or ran:
             found.append(f"transaction id on another database ({other!r}): read anyway ({ran})")
-    session, ran = bound("postgresql", OperationalError("SELECT", {}, Exception("x")))
+    failed_read = OperationalError("SELECT", {}, Exception("x"))
+    session, ran = bound("postgresql", failed_read)
     got_id = txo.current_transaction_id(session)
-    if got_id is not None or ran != ["SAVEPOINT", read, "ROLLBACK TO SAVEPOINT"]:
+    if got_id is not None or ran != ["SAVEPOINT", read, "ROLLBACK TO SAVEPOINT", "SELECT 1"]:
         found.append(f"transaction id: a failed read is not None, rolled back ({got_id} {ran})")
+    # the savepoint's own statements failing may leave the transaction aborted: never absorbed
+    # (a SAVEPOINT failure surfaces with the read: the probe then finds the transaction aborted)
+    for fails, result in (
+        ("SAVEPOINT", 41),
+        ("RELEASE SAVEPOINT", 41),
+        ("ROLLBACK TO SAVEPOINT", failed_read),
+        ("SELECT 1", failed_read),
+    ):
+        session, ran = bound("postgresql", result, fails)
+        try:
+            got_id = txo.current_transaction_id(session)
+            found.append(f"transaction id: a failed {fails} was absorbed ({got_id} {ran})")
+        except OperationalError:
+            pass
     return found
 
 

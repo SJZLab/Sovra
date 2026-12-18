@@ -887,6 +887,64 @@ def _run_checks(migration_url: str, app_password: str) -> None:
         and resolved == "ghs_h012-f6-token",
     )
 
+    # -- FTF-H012-F7 (pre-review round 2): the savepoint's own SAVEPOINT or RELEASE fails on
+    # the server. That may leave the transaction aborted, so it is never absorbed: the create
+    # fails visibly (an error, no row), never a 201 for a row its COMMIT silently rolled back --
+    from sqlalchemy import event as _event
+
+    for fails in ("SAVEPOINT", "RELEASE SAVEPOINT"):
+        armed = {"once": True}
+        hooked_engine = create_engine(app_engine.url.render_as_string(hide_password=False))
+
+        def fail_once(
+            _conn: Any,
+            _cursor: Any,
+            statement: str,
+            parameters: Any,
+            _context: Any,
+            _many: bool,
+            *,
+            prefix: str = fails,
+            flag: dict[str, bool] = armed,
+        ) -> tuple[str, Any]:
+            if flag["once"] and statement.startswith(prefix):
+                flag["once"] = False
+                return "SELECT 1 / 0", parameters
+            return statement, parameters
+
+        _event.listen(hooked_engine, "before_cursor_execute", fail_once, retval=True)
+        hooked = FastAPI()
+        hooked.include_router(
+            build_target_application_connection_router(
+                sessionmaker(bind=hooked_engine),
+                principal_resolver=fixture.principal_resolver,
+                role_lookup=fixture.role_lookup,
+                secret_manager_config_factory=lambda: bao_config,
+            )
+        )
+        name = f"h012-f7-{fails.lower().replace(' ', '-')}-fails"
+        with _running_app(hooked) as base_url:
+            answer = _request(
+                base_url,
+                "POST",
+                collection_path(org1_id, project1_id),
+                principal=org1_admin,
+                payload={
+                    "connector_type": "github",
+                    "display_name": name,
+                    "repository_identity": f"acme/{name}",
+                    "repository_url_redacted": f"https://github.com/acme/{name}",
+                    "credential": "ghs_h012-f7-token",
+                },
+            )
+        hooked_engine.dispose()
+        check(
+            "FTF-H012-F7",
+            f"target, the {fails} around the id read fails on the server: the create fails "
+            f"visibly ({answer.status}), no row ({rows_named(name)})",
+            answer.status >= 500 and not armed["once"] and rows_named(name) == 0,
+        )
+
     # -- FTF-H012-F7 (certifier advisory F6-A1): a COMMIT error while the server is still
     # committing. A real create holds its transaction open in a worker thread while the cleanup
     # asks a fresh session for that transaction's status (`pg_xact_status`). No row is visible
