@@ -548,33 +548,66 @@ def test_ensure_reviewer_identity_conflict_poll(env: Env) -> None:
 
 @with_env
 def test_ensure_reviewer_identity_conflict_never_converges(env: Env) -> None:
-    env.server.users["pre"] = {
-        "id": "pre",
-        "username": _username_for(env.org, ISSUER, SUBJECT),
-        "role": "annotator",
+    # FTF-LOOP2N-1-F4 (Law 15): a conflict whose row never appears no longer raises. After the
+    # full bounded poll the user Argilla holds under the identity's own username is ADOPTED when
+    # it is the annotator the Factory creates, and refused (ReviewerIdentityOrphanedError, still
+    # an ArgillaIdentityError) when it holds another role.
+    username = _username_for(env.org, ISSUER, SUBJECT)
+    pre_id = str(uuid.UUID(int=0xADD0))
+    env.server.users[pre_id] = {
+        "id": pre_id,
+        "username": username,
+        "role": "admin",
         "api_key": "k",
     }
     try:
         env.identity()
         outcome = "returned"
     except ArgillaIdentityError as exc:
-        outcome = "raised"
+        outcome = type(exc).__name__
         message = str(exc)
-    check("a conflict with no row ever appearing raises ArgillaIdentityError", outcome == "raised")
+    check(
+        "a conflict with no row whose user holds another role raises the orphaned error",
+        outcome == "ReviewerIdentityOrphanedError",
+    )
     check(
         "it polled the full bounded number of attempts (sleeping between, not after the last)",
         len(env.sleeps) == store._CONFLICT_POLL_ATTEMPTS - 1,
     )
     check(
-        "the error names the attempts and the username",
-        outcome == "raised"
-        and str(store._CONFLICT_POLL_ATTEMPTS) in message
-        and _username_for(env.org, ISSUER, SUBJECT) in message,
+        "the error names the username and the role, and nothing was written",
+        outcome != "returned"
+        and username in message
+        and "admin" in message
+        and env.secret_writes == [],
     )
     check(
         "a revoked-but-not-ArgillaIdentityRevoked error is the plain class",
-        outcome == "raised"
-        and not isinstance(ArgillaIdentityError("x"), ReviewerIdentityRevokedError),
+        not isinstance(ArgillaIdentityError("x"), ReviewerIdentityRevokedError),
+    )
+    env.server.users[pre_id]["role"] = "annotator"
+    env.server.workspaces["someone-elses"] = {"id": str(uuid.UUID(int=0xF0)), "name": "x"}
+    env.server.memberships.add((str(uuid.UUID(int=0xF0)), pre_id))
+    try:
+        env.identity()
+        member = "returned"
+    except ArgillaIdentityError as exc:
+        member = type(exc).__name__
+    check(
+        "an annotator that already belongs to a workspace is not adopted, nothing written",
+        member == "ReviewerIdentityOrphanedError" and env.secret_writes == [],
+    )
+    env.server.memberships.discard((str(uuid.UUID(int=0xF0)), pre_id))
+    env.sleeps.clear()
+    ident = env.identity()
+    check(
+        "the annotator is adopted after the full poll: bound to its id, its key written to its path",
+        str(ident.argilla_user_id) == pre_id
+        and len(env.sleeps) == store._CONFLICT_POLL_ATTEMPTS - 1
+        and len(env.secret_writes) == 1
+        and env.secret_writes[0].get("path") == f"argilla-reviewers/{env.org}/{pre_id}"
+        and env.secret_writes[0].get("value") == "k"
+        and len(env.server.users) == 1,
     )
 
 

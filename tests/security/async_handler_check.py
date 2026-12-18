@@ -108,6 +108,11 @@ NET_CALLS = frozenset(
         "submit_review_response",
         "resolve_scope_endpoint",
         "resolve_org_endpoint",
+        # FTF-LOOP2N-1-F2: the binding resolved after the session closes.
+        "endpoint_of",
+        "owner_api_of",
+        "resolve_binding",
+        "resolve_for_write",
         "ensure_reviewer_identity",
         "resolve_secret_ref",
         "store_secret_ref",

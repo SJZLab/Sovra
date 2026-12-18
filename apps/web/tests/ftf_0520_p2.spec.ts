@@ -437,6 +437,30 @@ test("CP4 refused responses carry the reason, the code and the next step", async
   }
 });
 
+test("LOOP2N1-F4 the gate's 503 and an orphaned reviewer account show their own copy in en and ar", async () => {
+  for (const [status, code] of [
+    [503, "argilla_capacity_exhausted"],
+    [409, "reviewer_identity_orphaned"],
+    [409, "argilla_binding_changed"],
+  ] as const) {
+    for (const locale of ["en", "ar"] as const) {
+      install(readyRoutes(), { [RESPONSES(QUEUE)]: [[status, { detail: code }]] });
+      mount(locale);
+      await settled();
+      await decide(ITEM_A, "accept");
+      await waitFor(() => expect(screen.getByTestId(`item-alert-${ITEM_A}`)).toBeTruthy());
+      const box = screen.getByTestId(`item-alert-${ITEM_A}`);
+      const m = REVIEW_ERRORS[code]!;
+      const label = `${code} ${locale}`;
+      expect(box.textContent, label).toContain(`(${code})`);
+      expect(box.textContent, label).toContain(locale === "ar" ? m.ar : m.en);
+      expect(box.textContent, label).toContain(locale === "ar" ? m.next_ar : m.next_en);
+      expect(within(box).getByRole("alert"), label).toBeTruthy();
+      cleanup();
+    }
+  }
+});
+
 test("H5 prevention: no decision chosen or a rationale over the limit disables Record decision with the reason", async () => {
   mount();
   await settled();
