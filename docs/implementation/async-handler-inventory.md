@@ -447,7 +447,7 @@ Each value was traced in the code (read-only research, FTF-H012-P4-F1).
 - A lock wait that reaches the bound (SQLSTATE 55P03), or a pool with no free connection within its `pool_timeout` (SQLAlchemy defaults: pool_size 5, max_overflow 10, pool_timeout 30 s), answers 503 `database_busy` with `Retry-After: 5`, through app-level handlers.
 - Error codes a client may see for a database outage (the web shows each in the shared server-failure text, `apps/web/components/ui/errors.ts` `serverError`):
   - `database_busy` (503, `Retry-After: 5`): a lock wait (55P03) or statement (57014, FTF-LOOP-2-T-F1) past its bound, or no free pooled connection.
-  - `database_unavailable` (503, `Retry-After: 5`; FTF-LOOP-0-F1): the database cannot be reached right now — a refused or lost connection (no SQLSTATE, class 08 or 53, 57P01-03, an invalidated connection). Answered by `require_role` and the my-role guard during the role lookup (`lookup_role_or_outage`) once FTF-LOOP-0-F1 (PR #1496) merges; not yet app-wide (FTF-LOOP0-F2). The web wording ships here first, so the code is never shown raw when it arrives.
+  - `database_unavailable` (503, `Retry-After: 5`; FTF-LOOP-0-F1): the database cannot be reached right now — a refused or lost connection (no SQLSTATE, class 08 or 53, 57P01-03, an invalidated connection). Answered by `require_role` and the my-role guard during the role lookup (`lookup_role_or_outage`) (FTF-LOOP-0-F1, PR #1496); app-wide, every other role lookup and the sign-in callback since FTF-LOOP0-F2 (see the FTF-LOOP0-F2 section below).
   - No `packages/contracts/openapi/*-interface.yaml` lists either code yet: they are cross-cutting answers of the API process, not per-route contracts.
 - Any other database error is unchanged (a 500).
 - Not changed:
