@@ -77,6 +77,11 @@ PASS1_RETAINED_BYTES_PER_RECORD = 1.0
 SEMANTIC_BYTES_PER_RECORD = 8.0 + 1.0
 BUCKET_MEMBER_BYTES = 620  # declared: the scan's memory per member of the current bucket
 TIME_RATIO_LIMIT = 1.2  # declared: time per record at 10x the records may grow at most 20%
+# declared: CPU time per record (this process and its workers) at 10x the records may grow at
+# most 10% (FTF-0513-F1d). Wall time hides per-record work the parent does while it waits on
+# the workers; CPU time does not (measured x1.00-x1.04 clean; a sorted re-insert per record in
+# pass 1 moved it x1.20 while wall time moved x1.22, just over its own limit).
+CPU_RATIO_LIMIT = 1.1
 FAILURES: list[str] = []
 
 
@@ -335,9 +340,14 @@ class WorkerPeaks(threading.Thread):
     time (FTF-0513-F1c): a child is skipped for it only on the first sample that sees it; a
     child still showing the parent's command line on a later sample (>= `interval` on) has
     forked without exec and counts, and one whose status cannot be read while it is still
-    alive fails the run (`unreadable`). A pool worker after exec, the resource tracker and any
+    alive fails the run (`unreadable`). A child whose command line differs between the two reads
+    is skipped for that sample (it exec'd between them), but only `CHURN_LIMIT - 1` samples in a
+    row: one that changes its command line on every sample (setproctitle in a loop, FTF-0513-F1d
+    W1) counts from the `CHURN_LIMIT`th. A pool worker after exec, the resource tracker and any
     other child count. `spawn_workers` holds the children seen as multiprocessing spawn
     workers (the start method the scan uses; `measure` asserts it)."""
+
+    CHURN_LIMIT = 3
 
     def __init__(self, interval: float = 0.2) -> None:
         super().__init__(daemon=True)
@@ -346,6 +356,7 @@ class WorkerPeaks(threading.Thread):
         self.spawn_workers: set[str] = set()
         self.unreadable: list[str] = []
         self.parent_image: set[str] = set()  # pids already skipped once as not yet exec'd
+        self.churn: dict[str, int] = {}  # pid -> samples in a row with a changing command line
         self.done = threading.Event()
         self.parent_argv = Path("/proc/self/cmdline").read_bytes()
 
@@ -355,6 +366,9 @@ class WorkerPeaks(threading.Thread):
 
     def read_status(self, pid: str) -> str:
         return Path(f"/proc/{pid}/status").read_text()
+
+    def read_cmdline(self, pid: str) -> bytes:
+        return Path(f"/proc/{pid}/cmdline").read_bytes()
 
     @staticmethod
     def exiting(pid: str) -> bool:
@@ -378,21 +392,23 @@ class WorkerPeaks(threading.Thread):
             listed.update(pids)
             for pid in pids:
                 try:
-                    before = Path(f"/proc/{pid}/cmdline").read_bytes()
+                    before = self.read_cmdline(pid)
                     status = self.read_status(pid)
-                    after = Path(f"/proc/{pid}/cmdline").read_bytes()
+                    after = self.read_cmdline(pid)
                 except FileNotFoundError:
                     continue  # it exited
                 except OSError:
                     if not self.exiting(pid):
                         self.unreadable.append(pid)
                     continue
-                if before != after or after == self.parent_argv:
+                churn = self.churn[pid] = self.churn.get(pid, 0) + 1 if before != after else 0
+                if churn or after == self.parent_argv:
                     if pid not in self.parent_image:
                         self.parent_image.add(pid)
                         continue  # its first sample: may be the fork-to-exec window
-                    if before != after:
+                    if 0 < churn < self.CHURN_LIMIT:
                         continue  # it exec'd between the two reads: the next sample counts it
+                    # a command line changing on every sample is not an exec window: count it
                     # still the parent's image a sample later: it forked without exec; count it
                 elif b"spawn_main" in after and b"--multiprocessing-fork" in after:
                     self.spawn_workers.add(pid)
@@ -405,6 +421,7 @@ class WorkerPeaks(threading.Thread):
                     continue
                 self.peak = max(self.peak, int(hwm[0].split()[1]) * 1024)
         self.parent_image &= listed  # a reused pid starts over
+        self.churn = {pid: n for pid, n in self.churn.items() if pid in listed}
 
     def stop(self) -> int:
         self.done.set()
@@ -427,7 +444,9 @@ def worker_probe_self_test() -> dict[str, Any]:
     (3) Short spawn processes started by a parent holding a 200 MiB ballast are not read as the
         parent's memory (the fork-to-exec window is skipped).
     (4) Nothing was unreadable, and (5) a live child whose status read is denied, or has no
-        VmHWM line, is recorded as unreadable (which fails a run)."""
+        VmHWM line, is recorded as unreadable (which fails a run).
+    (6) An exec'd 150 MiB child whose command line differs between the two reads on every
+        sample (setproctitle in a loop) is counted, not skipped forever (FTF-0513-F1d W1)."""
     out: dict[str, Any] = {}
     # Forked with no sampler thread running (a fork from a threaded process can deadlock),
     # then sampled by hand: the first sample skips it, the later ones count it.
@@ -474,6 +493,27 @@ def worker_probe_self_test() -> dict[str, Any]:
         probe.stop()
         out[f"{name}_unreadable"] = len(probe.unreadable)
 
+    class Churning(WorkerPeaks):
+        reads = 0
+
+        def read_cmdline(self, pid: str) -> bytes:
+            self.reads += 1
+            return super().read_cmdline(pid) + str(self.reads).encode()
+
+    probe = Churning()
+    probe.start()
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import time; b = bytearray(150 << 20); b[::4096] = b'x' * len(b[::4096]); "
+            "time.sleep(1.5)",
+        ],
+        check=True,
+    )
+    out["churning_child_bytes"] = probe.stop()
+    out["unreadable"] += probe.unreadable
+
     ballast = bytearray(200 << 20)
     ballast[::4096] = b"x" * len(ballast[::4096])
     context = mp.get_context("spawn")
@@ -502,6 +542,12 @@ def check_worker_probe() -> dict[str, Any]:
         f"the worker probe counts an exec'd child ({probed['exec_child_bytes'] >> 20} MiB for a "
         "150 MiB child)",
         probed["exec_child_bytes"] >= 150 << 20,
+    )
+    check(
+        "MEMORY",
+        "the worker probe counts a child whose command line changes on every sample "
+        f"({probed['churning_child_bytes'] >> 20} MiB for a 150 MiB child)",
+        probed["churning_child_bytes"] >= 150 << 20,
     )
     check(
         "MEMORY",
@@ -847,7 +893,19 @@ def scale(sizes: tuple[int, int], processes: int, work: Path) -> dict[str, Any]:
             f"x{ratio:.2f} (limit x{TIME_RATIO_LIMIT})",
             ratio <= TIME_RATIO_LIMIT,
         )
-    return {"runs": runs, "time_ratio_limit": TIME_RATIO_LIMIT}
+    if "cpu_ms_per_record" in small and "cpu_ms_per_record" in large:
+        cpu_ratio = large["cpu_ms_per_record"] / small["cpu_ms_per_record"]
+        check(
+            "SCALE",
+            f"CPU time per record is stable: {large['records']} vs {small['records']} records "
+            f"x{cpu_ratio:.2f} (limit x{CPU_RATIO_LIMIT})",
+            cpu_ratio <= CPU_RATIO_LIMIT,
+        )
+    return {
+        "runs": runs,
+        "time_ratio_limit": TIME_RATIO_LIMIT,
+        "cpu_ratio_limit": CPU_RATIO_LIMIT,
+    }
 
 
 def main() -> None:

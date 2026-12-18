@@ -458,6 +458,12 @@ def _list(value: object, what: str, *, maximum: int, allow_empty: bool) -> list[
     return value
 
 
+_UNSPECIFIED_NETWORKS: dict[int, tuple[Network, ...]] = {
+    4: (ipaddress.ip_network("0.0.0.0/32"),),
+    6: (ipaddress.ip_network("::/128"),),
+}
+
+
 def _permitted_network(value: object, what: str) -> Network:
     if type(value) is not str:
         raise _manifest_error(f"{what} must be a CIDR string")
@@ -465,6 +471,9 @@ def _permitted_network(value: object, what: str) -> Network:
         network = ipaddress.ip_network(value, strict=True)
     except ValueError as exc:
         raise _manifest_error(f"{what} is not a canonical CIDR") from exc
+    # FTF-H027-J2: the unspecified address (0.0.0.0, ::) is a wildcard, never a destination.
+    if any(network.overlaps(unspecified) for unspecified in _UNSPECIFIED_NETWORKS[network.version]):
+        raise _manifest_error(f"{what} contains an unspecified address")
     if not any(
         network.version == allowed.version and network.subnet_of(allowed)  # type: ignore[arg-type]
         for allowed in _PERMITTED_NETWORKS
@@ -500,6 +509,17 @@ def _endpoint_host(value: object, network: Network, what: str) -> str:
     return value
 
 
+def _specified_host(value: object, what: str) -> None:
+    """FTF-H027-J2: a host that is the unspecified address (0.0.0.0, ::) is a wildcard, never a
+    destination; refused before its network is consulted."""
+    try:
+        literal = ipaddress.ip_address(value) if type(value) is str else None
+    except ValueError:
+        return
+    if literal is not None and literal.is_unspecified:
+        raise _manifest_error(f"{what} is an unspecified address")
+
+
 def _endpoint(value: object, what: str) -> BoundaryEndpoint:
     raw = _exact_mapping(value, _ENDPOINT_KEYS, what)
     name = _pattern(raw["name"], _ID_RE, f"{what} name")
@@ -510,6 +530,7 @@ def _endpoint(value: object, what: str) -> BoundaryEndpoint:
     if type(port) is not int or not 1 <= port <= 65535:
         raise _manifest_error(f"{what} port is out of range")
     network = _permitted_network(raw["network"], f"{what} network")
+    _specified_host(raw["host"], f"{what} host")
     host = _endpoint_host(raw["host"], network, f"{what} host")
     return BoundaryEndpoint(name, scheme, host, port, network)
 
