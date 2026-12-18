@@ -892,6 +892,39 @@ def _run_checks(migration_url: str, app_password: str) -> None:
         and kept.get("display_name") == "h012-f4-other"
         and rows_named("prod-support-bucket") == 1,
     )
+    # FTF-H012-F5 (wd5R's F4 advisory): the taken name together with other field changes is 409,
+    # and the whole edit is rolled back -- none of the other fields changed either
+    with _running_app(router_with(bao_config)) as base_url:
+        r = _request(
+            base_url,
+            "PATCH",
+            item_path(org1_id, project1_id, other_id),
+            principal=org1_mle,
+            payload={
+                "display_name": "prod-support-bucket",
+                "allowed_purposes": ["validation"],
+                "security_classification": "restricted",
+            },
+        )
+        kept = json.loads(
+            _request(
+                base_url, "GET", item_path(org1_id, project1_id, other_id), principal=org1_mle
+            ).body
+        )
+    check(
+        "FTF-H012-F5",
+        f"a rename to a taken name with other changes is 409 and nothing changed ({r.status}; "
+        f"{kept.get('display_name')!r} {kept.get('allowed_purposes')} "
+        f"{kept.get('security_classification')!r})",
+        r.status == 409
+        and json.loads(r.body) == {"detail": "display_name_taken"}
+        and (
+            kept.get("display_name"),
+            kept.get("allowed_purposes"),
+            kept.get("security_classification"),
+        )
+        == ("h012-f4-other", ["training"], "internal"),
+    )
 
     # -- grant-surface: the restricted sovra_app role cannot DELETE a
     # dataset_source_connections row directly --
