@@ -667,43 +667,43 @@ def plan_suite(fx: Any) -> None:
             check(f"plan json: {bad} refused", False)
         except ValueError:
             pass
-    # FTF-1006-P2b-A2-F1: the controller's startup deadline for the pod, carried in the plan
+    # FTF-1006-P2b-A2-F1: the controller's absolute startup deadline, carried in the plan
     check(
         "plan json: a plan without a startup deadline carries no key and parses to None",
-        "startup_timeout_s" not in document and parsed.startup_timeout_s is None,
+        "startup_deadline_utc" not in document and parsed.startup_deadline_utc is None,
     )
-    low, high = sp.POD_STARTUP_TIMEOUT_RANGE_S
-    for value in (low, 750, 750.5, high):
-        timed = dataclasses.replace(pod.plan(), startup_timeout_s=float(value))
+    for value in (1577836800, 1800000000.25, 4102444800):
+        timed = dataclasses.replace(pod.plan(), startup_deadline_utc=float(value))
         try:
             back = sp.parse_plan(timed.to_json())
             check(
                 f"plan json: startup deadline {value} round-trips",
                 back == timed
-                and back.startup_timeout_s == float(value)
-                and type(back.startup_timeout_s) is float
-                and json.loads(timed.to_json())["startup_timeout_s"] == float(value),
+                and back.startup_deadline_utc == float(value)
+                and type(back.startup_deadline_utc) is float
+                and json.loads(timed.to_json())["startup_deadline_utc"] == float(value),
             )
         except ValueError as exc:
             check(f"plan json: startup deadline {value} accepted ({exc})", False)
     for label, value in (
-        ("below the range", low - 0.5),
-        ("above the range", high + 1),
+        ("before 2020", 1577836799.5),
+        ("after 2099", 4102444800.5),
+        ("a relative timeout", 750),
         ("zero", 0),
         ("negative", -1),
-        ("text", "750"),
+        ("text", "1800000000"),
         ("true", True),
         ("null", None),
-        ("a list", [750]),
+        ("a list", [1800000000]),
     ):
         try:
-            sp.parse_plan(json.dumps({**document, "startup_timeout_s": value}))
+            sp.parse_plan(json.dumps({**document, "startup_deadline_utc": value}))
             check(f"plan json: startup deadline {label} refused", False)
         except ValueError:
             pass
     for label, raw in (("NaN", "NaN"), ("infinity", "Infinity")):
         try:
-            sp.parse_plan(text[:-1] + f',"startup_timeout_s":{raw}}}')
+            sp.parse_plan(text[:-1] + f',"startup_deadline_utc":{raw}}}')
             check(f"plan json: startup deadline {label} refused", False)
         except ValueError:
             pass
@@ -1178,34 +1178,64 @@ def pod_boundaries(fx: Any) -> None:
         runner.join(30)
     check(f"health window: the pod stopped cleanly ({result})", result == [sp.EXIT_STOPPED])
 
-    # (e) FTF-1006-P2b-A2-F1: the supervisor's startup deadline is the plan's when it carries one
-    # (the controller's, shorter than its own), the runner's own otherwise
-    for label, planned, want in (
-        ("the plan's deadline", 45.0, 45.0),
-        ("no planned deadline: the runner's own", None, 30.0),
+    # (e) FTF-1006-P2b-A2-F1: the supervisor's budget is what is left of the plan's absolute
+    # deadline on the pod's UTC clock; the runner's own relative timeout only without one; less
+    # than the floor left (or a deadline already past) ends the pod before any engine launch
+    wall = 1_800_000_000.0
+    floor = sp.POD_STARTUP_FLOOR_S
+    for label, planned, want, code in (
+        ("the rest of the plan's deadline", wall + 45.5, 45.5, None),
+        ("exactly the floor left", wall + floor, floor, None),
+        ("no planned deadline: the runner's own", None, 30.0, None),
+        ("less than the floor left", wall + floor - 0.5, None, "startup_deadline_exhausted"),
+        ("a deadline already past", wall - 10.0, None, "startup_deadline_exhausted"),
     ):
         seen: list[float] = []
+        answers: list[Any] = []
+        engine_starts: list[Any] = []
 
         def supervised(*args: Any, _seen: list[float] = seen) -> None:
             _seen.append(args[8])
             return None  # stopped
 
+        def launching(argv: Any, env: Any, cwd: Path, _l: list[Any] = engine_starts) -> Any:
+            _l.append(argv)
+            return entry.stand_in_launcher("serve")(argv, env, cwd)
+
         with mock.patch.object(sp, "_supervise", supervised):
             rc = sp.run_pod(
-                dataclasses.replace(Pod(fx).plan(), startup_timeout_s=planned),
+                dataclasses.replace(Pod(fx).plan(), startup_deadline_utc=planned),
                 api_key="sk-pod-key",
                 validate=lambda compiled: None,
-                launch=entry.stand_in_launcher("serve"),
+                launch=launching,
                 probe=ScriptedProbe(),
                 stop=threading.Event(),
                 run_dir=Path(pod.fx.base) / f"deadline-{uuid.uuid4().hex[:6]}",
                 events=lambda event: None,
-                emit=lambda document: None,
+                emit=answers.append,
                 final=lambda document: None,
                 startup_timeout_s=30.0,
                 stop_grace_s=2.0,
+                wall_clock=lambda: wall,
             )
-        check(f"supervise: {label} ({seen} {rc})", seen == [want] and rc == sp.EXIT_STOPPED)
+        last = answers[-1] if answers else {}
+        if code is None:
+            check(
+                f"supervise: {label} ({seen} {rc})",
+                seen == [want] and rc == sp.EXIT_STOPPED and len(engine_starts) == 1,
+            )
+        else:
+            check(
+                f"pod: {label} -> FAILED {code}, no engine engine_starts ({rc} {last} {engine_starts})",
+                rc == sp.EXIT_FAILED
+                and (last.get("status"), last.get("code")) == ("FAILED", code)
+                and engine_starts == []
+                and seen == [],
+            )
+    check(
+        "pod outcome: startup_deadline_exhausted is a code the controller accepts from a pod",
+        "startup_deadline_exhausted" in sp.POD_OUTCOME_CODES,
+    )
     check(
         "pod runner: its probe interval and stop grace defaults are the constants the controller "
         "derives the pod's deadline from",

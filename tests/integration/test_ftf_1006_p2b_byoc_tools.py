@@ -279,12 +279,13 @@ def negative(owner: Any, env: dict[str, str], ids: dict[str, Any]) -> None:
         )
     # an engine whose parser does not parse the auto call: never Ready.
     # FTF-1006-P2b-A2-F1 (Law 15: 60 s before, the stand-in pod's own 30 s deadline ending first):
-    # every margin at its default, only the controller's startup timeout shortened from 900 s to
-    # 180 s (the margin is absolute, so the order of the two deadlines is the default one). The
-    # pod's deadline comes from its plan, never from the stand-in's own: the pod ends first and
-    # the controller records the pod's code, well inside its own 180 s.
-    short = {**env, "SOVRA_SERVING_STARTUP_TIMEOUT_S": "180"}
-    short.pop("SOVRA_SERVING_POD_START_DELAY_S", None)
+    # every margin at its default (30 s buffer, a 55 s probe round, 30 s stop grace, one poll),
+    # only the controller's startup timeout shortened from 900 s to 240 s (the margin is absolute,
+    # so the two deadlines keep their default order). The pod's deadline is the absolute one in its
+    # plan, never the stand-in's own: the schedule and pull come out of its budget, it ends first,
+    # and the controller records the pod's own code well inside its 240 s.
+    short = {**env, "SOVRA_SERVING_STARTUP_TIMEOUT_S": "240"}
+    short.pop("SOVRA_SERVING_POD_DEADLINE_BUFFER_S", None)
     derived = bs.settings_from_environment(short)
     began = time.monotonic()
     rc, answer, lines = start(short, "n-text-auto", ids["tools"], mode="tool_text_auto")
@@ -292,19 +293,19 @@ def negative(owner: Any, env: dict[str, str], ids: dict[str, Any]) -> None:
     lease = (answer.get("deployment") or {}).get("provider_ref", "")
     check(
         "wrong-parser",
-        f"at the default margins the pod's deadline is the controller's less its margin "
-        f"({derived.pod_start_delay_s} {derived.pod_startup_timeout_s})",
-        derived.pod_start_delay_s == 60.0
-        and derived.pod_startup_timeout_s == 180.0 - 60.0 - 55.0 - 30.0 - derived.poll_interval_s,
+        f"at the default buffer the pod's deadline is set ahead of the controller's close by "
+        f"its margin ({derived.pod_deadline_buffer_s} {derived.pod_deadline_margin_s})",
+        derived.pod_deadline_buffer_s == 30.0
+        and derived.pod_deadline_margin_s == 30.0 + 55.0 + 30.0 + derived.poll_interval_s,
     )
     check(
         "wrong-parser",
         # FTF-1006-P2b-A2 (Law 15: `startup_timeout` before): the round trip's own code
-        f"an engine that answers the auto call as text never reads Ready: FAILED tool_call_in_text, the pod's own ending read before the controller's 180 s ({rc} {answer.get('status')} {answer.get('code')} after {took:.0f} s)",
+        f"an engine that answers the auto call as text never reads Ready: FAILED tool_call_in_text, the pod's own ending read before the controller's 240 s ({rc} {answer.get('status')} {answer.get('code')} after {took:.0f} s)",
         rc != 0
         and (answer.get("status"), answer.get("code")) == ("FAILED", "tool_call_in_text")
         and not any(e.get("event") == "ready" for e in lines)
-        and took < 180.0,
+        and took < 240.0,
     )
     if lease:
         check(

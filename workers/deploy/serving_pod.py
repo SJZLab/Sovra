@@ -90,14 +90,17 @@ _PLAN_KEYS: Final = frozenset(
     }
 )
 # present only when the deployment has them: adapters (FTF-1004-P3), a recorded parser (FTF-1006-P2)
-# and the controller's pod startup deadline (FTF-1006-P2b-A2-F1)
-_OPTIONAL_PLAN_KEYS: Final = frozenset({"adapters", "tool_call_parser", "startup_timeout_s"})
+# and the controller's absolute startup deadline for the pod (FTF-1006-P2b-A2-F1)
+_OPTIONAL_PLAN_KEYS: Final = frozenset({"adapters", "tool_call_parser", "startup_deadline_utc"})
 # FTF-1006-P2b-A2-F1: the production pod runner's probe cadence and stop grace (`run_pod`'s
-# defaults), from which the BYOC controller derives the pod's startup deadline
+# defaults), which the BYOC controller allows for when it sets the pod's deadline
 POD_PROBE_INTERVAL_S: Final = 5.0
 POD_STOP_GRACE_S: Final = 30.0
-# a plan's startup deadline lies in this range (seconds)
-POD_STARTUP_TIMEOUT_RANGE_S: Final = (30.0, 7 * 24 * 3600.0)
+# the least startup budget a pod starts its engine with: less left at start (the schedule and
+# image pull used the rest) ends the pod at once with `startup_deadline_exhausted`
+POD_STARTUP_FLOOR_S: Final = 30.0
+# a plan's deadline is a UTC epoch second after 2020-01-01 and before 2100-01-01
+_DEADLINE_RANGE: Final = (1577836800.0, 4102444800.0)
 
 Launcher = Callable[[Sequence[str], Mapping[str, str], Path], "subprocess.Popen[bytes]"]
 
@@ -115,9 +118,11 @@ class PodPlan:
     deployment_id: str
     # FTF-1004-P3: the approved adapters, each under the weights mount (empty: base only)
     adapters: tuple[ApprovedAdapterRef, ...] = ()
-    # FTF-1006-P2b-A2-F1: the controller's deadline for this pod to get ready, shorter than its
-    # own so the pod ends first and reports why (None: the runner's own default)
-    startup_timeout_s: float | None = None
+    # FTF-1006-P2b-A2-F1: the UTC epoch second by which this pod must be ready, set by the
+    # controller ahead of its own close so the pod ends first and reports why. Absolute: the
+    # time the pod spent being scheduled and pulled comes out of its budget, whatever it was.
+    # None: the runner's own relative default.
+    startup_deadline_utc: float | None = None
 
     def to_json(self) -> str:
         return json.dumps(
@@ -147,8 +152,8 @@ class PodPlan:
                     else {}
                 ),
                 **(
-                    {"startup_timeout_s": self.startup_timeout_s}
-                    if self.startup_timeout_s is not None
+                    {"startup_deadline_utc": self.startup_deadline_utc}
+                    if self.startup_deadline_utc is not None
                     else {}
                 ),
                 "request": dict(self.request),
@@ -209,12 +214,11 @@ def parse_plan(text: str) -> PodPlan:
     parser = document.get("tool_call_parser", None)
     if "tool_call_parser" in document and (type(parser) is not str or not parser):
         raise ValueError("the pod plan's tool_call_parser must be a parser name when present")
-    deadline = document.get("startup_timeout_s", None)
-    if "startup_timeout_s" in document and not (
-        type(deadline) in (int, float)
-        and POD_STARTUP_TIMEOUT_RANGE_S[0] <= deadline <= POD_STARTUP_TIMEOUT_RANGE_S[1]
+    deadline = document.get("startup_deadline_utc", None)
+    if "startup_deadline_utc" in document and not (
+        type(deadline) in (int, float) and _DEADLINE_RANGE[0] <= deadline <= _DEADLINE_RANGE[1]
     ):
-        raise ValueError("the pod plan's startup_timeout_s is out of range")
+        raise ValueError("the pod plan's startup_deadline_utc is not a UTC epoch second")
     listed = document.get("adapters", None)
     if "adapters" in document and (type(listed) is not list or not listed):
         raise ValueError("the pod plan's adapters must be a non-empty list when present")
@@ -255,7 +259,7 @@ def parse_plan(text: str) -> PodPlan:
         engine_port=document["engine_port"],
         deployment_id=document["deployment_id"],
         adapters=tuple(adapters),
-        startup_timeout_s=None if deadline is None else float(deadline),
+        startup_deadline_utc=None if deadline is None else float(deadline),
     )
 
 
@@ -290,6 +294,8 @@ POD_OUTCOME_CODES: Final = (
             "engine_exited",
             "termination_unverified",
             "startup_timeout",
+            # FTF-1006-P2b-A2-F1: less than the floor was left of the controller's deadline
+            "startup_deadline_exhausted",
             "authentication_not_enforced",
         }
     )
@@ -357,6 +363,7 @@ def run_pod(
     probe_interval_s: float = POD_PROBE_INTERVAL_S,
     startup_timeout_s: float = 900.0,
     stop_grace_s: float = POD_STOP_GRACE_S,
+    wall_clock: Callable[[], float] = time.time,
     final: Callable[[Mapping[str, object]], None],
     adapter_probe: Callable[[str, Sequence[str]], EngineProbe] | None = None,
 ) -> int:
@@ -452,6 +459,16 @@ def run_pod(
         health=health,
         event=log,
     )
+    budget = startup_timeout_s
+    if plan.startup_deadline_utc is not None:
+        # FTF-1006-P2b-A2-F1: what is left of the controller's deadline, read from this node's
+        # UTC clock (synchronised clocks assumed: the controller's buffer covers normal NTP skew)
+        budget = plan.startup_deadline_utc - wall_clock()
+        if not budget >= POD_STARTUP_FLOOR_S:
+            # the schedule and image pull used the budget: a real, reportable cause, never an
+            # engine started with too little time to get ready (and a deadline already past is
+            # refused the same way)
+            return end("FAILED", "startup_deadline_exhausted", EXIT_FAILED)
     for sub in ("home", "tmp", "cache"):
         (run_dir / sub).mkdir(parents=True, exist_ok=True, mode=0o700)
     environment = engine_environment(compiled, api_key=api_key, device_uuid=None, run_dir=run_dir)
@@ -477,8 +494,7 @@ def run_pod(
             state,
             stop,
             clock,
-            # FTF-1006-P2b-A2-F1: the controller's deadline for this pod when its plan carries one
-            startup_timeout_s if plan.startup_timeout_s is None else plan.startup_timeout_s,
+            budget,  # FTF-1006-P2b-A2-F1: the rest of the controller's deadline, when planned
             probe_interval_s,
         )
         state.live = state.ready = False
