@@ -4631,7 +4631,9 @@ class WindowServer:
     """A scripted S3-style endpoint: one object per path, answering `Range` with a
     206 + `Content-Range` + `ETag`, and `If-Match` with a 412 on a different ETag.
     `on_request(server, n)` runs before request n (0-based) is answered, to swap the
-    object or break the server between windows. Every request is recorded."""
+    object or break the server between windows. Every request is recorded. HEAD answers the
+    current object's ETag and length (FTF-0502-F1); `refuse_own_etag` answers 412 to any
+    If-Match, its own ETag included, as SeaweedFS 3.99 does for a one-PUT object >= 8 MiB."""
 
     def __init__(self, objects: dict[str, tuple[bytes, str]], on_request: Any = None) -> None:
         import http.server
@@ -4641,6 +4643,10 @@ class WindowServer:
         self.requests: list[SimpleNamespace] = []
         self.on_request = on_request
         self.ignore_if_match = False
+        self.refuse_own_etag = False
+        # a ceiling on requests: a reader that loops is answered 500 and fails its checks by
+        # assertion instead of hanging the suite (FTF-0502-F1)
+        self.max_requests = 50
         self.status_override: int | None = None
         self.drop_etag = False
         self.ok_status = 206
@@ -4655,6 +4661,8 @@ class WindowServer:
             def do_GET(self) -> None:  # noqa: N802
                 headers = {k.lower(): v for k, v in self.headers.items()}
                 outer.requests.append(SimpleNamespace(path=self.path, headers=headers))
+                if len(outer.requests) > outer.max_requests:
+                    return self._send(500, {}, b"")
                 if outer.on_request is not None:
                     outer.on_request(outer, len(outer.requests) - 1)
                 data, etag = outer.objects[self.path.split("?")[0]]
@@ -4666,6 +4674,8 @@ class WindowServer:
                 a, b = int(first), min(int(last), len(data) - 1)
                 if not outer.ignore_if_match and headers.get("if-match") not in (None, f'"{etag}"'):
                     return self._send(412, {}, b"")
+                if outer.refuse_own_etag and "if-match" in headers:
+                    return self._send(412, {}, b"")
                 a_out = a + outer.shift_start
                 reply = {"Content-Range": f"bytes {a_out}-{b}/{len(data)}"}
                 if not outer.drop_etag:
@@ -4674,6 +4684,20 @@ class WindowServer:
                 self._send(
                     outer.ok_status, reply, body[: len(body) - outer.truncate_body], len(body)
                 )
+
+            def do_HEAD(self) -> None:  # noqa: N802
+                headers = {k.lower(): v for k, v in self.headers.items()}
+                outer.requests.append(SimpleNamespace(path=self.path, headers=headers, head=True))
+                if len(outer.requests) > outer.max_requests:
+                    self.send_response(500)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                data, etag = outer.objects[self.path.split("?")[0]]
+                self.send_response(200)
+                self.send_header("ETag", f'"{etag}"')
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
 
             def _send(
                 self, status: int, headers: dict[str, str], body: bytes, length: int | None = None
@@ -4809,6 +4833,120 @@ def test_win_version_change_between_windows_is_object_changed() -> None:
             "WIN-4",
             "a different total size on a later window is S3ObjectChanged",
             isinstance(got, S3ObjectChanged),
+        )
+
+
+def test_win_f1_own_etag_refused_reads_unconditionally_after_one_head() -> None:
+    """FTF-0502-F1: a 412 on the object's own ETag (SeaweedFS 3.99, one-PUT >= 8 MiB)."""
+    import logging
+
+    data = bytes(range(256)) * 4
+    records: list[logging.LogRecord] = []
+
+    class Capture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record)
+
+    log = logging.getLogger("sovra.storage.windows")
+    log.addHandler(capture := Capture())
+    log.setLevel(logging.INFO)
+    try:
+        # an ETag with capitals: HEAD's ETag is compared exactly, never case-folded
+        with WindowServer({f"/{BUCKET}/k": (data, "Ab1")}) as srv:
+            # refusals stop after six requests: a reader that kept If-Match or went round
+            # again would finish with extra requests and fail by assertion, never hang
+            srv.refuse_own_etag = True
+            srv.on_request = lambda s, n: setattr(s, "refuse_own_etag", n < 6)
+            got = _outcome(lambda: b"".join(_windows(srv.client(), "k", window_bytes=256)))
+            check("WIN-F1", "the read completes with the exact bytes", got == data)
+            heads = [r for r in srv.requests if getattr(r, "head", False)]
+            gets = [r for r in srv.requests if not getattr(r, "head", False)]
+            check("WIN-F1", f"exactly one HEAD for the whole read ({len(heads)})", len(heads) == 1)
+            check(
+                "WIN-F1",
+                "after the refused window, no window carries If-Match (it is asked again)",
+                [r.headers.get("if-match") for r in gets] == [None, '"Ab1"', None, None, None],
+            )
+    finally:
+        log.removeHandler(capture)
+    want = hashlib.sha256(f"{BUCKET}/k".encode()).hexdigest()
+    check(
+        "WIN-F1",
+        f"the switch is logged once at INFO with the key hashed, never raw ({len(records)})",
+        len(records) == 1
+        and records[0].levelno == logging.INFO
+        and getattr(records[0], "object", "") == want
+        and "/k" not in records[0].getMessage(),
+    )
+
+
+def test_win_f1_changed_head_or_window_is_still_object_changed() -> None:
+    from app.services.storage_semantics_client import S3ObjectChanged
+
+    old, new = b"A" * 64, b"B" * 64
+    key = f"/{BUCKET}/k"
+
+    # 412 and HEAD shows another ETag: a change, never an unconditional read
+    def swap_before_second(srv: WindowServer, n: int) -> None:
+        if n == 1:
+            srv.objects[key] = (new, "e2")
+
+    with WindowServer({key: (old, "e1")}, swap_before_second) as srv:
+        srv.refuse_own_etag = True
+        got = _outcome(lambda: _windows(srv.client(), "k", window_bytes=16))
+        check(
+            "WIN-F1",
+            "412 + HEAD with another ETag is S3ObjectChanged",
+            isinstance(got, S3ObjectChanged),
+        )
+        check(
+            "WIN-F1",
+            "... and nothing is read unconditionally",
+            sum(1 for r in srv.requests if not getattr(r, "head", False)) == 2,
+        )
+
+    # 412 and HEAD shows the same ETag but another size: a change
+    with WindowServer({key: (old, "e1")}, None) as srv:
+        srv.refuse_own_etag = True
+        srv.on_request = (
+            lambda s, n: s.objects.__setitem__(key, (old + b"C", "e1")) if n == 1 else None
+        )
+        got = _outcome(lambda: _windows(srv.client(), "k", window_bytes=16))
+        check(
+            "WIN-F1",
+            "412 + HEAD with another size is S3ObjectChanged, nothing read unconditionally",
+            isinstance(got, S3ObjectChanged)
+            and sum(1 for r in srv.requests if not getattr(r, "head", False)) == 2,
+        )
+
+    # switched to unconditional windows, then overwritten: the per-window ETag check catches it
+    def swap_later(srv: WindowServer, n: int) -> None:
+        if n == 4:
+            srv.objects[key] = (new, "e2")
+
+    with WindowServer({key: (old, "e1")}, swap_later) as srv:
+        srv.refuse_own_etag = True
+        got = _outcome(lambda: _windows(srv.client(), "k", window_bytes=16))
+        check(
+            "WIN-F1",
+            "overwritten after the switch to unconditional windows is S3ObjectChanged",
+            isinstance(got, S3ObjectChanged),
+        )
+
+    # a 412 on an unconditional window ends the read typed, never another round: the server
+    # answers 412 for three requests only, so a reader that went round again would run on to
+    # the end and be caught here by assertion, not by a hang
+    def refuse_three(srv: WindowServer, n: int) -> None:
+        srv.status_override = 412 if 4 <= n < 7 else None
+
+    with WindowServer({key: (old, "e1")}, refuse_three) as srv:
+        srv.refuse_own_etag = True
+        got = _outcome(lambda: _windows(srv.client(), "k", window_bytes=16))
+        heads = sum(1 for r in srv.requests if getattr(r, "head", False))
+        check(
+            "WIN-F1",
+            f"a 412 after the switch is S3ObjectChanged, one HEAD, {len(srv.requests)} requests",
+            isinstance(got, S3ObjectChanged) and heads == 1 and len(srv.requests) == 5,
         )
 
 
