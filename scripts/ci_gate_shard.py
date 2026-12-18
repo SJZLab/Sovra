@@ -11,8 +11,9 @@ Three uses:
       ci.yml calls it unchanged. If the step belongs to another leg it says so and exits 0;
       otherwise it hands the step to the base branch's ci_gate_step.py (installed next to it as
       ci_gate_decide.py), which decides as before whether the change touches the proof's inputs.
-      SOVRA_GATE_SHARD unset or not a proof leg (a run outside the matrix, a typo) runs the step:
-      any doubt runs, never skips.
+      In the `core` leg a proof step exits 0 (it runs in its proof leg). SOVRA_GATE_SHARD unset
+      or any other value (a run outside the matrix, a typo) runs the step: any doubt runs, never
+      skips.
 
   python3 ci_gate_shard.py --coverage [--workflow W] [--shards S]
       Fails unless every proof step in the gate job maps to exactly one proof leg, the assignment
@@ -209,6 +210,9 @@ def main(argv: list[str]) -> int:
         return 2
     shard = os.environ.get("SOVRA_GATE_SHARD", "")
     key = step_key(cmd)
+    if shard == "core":  # the core leg runs no proof step: each runs in its one proof leg
+        print(f"gate-shard: {key} runs in a proof leg, not core")
+        return 0
     if shard in PROOF_LEGS:
         try:
             leg = leg_of(key, load_assignment(os.environ.get("SOVRA_GATE_SHARDS", SHARDS_FILE)))

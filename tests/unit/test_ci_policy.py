@@ -1688,6 +1688,10 @@ def test_gate_shards_partition_every_proof_step():
     assert sum(legs.count(leg) for leg in gsh.PROOF_LEGS) == len(keys)
 
 
+# p(1 + sha256(key)[:8] mod 4) for tests/tasks/t0.py .. t7.py: a changed formula moves them.
+PINNED_DEFAULTS = ["p1", "p2", "p3", "p2", "p2", "p4", "p3", "p3"]
+
+
 def test_gate_shard_default_is_deterministic():
     key = "tests/tasks/test_a_new_proof.py"
     assert gsh.default_leg(key) == gsh.default_leg(key)
@@ -1696,6 +1700,11 @@ def test_gate_shard_default_is_deterministic():
     assert gsh.leg_of(key, {}) == gsh.default_leg(key)
     assert gsh.leg_of(key, {key: "p9"}) == gsh.default_leg(key)
     assert {gsh.default_leg(f"tests/tasks/t{i}.py") for i in range(64)} == set(gsh.PROOF_LEGS)
+    for i in range(64):
+        k = f"tests/tasks/t{i}.py"
+        d = hashlib.sha256(k.encode()).digest()
+        assert gsh.default_leg(k) == gsh.PROOF_LEGS[int.from_bytes(d[:8], "big") % 4], k
+    assert [gsh.default_leg(f"tests/tasks/t{i}.py") for i in range(8)] == PINNED_DEFAULTS
 
 
 def test_ci_verdict_still_needs_gate_and_gate_is_the_five_leg_matrix():
@@ -1745,7 +1754,7 @@ def test_gate_shard_coverage_is_red_on_a_stale_entry_a_bad_leg_and_no_steps():
         ("p1", "DECIDED"),
         ("p2", "runs in leg p1"),
         ("", "DECIDED"),
-        ("core", "DECIDED"),
+        ("core", "runs in a proof leg, not core"),
         ("p7", "DECIDED"),
     ],
 )
@@ -1762,6 +1771,42 @@ def test_gate_shard_filter_hands_its_own_leg_on_and_runs_on_doubt(tmp_path, shar
         env=env,
     )
     assert run.returncode == 0 and expect in run.stdout, run.stdout + run.stderr
+    assert ("DECIDED" in run.stdout) == (expect == "DECIDED"), run.stdout
+
+
+def test_no_real_gate_step_runs_in_core_and_each_runs_in_one_proof_leg(tmp_path, monkeypatch):
+    import contextlib
+    import io
+    import shlex
+
+    (tmp_path / "ci_gate_decide.py").write_text("")
+    monkeypatch.setattr(gsh, "__file__", str(tmp_path / "ci_gate_step.py"))
+
+    class Handed(Exception):
+        pass
+
+    def execv(*_args):
+        raise Handed
+
+    monkeypatch.setattr(gsh.os, "execv", execv)
+    monkeypatch.setenv("SOVRA_GATE_SHARDS", str(ROOT / gsh.SHARDS_FILE))
+    calls = [
+        shlex.split(m.group(1))
+        for line in gsh.gate_block(CI.read_text())
+        if (m := gsh.GATE_CALL.search(line.strip()))
+    ]
+    assert len(calls) > 300
+    ran = {leg: 0 for leg in ("core", *gsh.PROOF_LEGS)}
+    for leg in ran:
+        monkeypatch.setenv("SOVRA_GATE_SHARD", leg)
+        for argv in calls:
+            with contextlib.redirect_stdout(io.StringIO()):
+                try:
+                    assert gsh.main(["ci_gate_step.py", *argv]) == 0
+                except Handed:
+                    ran[leg] += 1
+    assert ran["core"] == 0, ran
+    assert sum(ran[leg] for leg in gsh.PROOF_LEGS) == len(calls), ran
 
 
 def test_gate_shard_filter_runs_the_step_when_the_assignment_is_unreadable(tmp_path):

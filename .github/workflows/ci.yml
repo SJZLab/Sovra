@@ -193,6 +193,13 @@ jobs:
             echo "::warning::base has no scripts/ci_gate_shard.py yet (bootstrap PR); using this PR's copy"
             cp scripts/ci_gate_shard.py "$RUNNER_TEMP/ci_gate_step.py"
           fi
+          # The leg map too comes from the base branch, so a PR cannot move its own proofs out of
+          # the leg that runs them; a PR that adds the file (bootstrap) uses its own copy.
+          if ! git show "origin/${BASE_REF}:ci/gate-shards.json" > "$RUNNER_TEMP/gate-shards.json" 2>/dev/null; then
+            echo "::warning::base has no ci/gate-shards.json yet (bootstrap PR); using this PR's copy"
+            cp ci/gate-shards.json "$RUNNER_TEMP/gate-shards.json"
+          fi
+          echo "SOVRA_GATE_SHARDS=$RUNNER_TEMP/gate-shards.json" >> "$GITHUB_ENV"
       - name: Verify CLAUDE.md.sha256
         if: matrix.shard == 'core'
         run: |
