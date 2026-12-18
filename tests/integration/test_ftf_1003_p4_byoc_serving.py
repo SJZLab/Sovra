@@ -36,6 +36,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import secrets
 import shutil
 import subprocess
@@ -523,6 +524,7 @@ def serve_and_stop(owner: Any, env: dict[str, str], image: str, allowed: str, de
         return
     row = result.deployment
     lease = row.provider_ref
+    report_timings("serve", lease)
     name = row.endpoint.split(".")[0]
     service = json.loads(k("-n", NS, "get", "service", name, "-o", "json").stdout)
     check(
@@ -588,6 +590,71 @@ def pod_of(lease: str) -> str:
     return k(
         "-n", NS, "get", "pods", "-l", f"sovra.io/lease-id={lease}", "-o", "name", check_rc=False
     ).stdout.strip()
+
+
+def _instant(stamp: str) -> float:
+    from datetime import datetime
+
+    return datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
+
+
+def start_timings(lease: str) -> dict[str, float | None]:
+    """FTF-1006-P2b-A2-F1 measurement (report only, never a check): seconds from the Job's
+    creation to the pod being scheduled, its container starting, and the pod runner's STARTING
+    line (its startup clock begins right after it), read from the live objects, plus the
+    kubelet's image-pull duration when its event is still listed."""
+    pod = pod_of(lease)
+    if not pod:
+        return {}
+    pod_json = json.loads(k("-n", NS, "get", pod, "-o", "json").stdout)
+    job = pod_json["metadata"].get("labels", {}).get("job-name", "")
+    created = _instant(
+        json.loads(k("-n", NS, "get", "job", job, "-o", "json").stdout)["metadata"][
+            "creationTimestamp"
+        ]
+    )
+    scheduled = next(
+        (
+            _instant(c["lastTransitionTime"])
+            for c in pod_json["status"].get("conditions", [])
+            if c.get("type") == "PodScheduled" and c.get("status") == "True"
+        ),
+        None,
+    )
+    states = (pod_json["status"].get("containerStatuses") or [{}])[0].get("state", {})
+    started = next((_instant(v["startedAt"]) for v in states.values() if v.get("startedAt")), None)
+    starting = None
+    for line in k("-n", NS, "logs", pod, "--timestamps", check_rc=False).stdout.splitlines():
+        stamp, _, rest = line.partition(" ")
+        if '"status": "STARTING"' in rest:
+            starting = _instant(stamp[:26] + "Z" if len(stamp) > 27 else stamp)
+            break
+    pulled = None
+    events = k(
+        "-n",
+        NS,
+        "get",
+        "events",
+        "--field-selector",
+        f"involvedObject.name={pod.split('/')[-1]}",
+        "-o",
+        "json",
+        check_rc=False,
+    ).stdout
+    for event in json.loads(events or "{}").get("items", []):
+        found = re.search(r"in ([0-9.]+)(ms|s) ", event.get("message", ""))
+        if event.get("reason") == "Pulled" and found:
+            pulled = float(found.group(1)) / (1000 if found.group(2) == "ms" else 1)
+    return {
+        "scheduled_s": None if scheduled is None else round(scheduled - created, 3),
+        "container_started_s": None if started is None else round(started - created, 3),
+        "supervision_start_s": None if starting is None else round(starting - created, 3),
+        "image_pull_s": pulled,
+    }
+
+
+def report_timings(case: str, lease: str) -> None:
+    print(f"[TIMING] {case}: {json.dumps(start_timings(lease), sort_keys=True)}", flush=True)
 
 
 def pod_ready(lease: str) -> str:

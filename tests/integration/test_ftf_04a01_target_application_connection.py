@@ -740,6 +740,118 @@ def _run_checks(migration_url: str, app_password: str) -> None:
             leaked == 0,
         )
 
+    # -- FTF-H012-F6: a COMMIT error is ambiguous. Raised AFTER the real server committed (the
+    # connection dropped on the way back), the fresh check finds the row and keeps its credential
+    # (a usable connection, never a dead ref); failing BEFORE the commit, it finds no row (while
+    # other connections exist) and removes the credential the create stored --
+    from sqlalchemy.exc import OperationalError as _Dropped
+
+    def stored_target_paths() -> set[str]:
+        request = urllib.request.Request(
+            f"{BAO_ADDRESS}/v1/secret/metadata/target-connections/{org1_id}/",
+            method="LIST",
+            headers={"X-Vault-Token": BAO_ROOT_TOKEN},
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=10) as response:  # noqa: S310 -- loopback
+                return set(json.loads(response.read())["data"]["keys"])
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                return set()
+            raise
+
+    def rows_named(name: str) -> int:
+        with Session(owner_engine) as session:
+            return session.execute(
+                text(
+                    "select count(*) from target_application_connections "
+                    "where organization_id = :o and display_name = :n"
+                ),
+                {"o": org1_id, "n": name},
+            ).scalar_one()
+
+    def ambiguous_create(session_class: type[Session], name: str) -> tuple[int, set[str]]:
+        failing = FastAPI()
+        failing.include_router(
+            build_target_application_connection_router(
+                sessionmaker(bind=app_engine, class_=session_class),
+                principal_resolver=fixture.principal_resolver,
+                role_lookup=fixture.role_lookup,
+                secret_manager_config_factory=lambda: bao_config,
+            )
+        )
+        before = stored_target_paths()
+        with _running_app(failing) as base_url:
+            answer = _request(
+                base_url,
+                "POST",
+                collection_path(org1_id, project1_id),
+                principal=org1_admin,
+                payload={
+                    "connector_type": "github",
+                    "display_name": name,
+                    "repository_identity": f"acme/{name}",
+                    "repository_url_redacted": f"https://github.com/acme/{name}",
+                    "credential": "ghs_h012-f6-token",
+                },
+            )
+        return answer.status, stored_target_paths() - before
+
+    dropped = {"once": True}
+
+    class _CommitThenDrop(Session):
+        def commit(self) -> None:
+            super().commit()
+            if dropped["once"]:
+                dropped["once"] = False
+                raise _Dropped("COMMIT", {}, Exception("connection lost after commit"))
+
+    status, added = ambiguous_create(_CommitThenDrop, "h012-f6-committed")
+    with Session(owner_engine) as session:
+        ref = session.execute(
+            text(
+                "select credential_secret_ref from target_application_connections "
+                "where organization_id = :o and display_name = 'h012-f6-committed'"
+            ),
+            {"o": org1_id},
+        ).scalar_one_or_none()
+    resolved = None if ref is None else smi.resolve_secret_ref(ref, config=bao_config)
+    check(
+        "FTF-H012-F6",
+        f"target: a COMMIT that raised after committing answers the error ({status}), the row "
+        f"is there ({rows_named('h012-f6-committed')}) and its credential is kept "
+        f"({sorted(added)}) and resolves ({resolved is not None})",
+        status >= 500
+        and not dropped["once"]
+        and rows_named("h012-f6-committed") == 1
+        and len(added) == 1
+        and resolved == "ghs_h012-f6-token",
+    )
+
+    lost = {"once": True}
+
+    class _CommitLost(Session):
+        def commit(self) -> None:
+            if lost["once"]:
+                lost["once"] = False
+                self.rollback()
+                raise _Dropped("COMMIT", {}, Exception("connection lost before commit"))
+            super().commit()
+
+    others = rows_named("h012-f6-committed")
+    status, added = ambiguous_create(_CommitLost, "h012-f6-not-committed")
+    check(
+        "FTF-H012-F6",
+        f"target: a COMMIT that failed before committing answers the error ({status}), no row "
+        f"({rows_named('h012-f6-not-committed')}) and no credential left ({sorted(added)}), "
+        f"while another connection exists ({others})",
+        status >= 500
+        and not lost["once"]
+        and rows_named("h012-f6-not-committed") == 0
+        and added == set()
+        and others == 1,
+    )
+
     # -- grant-surface: the restricted sovra_app role cannot DELETE a
     # target_application_connections row directly --
     with Session(app_engine) as session:
