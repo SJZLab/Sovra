@@ -39,7 +39,7 @@ import uuid
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT))
@@ -801,6 +801,31 @@ def outage_problems() -> list[str]:
                     raise _CommitLost("SELECT", {}, Exception("connection refused"))
                 if organization_id != org:
                     raise AssertionError("the check ran outside the caller's tenant")
+                # the check must read exactly the created row by its own id (an answer to any
+                # other statement would let a wrong query pass)
+                from sqlalchemy import select as _select
+
+                from app.datasets.dataset_source_connection_schema import (
+                    DatasetSourceConnection as _Dataset,
+                )
+                from app.target_connectors.target_application_connection_schema import (
+                    TargetApplicationConnection as _Target,
+                )
+
+                def text_of(query: Any) -> str:
+                    return str(query.compile(compile_kwargs={"literal_binds": True}))
+
+                expected = {
+                    text_of(_select(model.id).where(model.id == row.id))
+                    for row in cast("list[Any]", sessions[-1].added)
+                    for model in (_Dataset, _Target)
+                    if isinstance(row, model)
+                } | {
+                    text_of(_select(model.id).where(model.id == known))
+                    for model, known in probe.get("extra", ())
+                }
+                if text_of(statement) not in expected:
+                    raise AssertionError(f"an unexpected check: {text_of(statement)}")
                 return SimpleNamespace(first=lambda: probe["row"])
 
             return execute
@@ -1065,6 +1090,19 @@ def outage_problems() -> list[str]:
                     if call is crud.discard_connection_secrets
                     else tcrud.created_connection_credential(row_like)  # type: ignore[arg-type]
                 )
+                from app.datasets.dataset_source_connection_schema import (
+                    DatasetSourceConnection as _HeldDataset,
+                )
+                from app.target_connectors.target_application_connection_schema import (
+                    TargetApplicationConnection as _HeldTarget,
+                )
+
+                probe["extra"] = [
+                    (
+                        _HeldDataset if call is crud.discard_connection_secrets else _HeldTarget,
+                        cast(Any, held_by).connection_id,
+                    )
+                ]
                 call(
                     cfg,
                     held_by,  # type: ignore[arg-type]
