@@ -33,6 +33,7 @@ next rebalance.
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import os
@@ -109,10 +110,8 @@ def coverage_findings(workflow_text: str, assignment: dict[str, str]) -> list[st
             found.append(f"{key} is assigned to {leg!r}, which is not a proof leg {PROOF_LEGS}")
     for key in sorted(set(assignment) - set(keys)):
         found.append(f"{key} is in {SHARDS_FILE} but is no longer a gate step (stale entry)")
-    for key in sorted(set(keys)):
-        legs = {leg for leg in PROOF_LEGS if leg_of(key, assignment) == leg}
-        if len(legs) != 1:
-            found.append(f"{key} runs in {sorted(legs)} legs, not exactly one")
+    # Every key then runs in exactly one leg: leg_of maps it to its listed proof leg or, when it is
+    # unlisted or listed with a non-proof leg (a finding above), to its sha256 default.
     return found
 
 
@@ -146,16 +145,24 @@ def _time(text: str) -> datetime:
     return datetime.fromisoformat(text.replace("Z", "+00:00"))
 
 
-def _option(argv: list[str], flag: str, default: str) -> str:
-    return argv[argv.index(flag) + 1] if flag in argv else default
+def _modes(args: list[str]) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(prog="ci_gate_shard.py")
+    mode = ap.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--coverage", action="store_true")
+    mode.add_argument("--rebalance", nargs="+", metavar="JOBS_JSON")
+    ap.add_argument("--workflow", default=WORKFLOW)
+    ap.add_argument("--shards", default=SHARDS_FILE)
+    return ap.parse_args(args)
 
 
 def main(argv: list[str]) -> int:
     args = argv[1:]
+    if args[:1] == ["--coverage"] or args[:1] == ["--rebalance"]:
+        opts = _modes(args)
+        workflow = Path(opts.workflow).read_text(encoding="utf-8")
     if args[:1] == ["--coverage"]:
-        workflow = Path(_option(args, "--workflow", WORKFLOW)).read_text(encoding="utf-8")
         try:
-            assignment = load_assignment(_option(args, "--shards", SHARDS_FILE))
+            assignment = load_assignment(opts.shards)
         except (OSError, ValueError) as exc:
             print(f"gate-shards: cannot read the assignment: {exc}", file=sys.stderr)
             return 1
@@ -169,21 +176,9 @@ def main(argv: list[str]) -> int:
         print(f"gate-shards: {len(steps)} proof steps over {counts}; {len(found)} finding(s)")
         return 1 if found else 0
     if args[:1] == ["--rebalance"]:
-        flags = {"--workflow", "--shards"}
-        pages_paths = []
-        skip = False
-        for a in args[1:]:
-            if skip:
-                skip = False
-                continue
-            if a in flags:
-                skip = True
-                continue
-            pages_paths.append(a)
-        workflow = Path(_option(args, "--workflow", WORKFLOW)).read_text(encoding="utf-8")
-        pages = [json.loads(Path(p).read_text(encoding="utf-8")) for p in pages_paths]
+        pages = [json.loads(Path(p).read_text(encoding="utf-8")) for p in opts.rebalance]
         assignment, load = rebalance(workflow, pages)
-        out = Path(_option(args, "--shards", SHARDS_FILE))
+        out = Path(opts.shards)
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(
             json.dumps(
@@ -219,7 +214,7 @@ def main(argv: list[str]) -> int:
         except (OSError, ValueError) as exc:  # any doubt runs the step
             leg, why = shard, f"the assignment could not be read ({exc})"
             print(f"gate-shard: running in {shard}: {why}", flush=True)
-        if leg != shard:
+        if PROOF_LEGS.index(leg) != PROOF_LEGS.index(shard):  # both proof legs by now
             print(f"gate-shard: {key} runs in leg {leg}, not {shard}")
             return 0
     else:

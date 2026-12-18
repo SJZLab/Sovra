@@ -166,7 +166,8 @@ def main() -> int:
     tiny = (
         "jobs:\n  gate:\n    steps:\n      - uses: actions/checkout@x\n"
         '      - name: "Quoted"\n        ' + RUN + " uv run python3 tests/tasks/test_q.py\n"
-        "      - name: plain\n        " + RUN + " python3 scripts/y.py --flag\n"
+        "      - name: plain   \n        " + RUN + " python3 scripts/y.py --flag\n"
+        "      - " + RUN + " python3 tests/tasks/test_r.py   \n"
         "  after:\n    steps:\n"
         "      - name: not gate\n        " + RUN + " python3 tests/tasks/test_z.py\n"
     )
@@ -174,7 +175,11 @@ def main() -> int:
         "G4",
         "names are unquoted, keys parsed, and only the gate job is read",
         gsh.gate_steps(tiny)
-        == [("Quoted", "tests/tasks/test_q.py"), ("plain", "python3 scripts/y.py --flag")],
+        == [
+            ("Quoted", "tests/tasks/test_q.py"),
+            ("plain", "python3 scripts/y.py --flag"),
+            (RUN + " python3 tests/tasks/test_r.py", "tests/tasks/test_r.py"),
+        ],
     )
 
     # G5
@@ -196,6 +201,12 @@ def main() -> int:
         "G5",
         f"a non-proof leg is a finding ({bad_leg})",
         len(bad_leg) == 1 and "not a proof leg" in bad_leg[0],
+    )
+    upper = gsh.coverage_findings(workflow, {**assignment, key: "P1"})
+    check(
+        "G5",
+        f"a leg in another case is a finding ({upper})",
+        len(upper) == 1 and "'P1'" in upper[0],
     )
     none = gsh.coverage_findings("jobs:\n  gate:\n    steps:\n      - run: true\n", {})
     check(
@@ -269,7 +280,7 @@ def main() -> int:
 
     # G6
     wf = "jobs:\n  gate:\n    steps:\n" + "".join(
-        f"      - name: s{i}\n        {RUN} uv run python3 tests/tasks/test_{i}.py\n"
+        f"      - name: Step{i}\n        {RUN} uv run python3 tests/tasks/test_{i}.py\n"
         for i in range(9)
     )
     seconds = [400, 300, 200, 100, 100, 100, 50, 50, 0]
@@ -280,7 +291,7 @@ def main() -> int:
                     "name": "build",
                     "steps": [
                         {
-                            "name": "s0",
+                            "name": "Step0",
                             "started_at": "2026-01-01T00:00:00Z",
                             "completed_at": "2026-01-01T09:00:00Z",
                         }
@@ -294,13 +305,19 @@ def main() -> int:
                     "name": "gate (p2)",
                     "steps": [
                         {
-                            "name": f"s{i}",
+                            "name": f"Step{i}",
                             "started_at": "2026-01-01T00:00:00Z",
                             "completed_at": f"2026-01-01T00:{s // 60:02d}:{s % 60:02d}Z",
                         }
                         for i, s in enumerate(seconds[:8])
                     ]
-                    + [{"name": "s8", "started_at": None, "completed_at": None}],
+                    + [
+                        {
+                            "name": "Step8",
+                            "started_at": "2026-01-01T00:00:00Z",
+                            "completed_at": None,
+                        }
+                    ],
                 }
             ]
         },
@@ -380,7 +397,7 @@ def main() -> int:
             "core runs no proof",
             core.returncode == 0 and "DECIDED" not in core.stdout and "not core" in core.stdout,
         )
-        for shard in (None, "", "p5", "P1"):
+        for shard in (None, "", "p5", "P1", "P2", "CORE", " p2"):
             ran = run_filter(tmp, shard, str(shards))
             check(
                 "G7",
