@@ -14,8 +14,16 @@ Rules enforced here, on top of the database's own:
   `held_out_evaluation` / `candidate_development` source to its evaluation role from
   `datasets.purpose` (never from the caller), and refuses `baseline_only`. It then runs
   `allocate_splits`, checks every placed role's purpose against the source connection
-  (`authorize_dataset_source_purpose`, `purpose_not_authorized`) and runs `detect_split_leakage`
-  itself on that exact manifest: it accepts no caller-supplied report. Prior campaigns must be
+  (`authorize_dataset_source_purpose`, `purpose_not_authorized`) and runs the leakage scan itself
+  on that exact manifest: it accepts no caller-supplied report and no caller-supplied content.
+  The caller's `SourceRecord`s carry positions, hashes, linkage keys and event times only. Each
+  source's content is read from its verified dataset version (`read_dataset_records`, through the
+  dataset's own approved mapping, `resolve_approved_mapping`; none is `mapping_not_approved`) and
+  streamed into FTF-0513-F1's bounded-memory scan (`detect_split_leakage_streaming`, in the
+  caller's private `work_dir`). Every accepted record of the version must be a listed record at
+  the same position with the same `record_sha256` and `normalized_sha256`, and every listed record
+  must be read, or the proposal is `record_set_mismatch`; a version that cannot be opened or does
+  not verify is `source_unreadable`. Prior campaigns must be
   supplied for every locked manifest of the project and must match the stored record ids and
   hashes exactly (`prior_sources_incomplete`). A manifest above `MAX_MANIFEST_RECORDS` is refused
   (`manifest_too_large`), never truncated. A three-split input is refused
@@ -44,9 +52,10 @@ whole proposal is one transaction. Audit rows (`dataset_split_manifest.proposed`
 from __future__ import annotations
 
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 from sqlalchemy import (
@@ -97,6 +106,7 @@ from workers.data.immutable_split_manifest import (
     same,
     verify_frozen_content,
 )
+from workers.data.import_common import ImportAborted, ImportMapping
 from workers.data.quality_issue_engine import (
     QualityBlockedError,
     assert_clear_for_split,
@@ -113,19 +123,26 @@ from workers.data.split_leakage_detector import (
     apply_leakage_reviews,
     assert_leakage_clear,
     compute_report_sha256,
-    detect_split_leakage,
     report_body,
 )
+from workers.data.streaming_split_leakage import detect_split_leakage_streaming
 
 from app.auth.audit_event_writer import write_audit_event
 from app.auth.organization_workspace_schema import Base
 from app.auth.tenant_isolation_query_guards import execute_tenant_scoped
+from app.datasets.dataset_mapping_store import MappingStoreError, resolve_approved_mapping
+from app.datasets.dataset_object_source import DatasetObjectStorage
 from app.datasets.dataset_quality_store import (
     ADMIN_ROLES,
     QualityReportNotFoundError,
     excluded_batch_positions,
     get_latest_report,
     load_resolved_quality_report,
+)
+from app.datasets.dataset_record_reader import (
+    DatasetRecordReadError,
+    DatasetRecords,
+    read_dataset_records,
 )
 from app.datasets.dataset_source_connection_crud import (
     DatasetSourceAuthorizationError,
@@ -183,13 +200,16 @@ CODES = (
     "manifest_not_proposed",
     "manifest_tampered",
     "manifest_too_large",
+    "mapping_not_approved",
     "no_records",
     "prior_sources_incomplete",
     "purpose_not_authorized",
     "quality_not_clear",
     "quality_report_changed",
+    "record_set_mismatch",
     "source_not_splittable",
     "source_role_pinned",
+    "source_unreadable",
     "version_conflict",
 )
 _RESOURCE = "dataset_split_manifest"
@@ -338,11 +358,12 @@ class SplitActor:
 
 @dataclass(frozen=True)
 class SourceRecord:
-    """One record of a source dataset as the data worker read it: its batch position, its FTF-0506
-    canonical `content`, the lineage hashes and any linkage keys. No role, ever."""
+    """One record of a source dataset as the data worker read it: its batch position, the lineage
+    hashes and any linkage keys. No content and no role, ever: the store reads each record's
+    content itself from the verified dataset version and refuses a record whose position or
+    hashes differ from it (`record_set_mismatch`, FTF-0513-F1b)."""
 
     batch_position: int
-    content: Mapping[str, object]
     record_sha256: str
     normalized_sha256: str
     group_keys: tuple[str, ...] = ()
@@ -680,6 +701,10 @@ class _PreparedSource:
     quality_report_sha256: str
     excluded_positions: tuple[int, ...]
     records: tuple[SourceRecord, ...]
+    # Every record the caller listed, excluded positions included, by position: the whole
+    # accepted record set of the version, checked against what the reader yields.
+    listed: Mapping[int, SourceRecord]
+    mapping: ImportMapping
 
 
 def _prepare_source(
@@ -687,6 +712,7 @@ def _prepare_source(
     context: TenantContext,
     project_id: uuid.UUID,
     source: SplitSourceInput,
+    storage: DatasetObjectStorage,
 ) -> _PreparedSource:
     if not isinstance(source, SplitSourceInput) or not isinstance(source.dataset_id, uuid.UUID):
         raise SplitManifestError("invalid_request")
@@ -732,25 +758,42 @@ def _prepare_source(
     )
     if upload is None:
         raise SplitManifestError("dataset_not_found")
-    positions: set[int] = set()
+    listed: dict[int, SourceRecord] = {}
     kept: list[SourceRecord] = []
     for record in source.records:
         if (
             not isinstance(record, SourceRecord)
             or type(record.batch_position) is not int
             or record.batch_position < 0
-            or record.batch_position in positions
+            or record.batch_position in listed
         ):
             raise SplitManifestError("invalid_request")
         if type(record.group_keys) is not tuple or not all(
             type(key) is str and len(key) <= _MAX_KEY and pg_safe(key) for key in record.group_keys
         ):
             raise SplitManifestError("invalid_request")
-        positions.add(record.batch_position)
+        listed[record.batch_position] = record
         if record.batch_position not in excluded:
             kept.append(record)
     if not kept:
         raise SplitManifestError("no_records")
+    # The content is read through the dataset's own approved mapping, resolved here: a mapping
+    # (or content) from the caller would be a second way in, letting what is scanned differ
+    # from the verified version.
+    try:
+        resolved = resolve_approved_mapping(
+            session,
+            context,
+            project_id=project_id,
+            dataset_id=dataset.id,
+            purpose=dataset.purpose,
+            storage=storage,
+            include_held_out=True,
+        )
+    except MappingStoreError as refused:
+        if refused.code in ("dataset_not_found", "purpose_not_authorized"):
+            raise SplitManifestError(refused.code) from None
+        raise SplitManifestError("mapping_not_approved") from None
     return _PreparedSource(
         dataset=dataset,
         pinned_role=pinned,
@@ -759,6 +802,8 @@ def _prepare_source(
         quality_report_sha256=latest.report_sha256,
         excluded_positions=excluded,
         records=tuple(sorted(kept, key=lambda r: r.batch_position)),
+        listed=listed,
+        mapping=resolved.mapping,
     )
 
 
@@ -844,6 +889,58 @@ def _record_id(dataset_id: uuid.UUID, position: int) -> str:
     return f"{dataset_id}:{position}"
 
 
+def _verified_records(
+    session: Session,
+    context: TenantContext,
+    project_id: uuid.UUID,
+    prepared: Sequence[_PreparedSource],
+    storage: DatasetObjectStorage,
+) -> Iterator[LeakageRecord]:
+    """The scanned records, read from each source's verified version through its approved
+    mapping, one at a time. Every accepted record of the version must be one the caller listed,
+    at the same position with the same `record_sha256` and `normalized_sha256`, and every listed
+    record must be read: anything else is `record_set_mismatch`. The reader verifies the stored
+    object's size and sha256 when its stream ends; a source that cannot be opened or does not
+    verify is `source_unreadable`. Only the records the manifest places are yielded."""
+    for source in prepared:
+        scanned = {r.batch_position: r for r in source.records}
+        try:
+            opened: DatasetRecords = read_dataset_records(
+                session,
+                context,
+                project_id=project_id,
+                dataset_id=source.dataset.id,
+                mapping=source.mapping,
+                storage=storage,
+            )
+        except DatasetRecordReadError:
+            raise SplitManifestError("source_unreadable") from None
+        read = 0
+        try:
+            for record in opened.records:
+                listed = source.listed.get(record.batch_position)
+                if (
+                    listed is None
+                    or not same(listed.record_sha256, record.record_sha256)
+                    or not same(listed.normalized_sha256, record.normalized_sha256)
+                ):
+                    raise SplitManifestError("record_set_mismatch")
+                read += 1
+                kept = scanned.get(record.batch_position)
+                if kept is not None:
+                    yield LeakageRecord(
+                        record_id=_record_id(source.dataset.id, record.batch_position),
+                        content=record.content,
+                        record_sha256=record.record_sha256,
+                        normalized_sha256=record.normalized_sha256,
+                        group_keys=kept.group_keys,
+                    )
+        except ImportAborted:
+            raise SplitManifestError("source_unreadable") from None
+        if read != len(source.listed):
+            raise SplitManifestError("record_set_mismatch")
+
+
 def _freeze_proposal(
     session: Session,
     context: TenantContext,
@@ -859,6 +956,9 @@ def _freeze_proposal(
     migrated_from_legacy_sha256: str | None,
     audit_action: str,
     now: datetime,
+    storage: DatasetObjectStorage,
+    work_dir: Path,
+    scan_processes: int,
 ) -> DatasetSplitManifest:
     manifest = proposal.manifest
     role_of = {record_id: role for record_id, role, _ in manifest.assignments}
@@ -874,21 +974,13 @@ def _freeze_proposal(
         )
     _check_prior_sources(session, context, project_id, prior_sources)
     try:
-        report = detect_split_leakage(
+        report = detect_split_leakage_streaming(
             manifest,
-            [
-                LeakageRecord(
-                    record_id=_record_id(p.dataset.id, r.batch_position),
-                    content=r.content,
-                    record_sha256=r.record_sha256,
-                    normalized_sha256=r.normalized_sha256,
-                    group_keys=r.group_keys,
-                )
-                for p in proposal.prepared
-                for r in p.records
-            ],
+            _verified_records(session, context, project_id, proposal.prepared, storage),
             prior_sources=tuple(prior_sources),
             route=route,
+            work_dir=work_dir,
+            processes=scan_processes,
         )
     except LeakageEngineError:
         raise SplitManifestError("invalid_request") from None
@@ -1090,6 +1182,18 @@ def _validate_request(
         raise SplitManifestError("manifest_too_large")
 
 
+def _validate_scan(storage: object, work_dir: object, scan_processes: object) -> None:
+    """The streaming scan's own inputs; `work_dir` itself (owned by this user, writable by no
+    one else) is checked by the scan, which refuses it as `invalid_request` before any read."""
+    if (
+        not isinstance(storage, DatasetObjectStorage)
+        or not isinstance(work_dir, Path)
+        or type(scan_processes) is not int
+        or not 1 <= scan_processes <= 64
+    ):
+        raise SplitManifestError("invalid_request")
+
+
 def propose_split_manifest(
     session: Session,
     context: TenantContext,
@@ -1103,6 +1207,9 @@ def propose_split_manifest(
     normalization_version: str,
     tokenizer_identity: str | None,
     actor: SplitActor,
+    storage: DatasetObjectStorage,
+    work_dir: Path,
+    scan_processes: int = 1,
     now: datetime | None = None,
 ) -> DatasetSplitManifest:
     """Builds and stores a `proposed` manifest. Raises `SplitManifestError`; on any raise nothing
@@ -1113,8 +1220,9 @@ def propose_split_manifest(
         raise SplitManifestError("invalid_request")
     _clean(spec.seed, 128)
     _validate_request(actor, project_id, name, normalization_version, tokenizer_identity, sources)
+    _validate_scan(storage, work_dir, scan_processes)
     prepared = tuple(
-        _prepare_source(session, context, project_id, s)
+        _prepare_source(session, context, project_id, s, storage)
         for s in sorted(sources, key=lambda s: str(s.dataset_id))
     )
     split_records: list[SplitRecord] = []
@@ -1154,6 +1262,9 @@ def propose_split_manifest(
         migrated_from_legacy_sha256=None,
         audit_action="dataset_split_manifest.proposed",
         now=now or _now(),
+        storage=storage,
+        work_dir=work_dir,
+        scan_processes=scan_processes,
     )
 
 
@@ -1171,6 +1282,9 @@ def migrate_legacy_split_manifest(
     normalization_version: str,
     tokenizer_identity: str | None,
     actor: SplitActor,
+    storage: DatasetObjectStorage,
+    work_dir: Path,
+    scan_processes: int = 1,
     now: datetime | None = None,
 ) -> DatasetSplitManifest:
     """The explicit path for a three-split manifest. `heldout_test` becomes
@@ -1182,8 +1296,9 @@ def migrate_legacy_split_manifest(
         s.dataset_id for s in sources
     ]:
         raise SplitManifestError("invalid_request")
+    _validate_scan(storage, work_dir, scan_processes)
     prepared = tuple(
-        _prepare_source(session, context, project_id, s)
+        _prepare_source(session, context, project_id, s, storage)
         for s in sorted(sources, key=lambda s: str(s.dataset_id))
     )
     origins: dict[str, tuple[str, int, str, str]] = {}
@@ -1234,6 +1349,9 @@ def migrate_legacy_split_manifest(
         migrated_from_legacy_sha256=legacy.legacy_sha256,
         audit_action="dataset_split_manifest.legacy_migrated",
         now=now or _now(),
+        storage=storage,
+        work_dir=work_dir,
+        scan_processes=scan_processes,
     )
 
 
