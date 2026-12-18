@@ -75,6 +75,21 @@ def _refused(fn: Callable[[], object]) -> str | None:
     return None
 
 
+def _partial_subsets() -> list[tuple[str, dict[str, str]]]:
+    """All 14 non-empty proper subsets of the four inputs, each set to a value."""
+    import itertools
+
+    names = live.GITHUB_INPUTS
+    return [
+        (
+            f"only {'+'.join(n.removeprefix('SOVRA_04A31_GITHUB_') for n in chosen)}",
+            dict.fromkeys(chosen, "x"),
+        )
+        for size in range(1, len(names))
+        for chosen in itertools.combinations(names, size)
+    ]
+
+
 def _run_live(script: Path, extra: dict[str, str]) -> tuple[int, str, str]:
     import tempfile
 
@@ -108,11 +123,11 @@ def blocked_problems(script: Path = LIVE) -> list[str]:
     if "BLOCKED_EXTERNAL" not in summary or "did not run" not in summary:
         found.append(f"no inputs: the job summary does not say BLOCKED_EXTERNAL ({summary!r})")
     # some set (FTF-04A31-F2): a failure, exit 1, naming exactly what is missing, never BLOCKED
-    for label, extra in (
-        ("one of four", {live.GITHUB_INPUTS[0]: "x"}),
-        ("three of four", {n: "x" for n in live.GITHUB_INPUTS[:3]}),
+    partial = [
         ("an empty value", {**{n: "x" for n in live.GITHUB_INPUTS[:3]}, live.GITHUB_INPUTS[3]: ""}),
-    ):
+        *_partial_subsets(),
+    ]
+    for label, extra in partial:
         code, out, summary = _run_live(script, extra)
         missing = [n for n in live.GITHUB_INPUTS if not extra.get(n)]
         if code != 1 or "MISCONFIGURED" not in out or "BLOCKED_EXTERNAL" in out + summary:
@@ -126,6 +141,13 @@ def blocked_problems(script: Path = LIVE) -> list[str]:
 
 _NOTICE = "Without the owner's GitHub App secrets the real run is BLOCKED_EXTERNAL"
 _ALL_SET = " && ".join(f"env.{n} != ''" for n in live.GITHUB_INPUTS)
+
+
+def _workflow_defaults(ci: str) -> dict[str, Any]:
+    import yaml
+
+    workflow = yaml.safe_load(ci)
+    return {"defaults": workflow["defaults"]} if "defaults" in workflow else {}
 
 
 def _job(ci: str) -> dict[str, Any]:
@@ -168,6 +190,8 @@ def ci_gate_problems(ci: str) -> list[str]:
     if not steps or steps[0].get("id") != "github-app-secrets":
         return ["the secrets check is not the job's first step"]
     check = steps[0]
+    if "defaults" in job or "defaults" in _workflow_defaults(ci):
+        found.append("a defaults block can change how the check step runs")
     if not set(check) <= {"name", "id", "run"} or "continue-on-error" in job:
         # no gate, env override, shell override or soft failure on the check
         found.append(f"the secrets check carries keys beyond name/id/run: {sorted(check)}")
@@ -180,10 +204,8 @@ def ci_gate_problems(ci: str) -> list[str]:
     for label, extra, want_ok, want_blocked in (
         ("none set", {}, True, True),
         ("none set (empty values)", {n: "" for n in names}, True, True),
-        ("one of four", {names[0]: "x"}, False, False),
-        ("three of four", {n: "x" for n in names[:3]}, False, False),
         ("three and one empty", {**{n: "x" for n in names[:3]}, names[3]: ""}, False, False),
-        ("only the last", {names[3]: "x"}, False, False),
+        *((label, extra, False, False) for label, extra in _partial_subsets()),
         ("all four", {n: "x" for n in names}, True, False),
     ):
         for flags in ("-e", "-eo pipefail"):
@@ -683,6 +705,12 @@ FAULTS: list[tuple[str, Callable[[], list[str]]]] = [
         ),
     ),
     (
+        "two missing read as BLOCKED (F2)",
+        lambda: _blocked_with(
+            "if len(missing) == len(GITHUB_INPUTS):", "if len(missing) in (2, len(GITHUB_INPUTS)):"
+        ),
+    ),
+    (
         "the job summary is not written (F2)",
         lambda: _blocked_with('summary = os.environ.get("GITHUB_STEP_SUMMARY")', "summary = None"),
     ),
@@ -764,6 +792,38 @@ FAULTS: list[tuple[str, Callable[[], list[str]]]] = [
                 "SOVRA_04A31_GITHUB_REPOSITORY: ${{ secrets.SOVRA_04A31_GITHUB_REPOSITORY }}",
                 "SOVRA_04A31_GITHUB_REPOSITORY: ''",
             )
+        ),
+    ),
+    (
+        "the CI check lets exactly two pass (F2)",
+        lambda: ci_gate_problems(
+            _in_job('elif [ "$set" -ne 4 ]', 'elif [ "$set" -ne 4 ] && [ "$set" -ne 2 ]')
+        ),
+    ),
+    (
+        "the CI check lets only the second pass (F2)",
+        lambda: ci_gate_problems(
+            _in_job(
+                "          set=0\n",
+                '          if [ -n "$SOVRA_04A31_GITHUB_INSTALLATION_ID" ] && '
+                '[ -z "$SOVRA_04A31_GITHUB_APP_ID" ]; then exit 0; fi\n          set=0\n',
+            )
+        ),
+    ),
+    (
+        "a job-level defaults shell (F2)",
+        lambda: ci_gate_problems(
+            _in_job(
+                "    runs-on: ubuntu-24.04\n",
+                "    runs-on: ubuntu-24.04\n    defaults:\n      run:\n"
+                "        shell: bash -c true {0}\n",
+            )
+        ),
+    ),
+    (
+        "a workflow-level defaults shell (F2)",
+        lambda: ci_gate_problems(
+            CI.replace("\njobs:\n", "\ndefaults:\n  run:\n    shell: bash -c true {0}\njobs:\n", 1)
         ),
     ),
     (
