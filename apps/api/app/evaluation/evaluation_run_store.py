@@ -845,6 +845,15 @@ def _artifact_fields(refs: _Artifacts) -> dict[str, str | None]:
     return out
 
 
+# FTF-0615-F2C-A: the keys a retry's identity names, each compared with the stored compatibility
+# tuple (the adapter's source fingerprint, the model route and its connection, the run settings'
+# digest). A retry naming any other set is a caller error; a stored run that lacks one of them is
+# never the same run.
+REPLAY_IDENTITY_KEYS: Final = frozenset(
+    {"source_fingerprint", "model_route", "model_route_connection_id", "run_settings_sha256"}
+)
+
+
 def find_replayable_run(
     session: Session,
     context: TenantContext,
@@ -865,10 +874,14 @@ def find_replayable_run(
     (`evaluation_run_integrity_failed` otherwise). The retry must be the same run: the same suite
     at the hash it is locked at now, the same purpose, the same target, and the same value for
     every key of `identity` in the stored compatibility tuple (the adapter's source fingerprint,
-    the model route and its connection); any difference is `evaluation_run_conflict`."""
+    the model route and its connection, the run settings' digest); any difference, or a key the
+    stored run does not hold, is `evaluation_run_conflict`. `identity` names exactly
+    `REPLAY_IDENTITY_KEYS` (`invalid_evaluation_run` otherwise, before any read)."""
     if actor.role not in WRITER_ROLES:
         raise _fail("actor_not_permitted")
     if type(bridge_run_id) is not str or _BRIDGE_RUN_ID.fullmatch(bridge_run_id) is None:
+        raise _fail("invalid_evaluation_run")
+    if set(identity) != REPLAY_IDENTITY_KEYS:
         raise _fail("invalid_evaluation_run")
     existing = _find_by_bridge_run(session, context, project_id, bridge_run_id)
     if existing is None:
@@ -881,7 +894,8 @@ def find_replayable_run(
         and existing.purpose == purpose
         and existing.model_version_id == model_version_id
         and existing.baseline_catalog_entry_id == baseline_catalog_entry_id
-        and all(stored.get(key) == value for key, value in identity.items())
+        # F2C-A: present AND equal -- a key the stored run lacks never reads as a stored None
+        and all(key in stored and stored[key] == value for key, value in identity.items())
         and existing.suite_sha256 == _locked_hash(session, context, project_id, suite_id, purpose)
     )
     if not same:
