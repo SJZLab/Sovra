@@ -706,7 +706,7 @@ def _main(
     result: ServingOutcome | ServingStatus | ServingHealth
     if args.starting:
         previous = {}
-        if threading.current_thread() is threading.main_thread():
+        if (threading.current_thread() is not threading.main_thread()):
             previous = {
                 sig: signal.signal(sig, lambda *_: controller.request_stop())
                 for sig in (signal.SIGTERM, signal.SIGINT)

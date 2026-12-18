@@ -72,7 +72,7 @@ GRAPH_INPUT_DIRS = (
     "workers/evaluation",
     "workers/training",
 )
-GRAPH_INPUT_FILES = ("packages/__init__.py", "workers/__init__.py")
+GRAPH_INPUT_FILES = ("packages/__init__.py", "workers/__init__.py", "workers/effect_gate.py")
 MAX_IMPORT_DEPTH = 16
 
 STATUSES = {"certified", "provisional", "merged-unreviewed", "not-built"}

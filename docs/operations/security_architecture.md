@@ -40,7 +40,7 @@ Where a proof ran only on a CPU-only CI runner, in-process, on loopback sockets,
 | TB3 | API and workers to object storage | Tenant object keys, uploads, artifacts | C-TEN-03, C-OUT-01 |
 | TB4 | API and workers to the organization's LiteLLM gateway and model routes | Model calls, catalog sync, route identity | C-SEC-01, C-MOD-01, C-MOD-02, C-PROF-01, C-PROF-02, C-PROF-03 |
 | TB5 | API and workers to anything outside the deployment (GitHub, Hugging Face, external providers) | Outbound HTTP | C-OUT-01, C-PROF-02, C-PROF-03, C-SRC-01 |
-| TB6 | Workers to the GPU node or Kubernetes namespace that runs training | Device leases, job pods, network policy, termination records, job object storage, worker heartbeats, the actual-cost ledger and cost bindings | C-GPU-01, C-GPU-02, C-GPU-03, C-GPU-04, C-PROV-01, C-STO-01, C-NET-01 |
+| TB6 | Workers to the GPU node or Kubernetes namespace that runs training | Device leases, job pods, network policy, termination records, job object storage, worker heartbeats, the actual-cost ledger and cost bindings | C-GPU-01, C-GPU-02, C-GPU-03, C-GPU-04, C-RST-01, C-PROV-01, C-STO-01, C-NET-01 |
 | TB7 | Workers to Temporal (workflow history) and to logs and telemetry sinks | Workflow payloads, log lines, telemetry events | C-PRIV-01, C-LOG-01, C-TEL-01 |
 | TB8 | API to Argilla (human review) | Reviewer identity, review records, responses | C-REV-01, C-REV-02 |
 | TB9 | Repository and CI to a release | Source, dependencies, release evidence | C-SCAN-01, C-SCAN-02, C-SCAN-03, C-REL-01 |
@@ -83,6 +83,7 @@ or `not-built` is open in a running deployment today; section 5 carries it as a 
 | T17 | A vulnerable dependency, a secret in the repo, an unscanned container or an unsigned artifact ships | TB9 | C-SCAN-01, C-SCAN-02, C-SCAN-03, C-REL-01 |
 | T18 | Injection (SQL, header, template) through user-controlled input | TB1, TB2 | C-TEN-01, C-INJ-01 |
 | T19 | An internal component call (MLflow, Argilla, Temporal, Inspect) is made without the job's identity | TB4, TB8 | C-COMP-01 |
+| T20 | A system restored from a backup relaunches paid jobs, leases or deployments from restored history, or reuses a dataset revoked after the backup | TB6, TB7 | C-RST-01 |
 
 ## 4. Control mapping (summary)
 
@@ -118,6 +119,7 @@ The authoritative map is the `security-controls` block in section 7; this table 
 | C-GPU-03 Signed worker heartbeat and reaping of stopped leases | provisional | operator-cli | `apps/api/app/compute/lease_heartbeat_store.py` :: `record_heartbeat` |
 | C-GPU-04 Orphan-resource sweeper (signed, leased, in-scope cleanup only) | provisional | operator-cli | `workers/training/orphan_resource_sweeper.py` :: `sweep_once` |
 | C-GPU-05 A training job runs only under its own lease, on its recorded inputs | merged-unreviewed | operator-cli | `workers/training/training_job.py` :: `run_compiled_job` |
+| C-RST-01 A restored system is paused until its hold is released | merged-unreviewed | operator-cli | `workers/effect_gate.py` :: `refusal_code` |
 | C-GPU-06 A training job is prepared only on its own approved dataset version, with no held-out data | merged-unreviewed | operator-cli | `workers/training/training_job_prepare.py` :: `prepare_job` |
 | C-PROV-01 Provisioning security policies | certified | operator-cli | `workers/training/provisioning_security_policies.py` :: `admit_provisioning` |
 | C-STO-01 Job object storage identity and private endpoint | provisional | operator-cli | `workers/training/provisioning_security_policies.py` :: `storage_pod_parts` |
@@ -634,6 +636,27 @@ controls:
       The training-job run command refuses, before it reads or beats the lease, compiled inputs whose manifest does not hash to the digest the caller recorded or whose files changed (a manifest rewritten with its files is refused), inputs the compile recorded for another organization or project, and a GPU-compiled job asked to run on CPU; on cuda a 4-bit or bf16 job is judged by FTF-0709's launch gate, on the inputs the compile recorded under the manifest digest, against the stored profile of the leased GPU (capability, memory fit, single device, bf16 proven; no recorded inputs is launch_gate_missing) before any beat or child; the base directory's manifest recorded by the compile (FTF-0708-P1's base_manifest_sha256, under the inputs digest) must equal the one on disk, checked before the first beat and again by the supervisor before any child, fresh or resumed (base_modified; none recorded is base_manifest_missing); it then launches nothing until an ACTIVE local_nvidia lease of the caller's organization, held by the given holder, accepts the run's first real beat binding it to this project, job and worker (C-GPU-03's store and key, resolved by reference); an unknown lease and one of another organization, provider, holder, project, job or worker answer the same lease_not_found, the heartbeat binding being read before the lease's state, the cuda profile or the publication can tell it apart; the trainer and every supervised child beat while they run and a lost lease kills them (lease_lost); after the command returns no further beat is sent, so the lease expires and the existing reap-expired releases it through verified termination, while a lease refused before its first beat stays never-beaten for the orphan sweep; a complete publication is never run again and a resume starts only from an intact published checkpoint; real Postgres as sovra_app and a real Axolotl CPU run in CI.
     limits: >-
       The lease row has no project column (adding one is a migration, FTF-0801): the project binding is the heartbeat row's, made by the first beat, so a lease that never beat is not yet any project's; admission, the activity that invokes the command and the BYOC Job form are FTF-0801 / FTF-0804 (the prepare and compile are C-GPU-06); cuda runs only on a simulated GPU profile here (docs/certifications/gpu-owed.md); see R05.
+  - id: C-RST-01
+    title: A restored system is paused until its hold is released
+    areas: [tenant_isolation_rls]
+    status: merged-unreviewed
+    tasks: [FTF-1603-P1]
+    implementation:
+      - workers/effect_gate.py::refusal_code
+      - workers/effect_gate.py::refuse_if_paused
+      - apps/api/app/operations/effect_hold_store.py::assert_effects_released
+      - scripts/restore_automation.py::restore
+      - apps/api/alembic/versions/0074_restore_effect_holds.py::upgrade
+    tests:
+      - tests/tasks/test_ftf_1603_p1.py
+      - tests/integration/test_ftf_1603_p1_restore_holds.py
+      - tests/integration/test_ftf_1603_p1_restore_automation.py
+    wiring: operator-cli
+    entry: [workers/training/__main__.py, workers/deploy/__main__.py, workers/evaluation/__main__.py]
+    proof: >-
+      `scripts/restore_automation.py restore` refuses a non-clean target, a restoring role that row-level security filters and a login that cannot act as the restore operator before it touches the data, restores the database, writes one hold per organization (migration 0074, `sovra_app` SELECT only, no DELETE for anyone, ENABLE + FORCE row-level security) before the object restore, then restores the objects. Every entry point that launches an effect (device-lease provision, training-job run and prepare, byoc-kubernetes submit, serving start and register, run-development-suite with a route) reads the hold first and answers BLOCKED effects_paused_after_restore with nothing launched; an unreadable hold is BLOCKED effect_hold_unreadable, never released. Proven on real PostgreSQL 16 and SeaweedFS, with each listed fault turning its probe red.
+    limits: >-
+      Releasing a hold and resuming work (lease reconcile, serving close, gateway read-back) is FTF-1603-P2, and enforcing dataset tombstones before release is FTF-1603-P3; until then a hold can be released only by the restore operator role directly. The gate reads the database the worker is configured with: a worker with no SOVRA_DATABASE_URL has no hold to read. Postgres roles are cluster state, not part of the backup (FTF-1601), so the restore operator role must exist on the target cluster before the restore.
   - id: C-GPU-06
     title: A training job is prepared only on its own approved dataset version, with no held-out data
     areas: [tenant_isolation_rls, private_data_path]

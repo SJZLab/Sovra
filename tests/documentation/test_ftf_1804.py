@@ -108,7 +108,7 @@ SOURCE_DIRS = (
     "workers/evaluation",
     "workers/training",
 )
-SOURCE_FILES = ("packages/__init__.py", "workers/__init__.py")
+SOURCE_FILES = ("packages/__init__.py", "workers/__init__.py", "workers/effect_gate.py")
 SCAN_ROOTS = ("apps/api/app", "packages", "workers")
 
 # Each outbound transport and the module it must be imported from to count.

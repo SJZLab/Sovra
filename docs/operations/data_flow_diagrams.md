@@ -586,6 +586,7 @@ call_sites:
   - {module: app.datasets.source_s3, symbol: SourceTransport, transports: [boundary_fetch, guarded_fetch, guarded_stream_fetch, open_boundary_stream], route: boundary_or_guard, surface: source, flow: F05, wiring: live}
   - {module: app.datasets.upload_sweeper, symbol: _database_expiry_lookup, transports: [create_platform_engine], route: database, surface: null, flow: F23, wiring: live}
   - {module: app.main, symbol: create_app, transports: [create_platform_engine], route: database, surface: null, flow: F03, wiring: live}
+  - {module: app.operations.effect_hold_store, symbol: _session_factory, transports: [create_platform_engine], route: database, surface: null, flow: F23, wiring: live}
   - {module: app.services.storage_semantics_client, symbol: S3Client, transports: [urlopen_in_boundary], route: boundary, surface: data, flow: [F04, F20, F26], wiring: live}
   - {module: app.target_connectors.github_accessible_repository_listing, symbol: list_accessible_repositories, transports: [acquisition_fetch, guarded_fetch], route: profile_checked, surface: null, flow: F07, wiring: live}
   - {module: app.target_connectors.github_app_token_read_only_secret_integration, symbol: validate_github_repository_access, transports: [acquisition_fetch, guarded_fetch], route: profile_checked, surface: null, flow: F07, wiring: live}
