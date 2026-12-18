@@ -496,6 +496,20 @@ def test_every_model_effect_reason_is_relabeled() -> None:
         )
 
 
+def test_every_producer_outcome_is_accepted() -> None:
+    # every key of job_runner.OUTCOMES (not imported: it needs the API's dependencies)
+    outcomes = (
+        "completed error preflight_refused tool_policy_denied tool_policy_violation "
+        "max_steps_exceeded unreported_tool_call reported_call_not_observed "
+        "case_deadline_exceeded run_deadline_exceeded cancelled adapter_exception "
+        "adapter_contract_violation halted_after_hung_case halted_after_policy_violation "
+        "model_request_failed loop_detected"
+    ).split()
+    for reason in outcomes:
+        r = aggregate_results(spec(), [att("c1", 0, "model_fail", termination_reason=reason)])
+        check(CID, f"producer outcome {reason} is accepted", r.denominator == 4)
+
+
 def test_result_is_frozen_and_deterministic() -> None:
     a = aggregate_results(spec(), full())
     b = aggregate_results(spec(), list(reversed(full())))
