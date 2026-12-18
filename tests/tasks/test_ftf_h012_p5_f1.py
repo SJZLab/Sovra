@@ -770,13 +770,40 @@ def outage_problems() -> list[str]:
         from app.target_connectors import target_application_connection_crud as tcrud
         from app.target_connectors import target_application_connection_routes as troutes
 
+        # FTF-H012-F6: the route's first session is the create's, whose COMMIT raises; any later
+        # one is the fresh check of whether the row was committed after all, answered by `probe`
+        probe: dict[str, Any] = {"row": None, "fails": False, "opened": 0}
+        opened = [0]
+
+        class _Probe:
+            pass
+
         def commit_fails(_factory: Any, _ctx: Any) -> Any:
+            opened[0] += 1
+            first = opened[0] == 1
+
             @contextlib.contextmanager
             def session_scope() -> Any:
+                if not first:
+                    probe["opened"] += 1
+                    yield _Probe()
+                    return
                 yield sessions[-1]
                 raise _CommitLost("COMMIT", {}, Exception("connection lost at commit"))
 
             return session_scope()
+
+        def probing(real: Any) -> Any:
+            def execute(session: Any, organization_id: Any, statement: Any, *a: Any) -> Any:
+                if not isinstance(session, _Probe):
+                    return real(session, organization_id, statement, *a)
+                if probe["fails"]:
+                    raise _CommitLost("SELECT", {}, Exception("connection refused"))
+                if organization_id != org:
+                    raise AssertionError("the check ran outside the caller's tenant")
+                return SimpleNamespace(first=lambda: probe["row"])
+
+            return execute
 
         dataset_path = f"/api/v1/organizations/{org}/projects/{project}/dataset-sources"
         target_path = f"/api/v1/organizations/{org}/projects/{project}/target-connections"
@@ -791,30 +818,92 @@ def outage_problems() -> list[str]:
             k: v for k, v in _REQUEST.items() if k not in ("credential", "connection_config")
         }
         credential_only = {k: v for k, v in _REQUEST.items() if k != "connection_config"}
-        for which, module, path, body_json, prefix_of, cleaned in (
-            ("dataset source", routes, dataset_path, _REQUEST, f"dataset-sources/{org}/", True),
+        from types import SimpleNamespace
+
+        committed_row = SimpleNamespace(id="the committed row")
+        dataset_prefix, target_prefix = f"dataset-sources/{org}/", f"target-connections/{org}/"
+        # (label, routes, path, body, own path prefix, deleted?, committed row, check fails)
+        for which, module, path, body_json, prefix_of, cleaned, row, check_fails in (
+            ("dataset source", routes, dataset_path, _REQUEST, dataset_prefix, True, None, False),
             (
                 "dataset source, credential only",
                 routes,
                 dataset_path,
                 credential_only,
-                f"dataset-sources/{org}/",
+                dataset_prefix,
+                True,
+                None,
+                False,
+            ),
+            (
+                "dataset source, no secrets",
+                routes,
+                dataset_path,
+                no_secrets,
+                "",
+                False,
+                None,
+                False,
+            ),
+            (
+                "dataset source, COMMIT raised after committing (the row exists)",
+                routes,
+                dataset_path,
+                _REQUEST,
+                dataset_prefix,
+                False,
+                committed_row,
+                False,
+            ),
+            (
+                "dataset source, the commit check itself fails",
+                routes,
+                dataset_path,
+                _REQUEST,
+                dataset_prefix,
+                False,
+                None,
                 True,
             ),
-            ("dataset source, no secrets", routes, dataset_path, no_secrets, "", False),
             (
                 "target connection",
                 troutes,
                 target_path,
                 target_body,
-                f"target-connections/{org}/",
+                target_prefix,
+                True,
+                None,
+                False,
+            ),
+            (
+                "target connection, COMMIT raised after committing (the row exists)",
+                troutes,
+                target_path,
+                target_body,
+                target_prefix,
+                False,
+                committed_row,
+                False,
+            ),
+            (
+                "target connection, the commit check itself fails",
+                troutes,
+                target_path,
+                target_body,
+                target_prefix,
+                False,
+                None,
                 True,
             ),
         ):
+            opened[0] = 0
+            probe.update(row=row, fails=check_fails, opened=0)
             backend = _Backend(_kv())
             sessions.append(_Session())
             commit_undo = [
                 _swap(module, "tenant_scoped_session_for", commit_fails),
+                _swap(crud, "execute_tenant_scoped", probing(crud.execute_tenant_scoped)),
+                _swap(tcrud, "execute_tenant_scoped", probing(tcrud.execute_tenant_scoped)),
                 _swap(tcrud, "_authorize_project_or_raise", lambda *a, **k: None),
                 _swap(tcrud, "write_audit_event", lambda *a, **k: None),
             ]
@@ -853,12 +942,25 @@ def outage_problems() -> list[str]:
                 and backend.deletes() == [f"DELETE /v1/secret/metadata/{own}"]
             )
             nothing_to_remove = not backend.requests and not warned_commit
+            # FTF-H012-F6: a committed row, or a check that could not tell, keeps what was stored
+            # (the check's failure logged); the answer is the COMMIT's own error either way
+            kept = (
+                own is not None
+                and own.startswith(prefix_of)
+                and bool(backend.written)
+                and backend.deletes() == []
+                and probe["opened"] == 1
+                and len(warned_commit) == (1 if check_fails else 0)
+            )
             if reply.status_code != 500 or not (
-                stored_and_removed if cleaned else nothing_to_remove
+                (stored_and_removed and probe["opened"] == 1)
+                if cleaned
+                else (kept if prefix_of else nothing_to_remove and probe["opened"] == 0)
             ):
                 found.append(
                     f"{which}: a failed COMMIT after create: {reply.status_code}, stored at {own}, "
-                    f"deletes {backend.deletes()}, warnings {warned_commit}"
+                    f"deletes {backend.deletes()}, warnings {warned_commit}, "
+                    f"checks {probe['opened']}"
                 )
         # the store's own guards: nothing supplied stores nothing (even with no secret manager);
         # a value supplied with no secret manager is refused, never written in plaintext
@@ -890,6 +992,17 @@ def outage_problems() -> list[str]:
 
         discarded: list[str] = []
         real_secrets, real_credential = crud._discard_secrets, tcrud._discard_credential
+
+        @contextlib.contextmanager
+        def absent_scope() -> Any:  # the fresh check reads no such row
+            opened[0] = 2
+            probe.update(row=None, fails=False)
+            yield _Probe()
+
+        undo_probe = [
+            _swap(crud, "execute_tenant_scoped", probing(crud.execute_tenant_scoped)),
+            _swap(tcrud, "execute_tenant_scoped", probing(tcrud.execute_tenant_scoped)),
+        ]
         crud._discard_secrets = lambda _c, o, i: discarded.append(f"dataset {o}/{i}")  # type: ignore[assignment]
         tcrud._discard_credential = lambda _c, ref: discarded.append(f"target {ref}")  # type: ignore[assignment]
         config = OpenBaoConfig(address="http://bao.invalid", token="t")
@@ -946,12 +1059,24 @@ def outage_problems() -> list[str]:
                 ),
             ):
                 discarded.clear()
-                held_by = SimpleNamespace(organization_id=org, id=uuid.uuid4(), **held)
-                call(cfg, held_by)  # type: ignore[arg-type]
+                row_like = SimpleNamespace(organization_id=org, id=uuid.uuid4(), **held)
+                held_by = (
+                    crud.created_connection_secrets(row_like)  # type: ignore[arg-type]
+                    if call is crud.discard_connection_secrets
+                    else tcrud.created_connection_credential(row_like)  # type: ignore[arg-type]
+                )
+                call(
+                    cfg,
+                    held_by,  # type: ignore[arg-type]
+                    fresh_session=absent_scope,
+                    context=SimpleNamespace(organization_id=org),  # type: ignore[arg-type]
+                )
                 if bool(discarded) != expect_call or len(discarded) > 1:
                     found.append(f"discard helper, {which}: {discarded}")
         finally:
             crud._discard_secrets, tcrud._discard_credential = real_secrets, real_credential
+            for restore_probe in undo_probe:
+                restore_probe()
         # FTF-H012-F3: another constraint's refusal propagates as itself (never swallowed into a
         # different server error)
         from sqlalchemy.exc import IntegrityError
