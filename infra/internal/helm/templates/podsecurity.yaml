@@ -1,0 +1,47 @@
+{{- /*
+FTF-H027-F8 -- the chart itself enforces the restricted Pod Security Standard on its namespace.
+Pod Security admission enforces a namespace's `pod-security.kubernetes.io/enforce` label; this
+admission policy admits no pod (create or update, ephemeral containers included) in the release
+namespace unless that namespace enforces `restricted` at the latest version. A namespace that was
+never labelled, or whose label is removed or lowered later, runs no new pod of any kind: privileged
+pod creation fails closed. Cluster-scoped (like the PriorityClasses), named by namespace and release.
+*/ -}}
+{{- $name := printf "%s-%s-pod-security" .Release.Namespace .Release.Name }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "sovra.labels" (dict "root" . "name" "pod-security") | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods", "pods/ephemeralcontainers"]
+  validations:
+    - expression: >-
+        has(namespaceObject.metadata.labels) &&
+        'pod-security.kubernetes.io/enforce' in namespaceObject.metadata.labels &&
+        namespaceObject.metadata.labels['pod-security.kubernetes.io/enforce'] == 'restricted' &&
+        (!('pod-security.kubernetes.io/enforce-version' in namespaceObject.metadata.labels) ||
+        namespaceObject.metadata.labels['pod-security.kubernetes.io/enforce-version'] == 'latest')
+      message: "the namespace must enforce the restricted Pod Security Standard (pod-security.kubernetes.io/enforce=restricted, latest): no pod runs here otherwise"
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "sovra.labels" (dict "root" . "name" "pod-security") | nindent 4 }}
+spec:
+  policyName: {{ $name }}
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: {{ .Release.Namespace }}
