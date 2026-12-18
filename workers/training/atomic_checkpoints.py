@@ -18,6 +18,13 @@ also compare the manifest sha256 held by the DB pointer, since the signature doe
 
 Scope: this module is the protocol over the `ObjectStore` port. The database pointer with its
 generation, the late-worker fence and the S3 adapter are later slices of FTF-0712 (P2, P3).
+
+FTF-0712-P3, manifest v2 (`MANIFEST_SCHEMA_V2`): a publication given a `generation` and the
+checkpoint's FTF-0713 entry (`checkpoint`) signs both into the manifest; v1 manifests are still
+read. `read_checkpoint(..., expected_manifest_sha256=)` -- the sha256 the database pointer holds --
+refuses any manifest whose bytes are not that one (`manifest_not_the_pointer`), before anything
+else is believed. `shards` may be a lazy mapping: each shard is taken (`shards[name]`) only when it
+is written, so a publisher can hand one file at a time to the store, never the whole checkpoint.
 """
 
 from __future__ import annotations
@@ -33,6 +40,7 @@ from typing import Any, Protocol
 
 __all__ = [
     "MANIFEST_SCHEMA",
+    "MANIFEST_SCHEMA_V2",
     "CheckpointPublishError",
     "CheckpointRefused",
     "ObjectStore",
@@ -43,6 +51,7 @@ __all__ = [
 ]
 
 MANIFEST_SCHEMA = "ftf.atomic_checkpoint.v1"
+MANIFEST_SCHEMA_V2 = "ftf.atomic_checkpoint.v2"
 MAX_SHARDS = 1024
 MIN_KEY_BYTES = 32
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
@@ -50,6 +59,7 @@ _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 _PREFIX = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)*")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _MANIFEST_KEYS = {"schema", "run_id", "step", "epoch", "complete", "shards", "signature"}
+_MANIFEST_KEYS_V2 = _MANIFEST_KEYS | {"generation", "checkpoint"}
 
 
 class ObjectStore(Protocol):
@@ -93,6 +103,9 @@ class ResumableCheckpoint:
     step: int
     epoch: int
     shards: Mapping[str, bytes]
+    # v2 only (None for a v1 manifest): the publication generation and the FTF-0713 entry
+    generation: int | None = None
+    checkpoint: Mapping[str, Any] | None = None
 
 
 def _is_int(value: object) -> bool:
@@ -128,8 +141,11 @@ def publish_checkpoint(
     epoch: int,
     shards: Mapping[str, bytes],
     signing_key: bytes,
+    generation: int | None = None,
+    checkpoint: Mapping[str, Any] | None = None,
 ) -> PublishedCheckpoint:
-    """Write the shards, verify them, then write the signed complete manifest last."""
+    """Write the shards, verify them, then write the signed complete manifest last. With
+    `generation` (and the FTF-0713 `checkpoint` entry, required with it) the manifest is v2."""
     if (
         not isinstance(prefix, str)
         or not _PREFIX.fullmatch(prefix)
@@ -141,12 +157,13 @@ def publish_checkpoint(
         or not _valid_key(signing_key)
         or not isinstance(shards, Mapping)
         or not 0 < len(shards) <= MAX_SHARDS
+        or (generation is None) != (checkpoint is None)
+        or (generation is not None and (not _is_int(generation) or generation < 1))
+        or (checkpoint is not None and not isinstance(checkpoint, Mapping))
     ):
         raise CheckpointPublishError("checkpoint_input_invalid")
-    for name, data in shards.items():
+    for name in shards:
         if not isinstance(name, str) or not _NAME.fullmatch(name):
-            raise CheckpointPublishError("checkpoint_input_invalid")
-        if not isinstance(data, bytes):
             raise CheckpointPublishError("checkpoint_input_invalid")
     names = sorted(shards)
     if len({n.lower() for n in names}) != len(names):
@@ -159,7 +176,10 @@ def publish_checkpoint(
         raise CheckpointPublishError("checkpoint_manifest_exists")
     entries = []
     for name in names:
+        # taken one at a time: a lazy mapping reads each shard only when it is written
         data = shards[name]
+        if not isinstance(data, bytes):
+            raise CheckpointPublishError("checkpoint_input_invalid")
         key = _shard_key(prefix, name)
         try:
             store.put(key, data)
@@ -179,6 +199,13 @@ def publish_checkpoint(
         "complete": True,
         "shards": entries,
     }
+    if generation is not None:
+        body = {
+            **body,
+            "schema": MANIFEST_SCHEMA_V2,
+            "generation": generation,
+            "checkpoint": json.loads(_canonical(dict(checkpoint or {}))),
+        }
     document = json.dumps({**body, "signature": _sign(body, signing_key)}, sort_keys=True).encode()
     manifest_key = _manifest_key(prefix)
     try:
@@ -210,15 +237,21 @@ def _parse(raw: bytes) -> dict[str, Any]:
         doc = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_duplicates)
     except (ValueError, UnicodeDecodeError, RecursionError) as exc:
         raise CheckpointRefused("manifest_malformed") from exc
-    if not isinstance(doc, dict) or set(doc) != _MANIFEST_KEYS:
+    if not isinstance(doc, dict):
+        raise CheckpointRefused("manifest_malformed")
+    expected = _MANIFEST_KEYS_V2 if doc.get("schema") == MANIFEST_SCHEMA_V2 else _MANIFEST_KEYS
+    if set(doc) != expected:
         raise CheckpointRefused("manifest_malformed")
     return doc
 
 
 def _shape(doc: Mapping[str, Any]) -> list[dict[str, Any]]:
     shards = doc["shards"]
+    v2 = doc["schema"] == MANIFEST_SCHEMA_V2
     if (
-        doc["schema"] != MANIFEST_SCHEMA
+        doc["schema"] not in (MANIFEST_SCHEMA, MANIFEST_SCHEMA_V2)
+        or (v2 and (not _is_int(doc["generation"]) or doc["generation"] < 1))
+        or (v2 and not isinstance(doc["checkpoint"], dict))
         or not isinstance(doc["run_id"], str)
         or not _ID.fullmatch(doc["run_id"])
         or not _is_int(doc["step"])
@@ -267,17 +300,28 @@ def read_checkpoint(
     run_id: str,
     min_epoch: int,
     signing_key: bytes,
+    expected_manifest_sha256: str | None = None,
 ) -> ResumableCheckpoint:
-    """Return a checkpoint only if its signed complete manifest and every shard verify."""
+    """Return a checkpoint only if its signed complete manifest and every shard verify. With
+    `expected_manifest_sha256` (the database pointer's) the manifest must be exactly that one."""
     if not _valid_key(signing_key):
         raise CheckpointRefused("signing_key_invalid")
     if not isinstance(prefix, str) or not _PREFIX.fullmatch(prefix) or ".." in prefix.split("/"):
         raise CheckpointRefused("prefix_invalid")
     if not _is_int(min_epoch):
         raise CheckpointRefused("min_epoch_invalid")
+    if expected_manifest_sha256 is not None and (
+        not isinstance(expected_manifest_sha256, str)
+        or not _SHA256.fullmatch(expected_manifest_sha256)
+    ):
+        raise CheckpointRefused("expected_manifest_sha256_invalid")
     raw = _fetch(store, _manifest_key(prefix))
     if raw is None:
         raise CheckpointRefused("manifest_missing")
+    if expected_manifest_sha256 is not None and not hmac.compare_digest(
+        hashlib.sha256(raw).hexdigest(), expected_manifest_sha256
+    ):
+        raise CheckpointRefused("manifest_not_the_pointer")
     doc = _parse(raw)
     shards = _shape(doc)
     body = dict(doc)
@@ -300,9 +344,12 @@ def read_checkpoint(
         if not hmac.compare_digest(hashlib.sha256(data).hexdigest(), entry["sha256"]):
             raise CheckpointRefused("shard_digest_mismatch")
         verified[entry["name"]] = data
+    v2 = doc["schema"] == MANIFEST_SCHEMA_V2
     return ResumableCheckpoint(
         run_id=doc["run_id"],
         step=doc["step"],
         epoch=doc["epoch"],
         shards=MappingProxyType(verified),
+        generation=doc["generation"] if v2 else None,
+        checkpoint=MappingProxyType(doc["checkpoint"]) if v2 else None,
     )
