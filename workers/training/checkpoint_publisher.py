@@ -13,16 +13,16 @@ metrics ingest (`watching()`), and publishes each `output/checkpoint-<N>` the tr
    `checkpoint_shard_too_large`, never silently skipped), then the database pointer
    (`advance_pointer` through `pointer`, compare-and-swap on the previous head).
 
-A directory that changes or disappears while it is published (Axolotl's `save_total_limit`
-rotates old checkpoints away) is a failed publication of that step
-(`checkpoint_changed_during_publish`): never a crash, never a pointer row. A stable checkpoint that
-is not a plain directory of plain files is `checkpoint_not_plain_files`, and any other error while
-a step is published is `checkpoint_publish_failed`; either way the next step is still published. No publication starts
-once the lease is lost (`lease_lost`), and the pointer is never advanced after it. A failure
-never advances the pointer and is reported in the outcome (`outcome()`), which never changes the
-run's status: `PUBLISHED` (every stable checkpoint published), `PARTIAL` (some published, one or
-more failed), `FAILED` (none published, one or more failed), `NONE` (nothing to publish). Codes
-are content-free.
+A directory that changes or disappears while it is published (Axolotl's `save_total_limit` rotates
+old checkpoints away) is a failed publication of that step (`checkpoint_changed_during_publish`):
+never a crash, never a pointer row. A stable checkpoint that is not a plain directory of plain
+files is `checkpoint_not_plain_files`, and any other error while a step is published is
+`checkpoint_publish_failed`; either way the next step is still published. No publication starts
+once the lease is lost (`lease_lost`), and the pointer is never advanced after it. A failure never
+advances the pointer and is reported in the outcome (`outcome()`), which never changes the run's
+status: `PUBLISHED` (every stable checkpoint published), `PARTIAL` (some published, one or more
+failed), `FAILED` (none published, one or more failed), `NONE` (nothing to publish). Codes are
+content-free.
 
 After the trainer exits, its last checkpoints are published by the publisher's own thread while the
 run's thread keeps the lease beating (`supervisor.wait_beating`), bounded by `final_seconds`: a
@@ -78,7 +78,8 @@ class _Joined:
     def wait(self, timeout: float | None = None) -> int:
         self._thread.join(timeout)
         if self._thread.is_alive():
-            raise subprocess.TimeoutExpired("checkpoint-publisher", timeout or 0.0)
+            # wait_beating judges its own deadlines; the timeout here is never read
+            raise subprocess.TimeoutExpired("checkpoint-publisher", 0.0)
         return 0
 
 
@@ -135,9 +136,7 @@ def _snapshot(directory: Path) -> Snapshot | None:
     try:
         if directory.is_symlink():
             return _NOT_PLAIN
-        if not directory.is_dir():
-            return None
-        rows = []
+        rows = []  # not a directory (or gone): iterdir raises OSError, None
         for entry in directory.iterdir():
             info = entry.lstat()
             if not entry.is_file() or entry.is_symlink():

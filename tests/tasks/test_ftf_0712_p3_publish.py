@@ -1228,6 +1228,29 @@ def final_problems(pub: Any) -> list[str]:
         found.append("the abandoned publication never ended")
     if w.pointer.rows or w.publisher.outcome().published:
         found.append("an abandoned publication advanced the pointer after the outcome")
+
+    # abandoned while a pointer write is still running: the outcome reported is the pointer's
+    # final state (the write finishes before the outcome, or never happens)
+    class SlowPointer(MemoryPointer):
+        def advance(self, **row: Any) -> None:
+            time.sleep(0.5)
+            super().advance(**row)
+
+    for final in (0.3, 0.45, 0.6, 0.8, 1.0):
+        w = World(
+            pub, store=SlowStore(0.05), pointer=SlowPointer(), poll_seconds=5.0, final_seconds=final
+        )
+        with w.publisher.watching():
+            write_checkpoint(w.out, 4)
+            write_checkpoint(w.out, 8)
+        reported = w.publisher.outcome()
+        _publisher_thread_done(30)
+        steps = [r["step"] for r in w.pointer.rows]
+        if (reported.published, reported.last_step) != (len(steps), steps[-1] if steps else None):
+            found.append(
+                f"abandoned at {final}s during a pointer write: reported {reported}, pointer steps {steps}"
+            )
+            break
     # a lease lost during the final publication: lease_lost, no row
     beats = []
     w = World(pub, store=SlowStore(0.1), poll_seconds=5.0)
@@ -1523,6 +1546,12 @@ FAULTS: tuple[tuple[str, Path, str, str], ...] = (
         PUBLISHER,
         "            if self._abandoned:\n                # the outcome",
         "            if False:\n                # the outcome",
+    ),
+    (
+        "the pointer written outside the outcome lock",
+        PUBLISHER,
+        "        with self._state:\n            if self._abandoned:",
+        "        if True:\n            if self._abandoned:",
     ),
     (
         "the outcome waits for the upload",
