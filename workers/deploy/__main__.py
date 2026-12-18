@@ -597,8 +597,8 @@ def _staging_command(
         )
 
     def gateway_probe(base_url: str, model: str, management_key: str) -> Any:
-        return ToolCallCompatibility(http=http).check_gateway(
-            base_url=base_url, model=model, api_key=management_key
+        return staging_deployment.probe_gateway(
+            ToolCallCompatibility, http, base_url, model, management_key
         )
 
     # a proof's harness may stand in for the secret backend or the gateway calls (never the

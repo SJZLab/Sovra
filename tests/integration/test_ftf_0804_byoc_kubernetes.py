@@ -318,6 +318,8 @@ def wait_state(case: str, lease: str, wanted: set[str], timeout: float = 300) ->
         if rc != 0 or state in wanted:
             break
         time.sleep(3)
+    else:  # never reached a wanted state: a timeout, never the last state passing as an end
+        state = f"timed out at {state!r}, wanted one of {sorted(wanted)}"
     return state, seen
 
 
@@ -972,6 +974,53 @@ def _identity(name: str, key: str, secret: str, bucket: str) -> dict[str, object
     }
 
 
+def pull_into_node(image: str, attempts: int = 3) -> None:
+    """Pull the image into the kind node before its pod exists, retrying a failed or stalled
+    registry pull, so the readiness wait below times the server's start-up, not Docker Hub."""
+    node = node_name()
+    for attempt in range(1, attempts + 1):
+        try:
+            result = npt.run(
+                "docker", "exec", node, "crictl", "pull", image, check=False, timeout=90
+            )
+        except subprocess.TimeoutExpired:
+            print(f"pull of {image} attempt {attempt}: no answer in 90s", flush=True)
+        else:
+            if result.returncode == 0:
+                return
+            print(f"pull of {image} attempt {attempt}: {result.stdout}{result.stderr}", flush=True)
+        if attempt < attempts:
+            time.sleep(10 * attempt)
+    raise npt.ScenarioFailure(f"{image} could not be pulled into {node} in {attempts} attempts")
+
+
+def wait_ready_or_dump(namespace: str, pod: str, timeout: float) -> None:
+    """The readiness wait, which on a timeout prints the pod's description, the namespace's
+    events, its logs and the node's disk before failing, so the job log names the cause."""
+    try:
+        npt.wait_for_pod_ready(CLUSTER, namespace, pod, timeout=timeout)
+    except npt.ScenarioFailure:
+        for args in (
+            ("-n", namespace, "describe", "pod", pod),
+            ("-n", namespace, "get", "events", "--sort-by=.lastTimestamp"),
+            ("-n", namespace, "logs", pod, "--all-containers", "--tail=200"),
+            ("-n", namespace, "logs", pod, "--all-containers", "--previous", "--tail=200"),
+        ):
+            try:
+                result = k(*args, check_rc=False)
+                print(result.stdout, result.stderr, flush=True)
+            except Exception as exc:  # the dump never replaces the readiness failure
+                print(f"diagnostic {args[2:]} failed: {exc!r}", flush=True)
+        try:
+            disk = npt.run(
+                "docker", "exec", node_name(), "df", "-h", "/var", check=False, timeout=30
+            )
+            print(disk.stdout, disk.stderr, flush=True)
+        except Exception as exc:
+            print(f"diagnostic df failed: {exc!r}", flush=True)
+        raise
+
+
 def start_store(tenant_key: str, tenant_secret: str) -> dict[str, tuple[str, str]]:
     """SeaweedFS in its own namespace behind a Service, with one identity per (organisation,
     project) bucket, the keys generated per run. Returns the buckets it serves."""
@@ -986,6 +1035,7 @@ def start_store(tenant_key: str, tenant_secret: str) -> dict[str, tuple[str, str
             _identity(label, secrets.token_hex(10), secrets.token_hex(20), buckets[label][0])
         )
     config = json.dumps({"identities": identities})
+    pull_into_node(SEAWEEDFS_IMAGE)
     k("create", "namespace", STORAGE_NS)
     k(
         "-n",
@@ -1025,7 +1075,7 @@ spec:
   ports: [{{port: {STORE_PORT}, targetPort: {STORE_PORT}}}]
 """,
     )
-    npt.wait_for_pod_ready(CLUSTER, STORAGE_NS, "seaweedfs", timeout=300)
+    wait_ready_or_dump(STORAGE_NS, "seaweedfs", timeout=300)
     commands = "".join(f"s3.bucket.create -name {b}\n" for b, _ in buckets.values()) + "exit\n"
     shell = subprocess.run(
         [
@@ -1106,6 +1156,7 @@ def run_p4(allowed_ip: str) -> None:
     undeclared endpoint is refused before any Job exists; the Secret's value never appears;
     the workload identity binding is checked on the live ServiceAccount."""
     tenant_key, tenant_secret = secrets.token_hex(10), secrets.token_hex(20)
+    pull_into_node(PYTHON_IMAGE)
     buckets = start_store(tenant_key, tenant_secret)
     store_ip = npt.get_pod_ip(CLUSTER, STORAGE_NS, "seaweedfs")
     psi.apply(CLUSTER, store_policy(allowed_ip, store_ip))
@@ -1168,7 +1219,7 @@ def run_p4(allowed_ip: str) -> None:
         rc == 0 and sub.get("status") == "SUBMITTED",
         sub,
     )
-    state, _ = wait_state("p4-submit", lease, {"SUCCEEDED", "FAILED"}, timeout=420)
+    state, _ = wait_state("p4-submit", lease, {"succeeded", "failed"}, timeout=420)
     rc, logs = worker("p4-logs", "logs", "--lease-id", lease)
     lines = str(logs.get("text", "")).splitlines()
     line = next((x for x in lines if x.startswith("SOVRA-P4-RESULT ")), "")
@@ -1176,8 +1227,11 @@ def run_p4(allowed_ip: str) -> None:
     check(
         "p4-own",
         f"the job wrote and read back its own prefix ({state})",
-        got.get("own_put") == 200 and got.get("own_get") == 200 and got.get("own_body_ok") is True,
-        got,
+        state == "succeeded"
+        and got.get("own_put") == 200
+        and got.get("own_get") == 200
+        and got.get("own_body_ok") is True,
+        {"state": state, **got},
     )
     for label in ("other_tenant", "other_project"):
         check(

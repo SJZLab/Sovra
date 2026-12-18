@@ -12,6 +12,12 @@ export const PHRASES = {
     en: "Wait a few seconds, then try again.",
     ar: "انتظر بضع ثوانٍ ثم حاول مرة أخرى.",
   },
+  // FTF-LOOP-2-T-W2 (FTF-LOOP-0-F1 A5): the API's 503 `database_unavailable` (it cannot reach its
+  // database right now: a refused or lost connection); its next step is `serverProblemNext`.
+  databaseUnavailable: {
+    en: "The service cannot reach its database right now.",
+    ar: "لا تستطيع الخدمة الوصول إلى قاعدة بياناتها الآن.",
+  },
   serverProblem: {
     en: "The service had a problem ({status}).",
     ar: "واجهت الخدمة مشكلة ({status}).",

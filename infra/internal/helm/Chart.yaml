@@ -10,5 +10,7 @@ type: application
 version: 0.1.0
 appVersion: "r1"
 # The front doors' spread constraint needs matchLabelKeys and nodeTaintsPolicy (on by default from
-# 1.27); an older API server drops them silently and a rollout can hang.
-kubeVersion: ">=1.27.0-0"
+# 1.27); an older API server drops them silently and a rollout can hang. The chart's own Pod
+# Security enforcement (FTF-H027-F8) is an admissionregistration.k8s.io/v1 ValidatingAdmissionPolicy,
+# GA from 1.30: an older cluster is refused at install, never served without it.
+kubeVersion: ">=1.30.0-0"

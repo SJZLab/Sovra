@@ -279,9 +279,10 @@ def negative(owner: Any, env: dict[str, str], ids: dict[str, Any]) -> None:
     lease = (answer.get("deployment") or {}).get("provider_ref", "")
     check(
         "wrong-parser",
-        f"an engine that answers the auto call as text never reads Ready: FAILED startup_timeout ({rc} {answer.get('status')} {answer.get('code')})",
+        # FTF-1006-P2b-A2 (Law 15: `startup_timeout` before): the round trip's own code
+        f"an engine that answers the auto call as text never reads Ready: FAILED tool_call_in_text ({rc} {answer.get('status')} {answer.get('code')})",
         rc != 0
-        and (answer.get("status"), answer.get("code")) == ("FAILED", "startup_timeout")
+        and (answer.get("status"), answer.get("code")) == ("FAILED", "tool_call_in_text")
         and not any(e.get("event") == "ready" for e in lines),
     )
     if lease:

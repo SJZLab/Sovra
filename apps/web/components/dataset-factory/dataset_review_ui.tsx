@@ -40,7 +40,7 @@ import {
   uiError,
   useSingleFlight,
   type UiError,
-  isDatabaseBusy,
+  isServerFailure,
   serverError,
 } from "../ui";
 import { dirFor, resolveLocale, type Locale } from "../ui/phrases";
@@ -629,7 +629,7 @@ function ReviewInner({
         const code = detailOf(reply.body);
         if (code === "review_version_conflict") {
           alert(tr("conflict"), "", "conflict");
-        } else if (!(code && reviewError(code, locale)) && isDatabaseBusy(reply.status, code)) {
+        } else if (!(code && reviewError(code, locale)) && isServerFailure(reply.status)) {
           // FTF-LOOP-2-T-W: a busy database is the shared busy text with its next step.
           const server = serverError(reply.status, code, locale);
           alert(
@@ -703,7 +703,7 @@ function ReviewInner({
     // FTF-LOOP-2-T-W: a busy database is the shared busy text, which names its own next step -- no
     // "unexpected answer" and no code reference. Every other answer keeps this screen's wording.
     const server =
-      !text && !r.blocking && isDatabaseBusy(r.status, r.code)
+      !text && !r.blocking && isServerFailure(r.status)
         ? serverError(r.status, r.code, locale)
         : null;
     return (

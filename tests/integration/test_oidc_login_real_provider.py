@@ -412,8 +412,18 @@ def test_full_login_flow_against_a_real_idpyoidc_provider() -> None:
             )
             check(
                 "FTF-0101",
-                "a real callback against a real provider redirects to the post-login path",
-                callback_resp.status == 302 and callback_resp.location() == "/",
+                "a real callback against a real provider redirects to the post-login path on the "
+                "web origin (FTF-LOOP-2-T-F3)",
+                callback_resp.status == 302
+                and callback_resp.location() == "http://localhost:3000/",
+            )
+            # FTF-LOOP-2-T-F3: why the target carries the web origin -- the API's own "/" is no
+            # front door (a relative "/" Location used to leave the user on this 404).
+            api_root = _request(api_base, "GET", "/")
+            check(
+                "FTF-0101",
+                f"the API's own origin serves no front door at '/' ({api_root.status})",
+                api_root.status == 404,
             )
             session_cookie = next(
                 (c for c in callback_resp.set_cookies() if c.startswith("sovra_session=")), None

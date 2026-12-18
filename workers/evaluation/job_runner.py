@@ -1239,11 +1239,16 @@ def _find_replay(
 
 def _replayed(replay: ReplayableRun, case_set: SuiteCaseSet) -> JobResult:
     """The stored run as this attempt's result: its stored status and each case's stored outcome
-    (its termination reason, or its status for a run recorded without one), never recomputed."""
+    (its termination reason, or its status for a run recorded without one), never recomputed. A
+    stored run whose cases are not exactly the loaded suite's is `evaluation_run_conflict`."""
     keys = {case.case_id: case.case_key for case in case_set.cases}
+    # FTF-0615-F2C-B: the stored run's cases are exactly the loaded suite's, or it is not this
+    # run (never a silent fallback to an unknown case's id)
+    if sorted(str(case.case_id) for case in replay.cases) != sorted(keys):
+        return _blocked("evaluation_run_conflict")
     outcomes = tuple(
         sorted(
-            (keys.get(str(case.case_id), str(case.case_id)), case.termination_reason or case.status)
+            (keys[str(case.case_id)], case.termination_reason or case.status)
             for case in replay.cases
         )
     )

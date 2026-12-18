@@ -1,5 +1,6 @@
-// FTF-LOOP-2-T-W (UX_STANDARD.md §4 / FINE_TUNING_FACTORY_RELEASE_1.md §72.5): the real-Chromium
-// evidence for the shared busy / server-failure state every changed screen now renders -- the shared
+// FTF-LOOP-2-T-W and FTF-LOOP-2-T-W2 (UX_STANDARD.md §4 / FINE_TUNING_FACTORY_RELEASE_1.md §72.5):
+// the real-Chromium evidence, done once for the shared component, for the busy / unavailable /
+// server-failure state every screen now renders for a 5xx it does not map itself -- the shared
 // `AlertMessage` fed by `serverError(...)` (its message, and its own next step as the recovery line)
 // followed by the screen's Try again button. en/ar x light/dark x 1280/768/390/320: no horizontal
 // overflow, the alert and its next step visible, axe wcag2a..22aa zero violations; keyboard-only Tab
@@ -32,6 +33,8 @@ const VIEWPORTS = [
 const CASES = [
   { name: "busy", status: 503, detail: "database_busy" },
   { name: "server", status: 500, detail: "unexpected_code_xyz" },
+  // FTF-LOOP-2-T-W2: the shared text for a database the API cannot reach (FTF-LOOP-0-F1 A5).
+  { name: "unavailable", status: 503, detail: "database_unavailable" },
 ] as const;
 const TRY_AGAIN = { en: "Try again", ar: "حاول مرة أخرى" } as const;
 
@@ -99,6 +102,7 @@ describe("[LOOP2TW-BROWSER] real-Chromium §72.5 evidence for the shared busy st
               const text = await page.locator("main").innerText();
               expect(text).not.toContain("database_busy");
               expect(text).not.toContain("unexpected_code_xyz");
+              expect(text).not.toContain("database_unavailable");
               if (c.name === "busy") {
                 expect(await alert.innerText()).toBe(
                   locale === "ar"
@@ -109,6 +113,17 @@ describe("[LOOP2TW-BROWSER] real-Chromium §72.5 evidence for the shared busy st
                   locale === "ar"
                     ? "انتظر بضع ثوانٍ ثم حاول مرة أخرى."
                     : "Wait a few seconds, then try again.",
+                );
+              } else if (c.name === "unavailable") {
+                expect(await alert.innerText()).toBe(
+                  locale === "ar"
+                    ? "لا تستطيع الخدمة الوصول إلى قاعدة بياناتها الآن."
+                    : "The service cannot reach its database right now.",
+                );
+                expect(await next.innerText()).toContain(
+                  locale === "ar"
+                    ? "انتظر دقيقة ثم حاول مرة أخرى."
+                    : "Wait a minute, then try again.",
                 );
               } else {
                 expect(await alert.innerText()).toBe(

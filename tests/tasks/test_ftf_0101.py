@@ -583,8 +583,10 @@ def test_full_login_flow_succeeds_against_a_real_local_http_server() -> None:
             )
             check(
                 "FTF-0101",
-                "a genuinely valid callback redirects to the post-login path",
-                callback_resp.status == 302 and callback_resp.location() == "/",
+                "a genuinely valid callback redirects to the post-login path on the web origin "
+                "(FTF-LOOP-2-T-F3: the API serves /auth/* and has no '/')",
+                callback_resp.status == 302
+                and callback_resp.location() == "http://localhost:3000/",
             )
             callback_cookies = callback_resp.set_cookies()
             session_cookie = next(

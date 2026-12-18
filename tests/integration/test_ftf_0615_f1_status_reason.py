@@ -15,6 +15,9 @@ security). Proves:
     `result_sha256` rewritten from `result_document` in the same transaction) is refused by this
     CHECK, and the run still reads as recorded; every pair outside the table is refused, every
     pair in it accepted;
+  - FTF-0615-F1-B: the runbook's pre-upgrade query (docs/operations/upgrade_preflight.md), as
+    the migration owner, lists nothing where the check holds, and in the scratch copy below lists
+    exactly the committed row the check refuses, which blocks adding the check;
   - with the constraint dropped in a scratch copy of the database (CREATE DATABASE ... TEMPLATE),
     the same probe commits there and the engine-evidence view, as `sovra_app`, refuses the
     self-consistent row (`evaluation_run_integrity_failed`), never serving it.
@@ -43,6 +46,7 @@ from sqlalchemy import create_engine, select, text  # noqa: E402
 from sqlalchemy.engine import make_url  # noqa: E402
 from sqlalchemy.exc import DBAPIError  # noqa: E402
 from sqlalchemy.orm import Session, sessionmaker  # noqa: E402
+from sqlalchemy.pool import NullPool  # noqa: E402
 
 from app.db.tenant_context import TenantContext, tenant_scoped_session_for  # noqa: E402
 from app.evaluation import evaluation_run_store as store  # noqa: E402
@@ -55,6 +59,51 @@ DOWN_REVISION = "0062_tool_call_parser"
 CHECK_NAME = "ck_evaluation_case_results_status_reason"
 WORKER = store.EvaluationRunActor("worker", "evaluation-worker", "evaluator", "req-0615-f1")
 Term = store.CaseTermination
+
+
+PREFLIGHT_DOC = ROOT / "docs" / "operations" / "upgrade_preflight.md"
+PREFLIGHT_MARKER = "<!-- preflight: 0063_case_status_reason_pair -->"
+
+
+def _preflight_query() -> str:
+    """FTF-0615-F1-B: the runbook's 0063 query, the sql block right after its marker (the task
+    proof pins it to the migration's condition; here it runs on PostgreSQL 16)."""
+    doc = PREFLIGHT_DOC.read_text(encoding="utf-8")
+    rest = doc[doc.index(PREFLIGHT_MARKER) + len(PREFLIGHT_MARKER) :].lstrip("\n")
+    body, fence, _ = rest.removeprefix("```sql\n").partition("\n```")
+    assert fence, "the runbook's 0063 block is not closed"  # noqa: S101 -- a broken runbook
+    return body
+
+
+def _statements() -> list[str]:
+    """The block's statements in order: the role guard (a DO block, F1B-A1), then each `;`
+    statement after it (`SET row_security = off;`, the query)."""
+    role_guard, found, rest = _preflight_query().partition("$$;\n")
+    if not found:  # a block without a role guard: its `;` statements only
+        role_guard, rest = "", role_guard
+    head = [f"{role_guard}$$"] if found else []
+    return head + [part.strip() for part in rest.split(";\n") if part.strip()]
+
+
+def _listed(engine: Any, *, separate: bool = False) -> list[Any]:
+    """The block as an operator runs it: its statements in order on one session, or (`separate`)
+    each on its own connection, as a client that drops session state would; the ids listed."""
+    *guards, query = _statements()
+    if separate:
+        # a NEW connection per statement (no pool): nothing a statement set survives to the next
+        apart = create_engine(engine.url, poolclass=NullPool)
+        try:
+            for statement in guards:
+                with apart.begin() as conn:
+                    conn.execute(text(statement))
+            with apart.connect() as conn:
+                return [row.id for row in conn.execute(text(query))]
+        finally:
+            apart.dispose()
+    with engine.connect() as conn:
+        for statement in guards:
+            conn.execute(text(statement))
+        return [row.id for row in conn.execute(text(query))]
 
 
 def check(description: str, condition: bool) -> None:
@@ -325,6 +374,12 @@ def main() -> None:
         _refused_by(owner_pair("pass", "tool_policy_violation")) == f"check:{CHECK_NAME}",
     )
 
+    listed = _listed(owner)
+    check(
+        f"the runbook's pre-upgrade query, as the migration owner, lists nothing where the check holds ({listed})",
+        listed == [],
+    )
+
     # ---- scratch copy without the constraint: the read side alone refuses ---------------------
     app_engine.dispose()
     owner.dispose()
@@ -341,6 +396,74 @@ def main() -> None:
             conn.execute(text(f"ALTER TABLE evaluation_case_results DROP CONSTRAINT {CHECK_NAME}"))
         got = _refused_by(lambda: _committed_probe(scratch_owner, row_ids[c1], run_id))
         check(f"in the scratch copy without the constraint the probe commits ({got})", got is None)
+        listed = _listed(scratch_owner)
+        check(
+            f"... the runbook's pre-upgrade query lists exactly that stored row ({listed})",
+            listed == [row_ids[c1]],
+        )
+        spec = importlib.util.spec_from_file_location(
+            "m0063_for_preflight", API_ROOT / "alembic" / "versions" / f"{REVISION}.py"
+        )
+        m63 = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m63)
+        with scratch_owner.connect() as conn, conn.begin() as tx:
+            try:
+                conn.execute(
+                    text(
+                        f"ALTER TABLE evaluation_case_results ADD CONSTRAINT {CHECK_NAME} "
+                        f"CHECK ({m63.condition()})"
+                    )
+                )
+                added = True
+            except DBAPIError:
+                added = False
+            tx.rollback()
+        check(
+            "... and while it is stored, 0063's check cannot be added (what the upgrade would do)",
+            added is False,
+        )
+        # a table owner that is neither superuser nor BYPASSRLS: forced row-level security hides
+        # every row from it, so the guard must make the query fail, never list nothing
+        owner_role = f"f1b_owner_{uuid.uuid4().hex[:8]}"
+        with scratch_owner.begin() as conn:
+            conn.execute(
+                text(
+                    f"CREATE ROLE {owner_role} LOGIN PASSWORD 'f1b-ci-only' "
+                    "NOSUPERUSER NOBYPASSRLS"
+                )
+            )
+            conn.execute(text(f'GRANT CONNECT ON DATABASE "{scratch_name}" TO {owner_role}'))
+            conn.execute(text(f"GRANT USAGE ON SCHEMA public TO {owner_role}"))
+            conn.execute(text(f"ALTER TABLE evaluation_case_results OWNER TO {owner_role}"))
+        restricted = create_engine(
+            source.set(database=scratch_name, username=owner_role, password="f1b-ci-only")
+        )
+        outcomes = []
+        for separate in (False, True):
+            try:
+                outcomes.append(f"listed {_listed(restricted, separate=separate)}")
+            except DBAPIError as exc:
+                outcomes.append(str(exc.orig).splitlines()[0])
+        try:
+            # F1B-A1: the session guard alone, the role guard skipped: the query itself refuses
+            *_, set_off, query = _statements()
+            with restricted.connect() as conn:
+                conn.execute(text(set_off))
+                outcomes.append(f"listed {[row.id for row in conn.execute(text(query))]}")
+        except DBAPIError as exc:
+            outcomes.append(str(exc.orig).splitlines()[0])
+        restricted.dispose()
+        check(
+            f"... as a table owner that cannot bypass row-level security the block fails in one session and statement by statement (the role guard), and without the role guard the query itself refuses: never an empty all-clear ({outcomes})",
+            "upgrade preflight: run as a superuser or a BYPASSRLS role" in outcomes[0]
+            and "upgrade preflight: run as a superuser or a BYPASSRLS role" in outcomes[1]
+            and "row-level security" in outcomes[2],
+        )
+        listed_apart = _listed(scratch_owner, separate=True)
+        check(
+            f"... while a superuser running it statement by statement still lists exactly that row ({listed_apart})",
+            listed_apart == [row_ids[c1]],
+        )
         with scratch_owner.connect() as conn:
             stored = conn.execute(
                 text(
@@ -374,6 +497,10 @@ def main() -> None:
     finally:
         with admin.connect() as conn:
             conn.execute(text(f'DROP DATABASE IF EXISTS "{scratch_name}" WITH (FORCE)'))
+            for (role,) in conn.execute(
+                text("SELECT rolname FROM pg_roles WHERE rolname LIKE 'f1b_owner_%'")
+            ):
+                conn.execute(text(f"DROP ROLE IF EXISTS {role}"))
         admin.dispose()
     _finish()
 

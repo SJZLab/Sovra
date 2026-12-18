@@ -32,7 +32,7 @@ import {
   useSingleFlight,
   type UiError,
   DATABASE_BUSY,
-  isDatabaseBusy,
+  isServerFailure,
   serverError,
   serverFailureText,
 } from "../ui";
@@ -367,8 +367,8 @@ export function ExportSection({
   ): { reason: string; next: string | null; known: boolean; server?: boolean } => {
     const text = code ? reviewError(code, locale) : null;
     if (text) return { reason: text.reason, next: text.next, known: true };
-    // FTF-LOOP-2-T-W: a busy database is the shared busy text with its next step.
-    if (isDatabaseBusy(status, code)) {
+    // FTF-LOOP-2-T-W2: any server-side failure is the shared text with its next step.
+    if (isServerFailure(status)) {
       const server = serverError(status, code, locale);
       return {
         reason: server.message,
@@ -484,6 +484,20 @@ export function ExportSection({
     }
     if (outcome.kind === "refused") {
       const r = reasonOf(outcome.refusal.code, outcome.refusal.status);
+      if (r.server)
+        // FTF-LOOP-2-T-W2: a server-side failure -- the shared text and its own next step, no code
+        // and no second next-step line (as the list view below).
+        return (
+          <div data-testid="export-refused">
+            <AlertMessage
+              error={{
+                ...uiError(`${tr("refusedExport")} ${r.reason}`, "retry"),
+                recoveryText: r.next ?? undefined,
+              }}
+              locale={locale}
+            />
+          </div>
+        );
       return (
         <div data-testid="export-refused">
           <AlertMessage
