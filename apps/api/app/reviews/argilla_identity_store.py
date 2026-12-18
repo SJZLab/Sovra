@@ -127,6 +127,13 @@ class ArgillaIdentityError(Exception):
     `ArgillaClientError`, which always propagates as-is -- Law 17)."""
 
 
+class ReviewerIdentityPendingError(ArgillaIdentityError):
+    """Argilla already holds this identity's user (a concurrent caller is provisioning it), but its
+    database row did not appear within the conflict poll -- the winner may still be writing its
+    key to OpenBao. Transient: the caller answers a retryable 503, never a refusal
+    (FTF-LOOP2N-1-F1, finding F3)."""
+
+
 class ReviewerIdentityRevokedError(ArgillaIdentityError):
     """The (organization, issuer, subject) identity exists but is
     `revoked` -- refused for any further use, never silently reactivated."""
@@ -342,7 +349,7 @@ def ensure_reviewer_identity(
                 return _require_active(existing)
             if attempt + 1 < _CONFLICT_POLL_ATTEMPTS:
                 time.sleep(_CONFLICT_POLL_DELAY_SECONDS)
-        raise ArgillaIdentityError(
+        raise ReviewerIdentityPendingError(
             f"Argilla rejected username {username!r} as already existing, but no matching "
             f"identity row ever appeared for (organization, issuer, subject) after "
             f"{_CONFLICT_POLL_ATTEMPTS} attempts"
