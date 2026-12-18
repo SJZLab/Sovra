@@ -598,6 +598,14 @@ def outage_problems() -> list[str]:
             {},
         ),
         (
+            "refusing the Factory's token (HTTP 403)",
+            lambda m, p, n: 403,
+            _Session(),
+            UNAVAILABLE,
+            True,
+            {},
+        ),
+        (
             "the credential stored, the config write refused",
             _kv(fail_post_from=2),
             _Session(),
