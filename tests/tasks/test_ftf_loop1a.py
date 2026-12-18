@@ -421,19 +421,40 @@ def part_e() -> None:
 
     # (e) The real router: one registry per router at the module cap; probe requests for more
     # distinct connections than the cap leave exactly the cap.
-    saved = {n: getattr(mcr, n) for n in ("tenant_scoped_session_for", "get_project")}
+    import types
+
+    names = ("tenant_scoped_session_for", "get_project", "get_connection", "_revoked_snapshot")
+    saved = {name: getattr(mcr, name) for name in names}
+    pins_seen: dict[str, list[int]] = {"probe": [], "catalog": []}
+    registry: Any = None
+
+    def pins_now() -> int:
+        return sum(rec.pins for rec in registry._records.values())
 
     @contextlib.contextmanager
     def session_for(_factory: Any, _ctx: Any) -> Any:
         yield object()
 
     def no_project(*_a: Any, **_k: Any) -> Any:
+        # Called inside the probe's pinned block: the request's record is pinned right now.
+        pins_seen["probe"].append(pins_now())
         raise ProjectNotFoundError("no such project")
 
+    def revoked_connection(*_a: Any, **_k: Any) -> Any:
+        return types.SimpleNamespace(base_url="http://gw", secret_ref="ref", status="revoked")
+
+    real_revoked_snapshot = saved["_revoked_snapshot"]
+
+    def revoked_snapshot(held: Any) -> Any:
+        # Called inside the catalog route's pinned block, after it read the record.
+        pins_seen["catalog"].append(pins_now())
+        return real_revoked_snapshot(held)
+
     mcr.tenant_scoped_session_for, mcr.get_project = session_for, no_project
+    mcr.get_connection, mcr._revoked_snapshot = revoked_connection, revoked_snapshot
     try:
         router = mcr.build_model_catalog_router(
-            lambda: None,  # type: ignore[arg-type,return-value]
+            lambda: None,
             principal_resolver=lambda _r: AuthenticatedPrincipal("https://i", "admin"),
             role_lookup=lambda *_: Role.ORGANIZATION_ADMIN,
             secret_manager_config_factory=lambda: None,
@@ -442,6 +463,15 @@ def part_e() -> None:
         app.include_router(router)
         client = TestClient(app)
         registry = router.catalog_registry
+        base = f"/api/v1/organizations/{uuid.UUID(int=0xA)}/connections/litellm"
+        catalog = client.get(f"{base}/{uuid.UUID(int=9_999)}/catalog")
+        check(
+            "E",
+            f"the catalog route holds its record pinned while it uses it "
+            f"(pins {pins_seen['catalog']}"
+            f", status {catalog.status_code}) and releases it after ({pins_now()})",
+            catalog.status_code == 200 and pins_seen["catalog"] == [1] and pins_now() == 0,
+        )
         org = uuid.UUID(int=0xA)
         extra = 20
         for n in range(mcr.CATALOG_REGISTRY_CAP + extra):
@@ -456,9 +486,49 @@ def part_e() -> None:
             f"{mcr.CATALOG_REGISTRY_CAP + extra} distinct connections leave {len(registry)}",
             mcr.CATALOG_REGISTRY_CAP == 1024 and len(registry) == 1024,
         )
+        probe_pins = set(pins_seen["probe"])
+        check(
+            "E",
+            f"every probe holds its record pinned while it uses it (pins {sorted(probe_pins)} over "
+            f"{len(pins_seen['probe'])} probes) and releases it after ({pins_now()})",
+            len(pins_seen["probe"]) == mcr.CATALOG_REGISTRY_CAP + extra
+            and probe_pins == {1}
+            and pins_now() == 0,
+        )
     finally:
-        for n, v in saved.items():
-            setattr(mcr, n, v)
+        for name, value in saved.items():
+            setattr(mcr, name, value)
+
+    # (f) The pin count is only ever changed under the registry lock (read from the source).
+    tree = ast.parse(inspect.getsource(mcr._CatalogRegistry))
+    outside: list[int] = []
+    changes = 0
+
+    def walk(node: ast.AST, locked: bool) -> None:
+        nonlocal changes
+        if isinstance(node, ast.With):
+            locked = locked or any(
+                isinstance(item.context_expr, ast.Attribute)
+                and item.context_expr.attr == "_registry_lock"
+                for item in node.items
+            )
+        if (
+            isinstance(node, ast.AugAssign)
+            and isinstance(node.target, ast.Attribute)
+            and node.target.attr == "pins"
+        ):
+            changes += 1
+            if not locked:
+                outside.append(node.lineno)
+        for child in ast.iter_child_nodes(node):
+            walk(child, locked)
+
+    walk(tree, False)
+    check(
+        "E",
+        f"the pin count changes {changes} times, all under the registry lock (outside: {outside})",
+        changes == 2 and outside == [],
+    )
 
 
 def main() -> int:
