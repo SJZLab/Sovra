@@ -8,6 +8,17 @@
 #   * the server answers HTTPS only, at the pod (uvicorn with the chart's certificate for `argilla`).
 # Nothing comes from the chart's values or this repository. Usage: start.sh server | worker
 set -euo pipefail
+# FTF-R008-P3a-F2/F3: until its final exec this shell is the container's PID 1, and the kernel
+# drops a signal sent to a PID 1 that has no handler for it. So TERM, INT and HUP are trapped from
+# the first line: a stop that comes while the script reads its secrets or between its steps is
+# kept, ends the start (128 + the signal) before the next step or exec, and one that comes during
+# a step is also forwarded to it (see `forwarding`).
+stop="" child=""
+on_signal() { stop=$1; [ -z "$child" ] || kill "-$1" "$child" 2>/dev/null || true; }
+trap 'on_signal TERM' TERM
+trap 'on_signal INT' INT
+trap 'on_signal HUP' HUP
+stop_if_asked() { [ -z "$stop" ] || exit $((128 + $(kill -l "$stop"))); }
 secret() {
 	local value
 	value=$(cat "/run/secrets/$1")
@@ -211,27 +222,22 @@ PY
 # redis-py's own URL options bound it: the server's commands and connects (5 s each) and a PING
 # before reusing a connection idle for 10 s. The worker gets the connect bound and the health
 # check only: rq sets its own socket timeout above its blocking dequeue (a 5 s one stops it).
-# FTF-R008-P3a-F2: until its final exec this shell is the container's PID 1, and the kernel drops
-# a signal sent to a PID 1 that has no handler for it -- a stop during the migration or the owner
-# step was lost until SIGKILL. Each step runs as a child that the shell waits for (a trapped
-# signal interrupts the wait), each of TERM, INT and HUP is forwarded to it, one that came before
-# the child existed is forwarded once it does, and a signalled start ends 128 + the signal once
-# the child is gone. stdin is passed on explicitly (an asynchronous command gets /dev/null).
+# FTF-R008-P3a-F2: each step before the final exec runs as a child that the shell waits for (a
+# trapped signal interrupts the wait); a stop is forwarded to it -- also one that came before it
+# existed -- and the start ends 128 + the signal once the child is gone. stdin is passed on
+# explicitly (an asynchronous command gets /dev/null).
 forwarding() {
-	local child="" got="" status
-	trap 'got=TERM; [ -z "$child" ] || kill -TERM "$child" 2>/dev/null || true' TERM
-	trap 'got=INT; [ -z "$child" ] || kill -INT "$child" 2>/dev/null || true' INT
-	trap 'got=HUP; [ -z "$child" ] || kill -HUP "$child" 2>/dev/null || true' HUP
+	local status
 	"$@" <&0 &
 	child=$!
-	[ -z "$got" ] || kill "-$got" "$child" 2>/dev/null || true
+	[ -z "$stop" ] || kill "-$stop" "$child" 2>/dev/null || true
 	while :; do
 		status=0
 		wait "$child" || status=$?
 		kill -0 "$child" 2>/dev/null || break
 	done
-	trap - TERM INT HUP
-	[ -z "$got" ] || exit $((128 + $(kill -l "$got")))
+	child=""
+	stop_if_asked
 	return "$status"
 }
 
@@ -271,10 +277,12 @@ PY
 	unset USERNAME PASSWORD API_KEY
 	# HTTPS only: uvicorn reads its settings from UVICORN_* (the upstream script adds --host only).
 	export UVICORN_PORT=6900 UVICORN_SSL_CERTFILE=/etc/sovra/tls/tls.crt UVICORN_SSL_KEYFILE=/etc/sovra/tls/tls.key
+	stop_if_asked
 	SOVRA_ARGILLA_CHILD=server exec python -c "$SOVRA_ARGILLA_SUPERVISOR"
 	;;
 worker)
 	ARGILLA_REDIS_URL="${ARGILLA_REDIS_URL}&socket_connect_timeout=5&health_check_interval=10"
+	stop_if_asked
 	SOVRA_ARGILLA_CHILD=worker exec python -c "$SOVRA_ARGILLA_SUPERVISOR"
 	;;
 *)
