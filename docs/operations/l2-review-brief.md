@@ -27,6 +27,7 @@ directory (initdb as the postgres user) and a bounded SeaweedFS if needed; delet
 2. CI: confirm every proving test is invoked by a ci.yml job or step (a green gate that never runs
    the test is not evidence) and that new integration jobs are in `ci-verdict` needs.
 3. Run the proving tests locally as CI does (`python tests/...`, never pytest for tests/tasks).
+   A tests/tasks file with no module-level `test_*` function (133 of them) collects nothing under pytest: run it in script mode, which is the source of truth for fault results.
 4. Your OWN adversarial probes, beyond the producer's tests, against each acceptance and
    negative_acceptance clause on the real module or route: boundary values, whitespace/case/
    Unicode variants, cross-tenant and cross-project IDs, missing or malformed input, ordering and

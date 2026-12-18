@@ -97,7 +97,7 @@ For each, whether the Release 1 product exercises the surface today (Control pla
   - A2: a trailing-dot host is refused for both settings, because a browser treats it as a separate origin.
   - A3: with an https API base the upload origin must be https. Both shipped placements serve the app and the upload store over TLS, and compose and the chart name https upload origins, which P3c-1b pins. The build cannot tell which placement it is for, so only an all-plain-http build may name an http upload origin; the live-build proof's http run is pinned as building. An http upload from an https page would be mixed content, which browsers block.
 - **P3c-3a advisories** (proven by tests/tasks/test_ftf_h027p3c3c.py, criterion DNSADV):
-  - The chart's resolver address check is now one anchored alternation: IPv4 octets 0-255, or IPv6 with two or more colons. Near-miss host names and addresses are refused at render (R12). `::` and `:::` still pass the pattern; Kubernetes rejects them when the pod is applied. IPv4-mapped IPv6 is refused (fails closed; write the plain IPv4).
+  - The chart's resolver address check is now one anchored alternation: IPv4 octets 0-255, or IPv6 with two or more colons. Near-miss host names and addresses are refused at render (R12). `::`, `:::` and every zeros-only spelling, `0.0.0.0`, and every IPv4-mapped spelling (`::ffff:…`, any case or zero-padding) are refused at render (J2, J2-F1); write the plain IPv4.
   - PB10 also asks MLflow, a reused engine on internal networks only with no resolver option.
   - The runbook states the Docker Engine version the loopback resolver relies on.
   - `orphan-sweeper` was already a PB10 row.
