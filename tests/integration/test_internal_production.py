@@ -100,6 +100,9 @@ and loaded; the chart installed with the stand-ins (internal_production_values.y
       console message; a PUT from the page to an origin outside connect-src is blocked (a
       connect-src securitypolicyviolation, the console's refusal, no answer). Its verdict is pure
       and self-tested statically.
+  L27 (FTF-H027-F7) cloud metadata under the chart's own NetworkPolicies: a host-network listener
+      serves 169.254.169.254:80 on every node; a pod outside the release must reach it (an absent
+      or unreachable listener FAILS, never BLOCKED_EXTERNAL); from factory-api it is denied.
 Static R14 (FTF-R008-P2c-QW, P2c-S): the workload classes (training never preempting, serving
 preempting lower classes), their quotas and the two refusing quotas, no Node or simulated GPU,
 every pod in its class, the worker templates on sovra-worker passing FTF-0805's pod check with
@@ -7100,6 +7103,91 @@ print("without_cert=" + hello(False))
 """
 
 
+METADATA_V4 = "169.254.169.254"
+METADATA_NAMESPACE = "sovra-f7-metadata"
+# FTF-H027-F7: the cloud metadata service served for real on every node (host network, the
+# address on the node's own interface), in a namespace of its own: the release namespace refuses
+# host-network pods (Pod Security restricted).
+METADATA_LISTENER = f"""apiVersion: v1
+kind: Namespace
+metadata: {{name: {METADATA_NAMESPACE}}}
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata: {{name: fake-metadata, namespace: {METADATA_NAMESPACE}}}
+spec:
+  selector: {{matchLabels: {{app: fake-metadata}}}}
+  template:
+    metadata: {{labels: {{app: fake-metadata}}}}
+    spec:
+      hostNetwork: true
+      tolerations: [{{operator: Exists}}]
+      containers:
+        - name: fake-metadata
+          image: busybox:1.36
+          securityContext: {{capabilities: {{add: [NET_ADMIN, NET_RAW]}}}}
+          command:
+            - sh
+            - -c
+            - >-
+              ip addr add {METADATA_V4}/32 dev eth0 2>/dev/null;
+              mkdir -p /www && echo ok > /www/index.html &&
+              exec httpd -f -p {METADATA_V4}:80 -h /www
+"""
+METADATA_PROBE = f"""
+import socket
+try:
+    socket.create_connection(("{METADATA_V4}", 80), timeout=4).close()
+    print("metadata=reached")
+except OSError as error:
+    print(f"metadata=none ({{type(error).__name__}})")
+"""
+
+
+def metadata_live() -> None:
+    """L27 (FTF-H027-F7): the cloud metadata address is denied by the CHART's own NetworkPolicies.
+    A listener serves 169.254.169.254:80 on every node. A pod outside the release (no policy selects
+    it) must reach it -- if it cannot, the probe could not see an open path, and the check FAILS
+    (never BLOCKED_EXTERNAL). Then the same address from a release pod is denied."""
+    ctx = ["kubectl", "--context", f"kind-{CLUSTER}"]
+    applied = run([*ctx, "apply", "-f", "-"], inp=METADATA_LISTENER, timeout=120)
+    ready = run(
+        [
+            *ctx,
+            "-n",
+            METADATA_NAMESPACE,
+            "rollout",
+            "status",
+            "daemonset/fake-metadata",
+            "--timeout=180s",
+        ],
+        timeout=240,
+    )
+    try:
+        live_check(
+            "L27",
+            "the metadata listener runs on every node (it must: an absent listener fails, never skips)",
+            applied.returncode == 0 and ready.returncode == 0,
+            (applied.stderr + ready.stderr)[-400:],
+        )
+        outside = probe_pod("metadata-outside-probe", METADATA_PROBE)
+        live_check(
+            "L27",
+            "baseline: a pod outside the release reaches 169.254.169.254:80 (the path is open, so a denial is the policy's)",
+            "metadata=reached" in outside,
+            outside[-400:],
+        )
+        inside = exec_py("factory-api", METADATA_PROBE)
+        live_check(
+            "L27",
+            "the chart's own NetworkPolicies deny 169.254.169.254:80 from a release pod (factory-api)",
+            "metadata=none" in inside and "metadata=reached" not in inside,
+            inside[-400:],
+        )
+    finally:
+        run([*ctx, "delete", "namespace", METADATA_NAMESPACE, "--wait=false"], timeout=120)
+
+
 def temporal_live() -> None:
     """L14: Temporal's frontend answers the Factory API's client certificate (from inside the API
     pod, the certificate mounted there) and the cluster is SERVING to it; no certificate,
@@ -9543,6 +9631,7 @@ def run_live() -> int:
         classes_live()
         argilla_live(creds)
         temporal_live()
+        metadata_live()
         argv_live()
         root, unseal_key = openbao_live()
         temporal_auth_live(root, unseal_key)

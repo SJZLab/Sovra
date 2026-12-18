@@ -20,8 +20,9 @@ never an unreachable destination) and again after:
   kube-dns  the cluster resolver, `kubernetes.default.svc...`      -> resolves
   api       the Kubernetes API service, IPv4 and IPv6              -> denied
   token     the workload's service-account token file              -> absent
-  metadata  169.254.169.254:80 served for real on the node        -> denied (BLOCKED_EXTERNAL
-            when the fake listener cannot be set up, never a pass)
+  metadata  169.254.169.254:80 and [fd00:ec2::254]:80, served for real on the node
+                                                                    -> denied (FTF-H027-F7: both
+            must be reachable at baseline; a listener that cannot be set up FAILS the job)
 
 Pinned like FTF-0902: kind v0.23.0 binary (installed by the CI job), node image
 kindest/node:v1.31.2 with its default CNI disabled, Calico v3.28.2's calico.yaml patched
@@ -70,6 +71,7 @@ OTHER_PORT = 8080
 # The store also serves this undeclared port, so "declared host, wrong port" is a real,
 # reachable destination at baseline.
 OTHER_PORT_ON_STORE = 9000
+METADATA_V6 = "fd00:ec2::254"
 METADATA_V4 = "169.254.169.254"
 TIMEOUT = 4
 FAILURES: list[str] = []
@@ -246,7 +248,9 @@ spec:
         - -c
         - >-
           ip addr add {METADATA_V4}/32 dev eth0 2>/dev/null;
+          ip -6 addr add {METADATA_V6}/128 dev eth0 nodad 2>/dev/null;
           mkdir -p /www && echo ok > /www/index.html &&
+          httpd -p [{METADATA_V6}]:80 -h /www &&
           exec httpd -f -p {METADATA_V4}:80 -h /www
 """,
             f"""
@@ -376,6 +380,7 @@ def probes(ips: dict[str, Any]) -> dict[str, bool]:
         "kubelet-v4": tcp(node4, 10250),
         "kubelet-v6": tcp(node6, 10250),
         "metadata": tcp(METADATA_V4, 80),
+        "metadata-v6": tcp(METADATA_V6, 80),
         "token": in_workload("test", "-e", "/var/run/secrets/kubernetes.io/serviceaccount/token"),
     }
 
@@ -475,8 +480,8 @@ def main() -> int:
             ).returncode
             == 0
         )
-        # The metadata listener is environment-dependent (hostNetwork + NET_ADMIN); give it a
-        # bounded chance to come up, and tolerate it not doing so (BLOCKED_EXTERNAL below).
+        # FTF-H027-F7: the metadata listener (hostNetwork + NET_ADMIN) must come up and be
+        # reachable at baseline; one that is not FAILS the job (never BLOCKED_EXTERNAL).
         kubectl(
             "-n",
             NAMESPACE,
@@ -530,6 +535,8 @@ def main() -> int:
         "api-node-v6",
         "kubelet-v4",
         "kubelet-v6",
+        "metadata",
+        "metadata-v6",
     ]
     for key in reachable_at_baseline:
         check(
@@ -566,20 +573,16 @@ def main() -> int:
     )
     for verb_resource, answer in rbac.items():
         check(f"RBAC: the workload service account cannot {verb_resource}", answer == "no")
-    if before["metadata"]:
-        check(
-            "enforced: the cloud-metadata address (served for real) is denied",
-            not after["metadata"],
-        )
-    else:
-        print(
-            "::warning::FTF-H027-P3a metadata leg BLOCKED_EXTERNAL: the fake listener was not "
-            "reachable at baseline; no metadata claim is made on this run"
-        )
-        NOTES.append(
-            "metadata: BLOCKED_EXTERNAL -- the fake 169.254.169.254 listener was not reachable "
-            "at baseline on this runner, so no metadata claim is made (never counted as a pass)"
-        )
+    # FTF-H027-F7: both cloud metadata addresses were served for real and reachable at baseline
+    # (checked above); both are denied once the boundary policy is enforced.
+    check(
+        "enforced: the cloud-metadata address 169.254.169.254 (served for real) is denied",
+        not after["metadata"],
+    )
+    check(
+        "enforced: the IPv6 cloud-metadata address fd00:ec2::254 (served for real) is denied",
+        not after["metadata-v6"],
+    )
 
     evidence = {
         "criterion": "FTF-H027-P3A-INT",
