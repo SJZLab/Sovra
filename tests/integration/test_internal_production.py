@@ -6992,8 +6992,9 @@ def node_of(labels: dict[str, str]) -> str:
     return out.stdout.strip() if out.returncode == 0 else ""
 
 
-def argv_control(argument: str) -> str:
-    """The sampler's control step (FTF-R008-P2a2b-F3; the same as test_internal_placement.py's): a process whose command line carries
+# Byte for byte test_internal_placement.py's argv_control (its S24 compares the two copies).
+def argv_control(argument: str, passes: int = 2) -> str:
+    """The sampler's control step (FTF-R008-P2a2b-F3): a process whose command line carries
     `argument` stays alive until the sampler has finished two full passes after its command line
     is in place -- so one whole pass runs while it is there -- or 5 s, whichever comes first (a
     sampler that never advances then shows no hit and the control fails loudly). A fixed 30 ms life
@@ -7010,7 +7011,7 @@ def argv_control(argument: str) -> str:
         "case $v in ''|*[!0-9]*) [ $j -ge 100 ] && v=0 && break; j=$((j + 1)); sleep 0.001;; "
         "*) break;; esac; done; echo $v; }; "
         "n0=$(passes); i=0; "
-        'while [ "$(passes)" -lt $((n0 + 2)) ] '
+        f'while [ "$(passes)" -lt $((n0 + {passes})) ] '
         "&& [ $i -lt 500 ]; do sleep 0.01; i=$((i + 1)); done; "
         "kill $c 2>/dev/null; wait $c 2>/dev/null"
     )

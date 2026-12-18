@@ -2562,7 +2562,9 @@ def run_static() -> int:
     return 0
 
 
-def run_argv_sampler(step: str, secret_value: str) -> tuple[int | None, int | None, str]:
+def run_argv_sampler(
+    step: str, secret_value: str, sampler: str | None = None
+) -> tuple[int | None, int | None, str]:
     """The P13 sampler and `step` in a PID, mount and /proc namespace of their own (as root, or
     through `sudo -n` on a CI runner), with one mounted secret on a private /run: (samples, hits,
     the output)."""
@@ -2575,7 +2577,7 @@ def run_argv_sampler(step: str, secret_value: str) -> tuple[int | None, int | No
             '&& mount -t tmpfs tmpfs /tmp && exec sh -c "$2"'
         )
         launch = [] if os.geteuid() == 0 else ["sudo", "-n"]
-        script = ARGV_SAMPLER.replace("STEP", step + " || true")
+        script = (sampler or ARGV_SAMPLER).replace("STEP", step + " || true")
         try:
             run = subprocess.run(
                 [*launch, "unshare", "--pid", "--fork", "--mount", "--mount-proc", "sh", "-c"]
@@ -2609,7 +2611,79 @@ def argv_control_selftest(rounds: int = 3) -> int:
     print(
         f"{'ok  ' if ok else 'FAIL'} S24 fault 'the control without the secret' -> RED: {samples} samples, {hits} hits {'' if ok else out}"
     )
-    return missed + (0 if ok else 1)
+    missed += 0 if ok else 1
+    return missed + argv_wait_selftest(value) + argv_copies_selftest()
+
+
+# FTF-R008-P2a2b-F4 (U1): the P13 sampler slowed so that each pass lists /proc and reads the
+# command lines 50 ms later. Only a process alive across that whole gap is counted, so a control
+# that does not wait for full passes cannot be counted at all, whatever the timing.
+ARGV_PASS = """    for p in /proc/[0-9]*; do { tr '\\000' '\\n' < "$p/cmdline"; } 2>/dev/null; echo; done\n"""
+ARGV_SLOW_PASS = (
+    '    set -- /proc/[0-9]*; sleep 0.05; for p in "$@"; do '
+    """{ tr '\\000' '\\n' < "$p/cmdline"; } 2>/dev/null; echo; done\n"""
+)
+
+
+def argv_wait_selftest(value: str) -> int:
+    """S24 (FTF-R008-P2a2b-F4, U1): the control's two-pass wait carries the result. Against a
+    sampler slowed to about 50 ms between listing /proc and reading it, the real control is still
+    counted, while the same control with no wait (0 passes) is not -- so a control whose wait is
+    removed turns RED here deterministically. (The old fixed 30 ms control is not asserted here:
+    python's start-up plus 30 ms sits at the 50 ms gap, so under heavy load it is sometimes
+    counted, which would fail a correct tree.)"""
+    missed = 0
+    if ARGV_SAMPLER.count(ARGV_PASS) != 1:
+        print("FAIL S24 the sampler's pass loop is not where the slowed copy expects it")
+        return 1
+    slow = ARGV_SAMPLER.replace(ARGV_PASS, ARGV_SLOW_PASS)
+    for label, step, want_hit in (
+        ("the control (two passes)", argv_control(ARGV_CONTROL_SECRET), True),
+        ("the control with no wait (0 passes)", argv_control(ARGV_CONTROL_SECRET, passes=0), False),
+    ):
+        samples, hits, out = run_argv_sampler(step, value, slow)
+        ok = bool(samples) and (bool(hits) if want_hit else hits == 0)
+        verdict = "counted" if want_hit else "missed (the wait removed -> RED)"
+        print(
+            f"{'ok  ' if ok else 'FAIL'} S24 slow sampler: {label} {verdict}: "
+            f"{samples} samples, {hits} hits {'' if ok else out}"
+        )
+        missed += 0 if ok else 1
+    return missed
+
+
+ARGV_COPY_PATH = "tests/integration/test_internal_production.py"
+
+
+def argv_copies_selftest() -> int:
+    """S24 (FTF-R008-P2a2b-F4, U2): test_internal_production.py's argv_control and its control
+    arguments are byte for byte this file's (each file selects its own CI job, so the copy is kept
+    and compared rather than moved to a helper no job block names)."""
+    import ast
+
+    def parts(path: Path) -> dict[str, str]:
+        text = path.read_text(encoding="utf-8")
+        found: dict[str, str] = {}
+        for node in ast.parse(text).body:
+            if isinstance(node, ast.FunctionDef) and node.name == "argv_control":
+                found[node.name] = ast.get_source_segment(text, node) or ""
+            elif isinstance(node, ast.Assign) and len(node.targets) == 1:
+                target = node.targets[0]
+                if isinstance(target, ast.Name) and target.id.startswith("ARGV_CONTROL_"):
+                    found[target.id] = ast.get_source_segment(text, node) or ""
+        return found
+
+    here = parts(Path(__file__))
+    # The repository path below is load-bearing twice: it locates the copy, and its literal is
+    # what makes ci_gate_step.decide run this static step when only the production file changes.
+    there = parts(Path(__file__).resolve().parents[2] / ARGV_COPY_PATH)
+    names = ("argv_control", "ARGV_CONTROL_SECRET", "ARGV_CONTROL_PLAIN")
+    differ = [n for n in names if not here.get(n) or here.get(n) != there.get(n)]
+    print(
+        f"{'ok  ' if not differ else 'FAIL'} S24 {ARGV_COPY_PATH}'s "
+        f"control is byte for byte this file's {differ or ''}"
+    )
+    return 1 if differ else 0
 
 
 def argilla_supervisor_selftest(start: str) -> int:
@@ -4929,7 +5003,7 @@ rm -f /tmp/.sovra-sv /tmp/.sovra-hits /tmp/.sovra-n /tmp/.sovra-done
 """
 
 
-def argv_control(argument: str) -> str:
+def argv_control(argument: str, passes: int = 2) -> str:
     """The sampler's control step (FTF-R008-P2a2b-F3): a process whose command line carries
     `argument` stays alive until the sampler has finished two full passes after its command line
     is in place -- so one whole pass runs while it is there -- or 5 s, whichever comes first (a
@@ -4947,7 +5021,7 @@ def argv_control(argument: str) -> str:
         "case $v in ''|*[!0-9]*) [ $j -ge 100 ] && v=0 && break; j=$((j + 1)); sleep 0.001;; "
         "*) break;; esac; done; echo $v; }; "
         "n0=$(passes); i=0; "
-        'while [ "$(passes)" -lt $((n0 + 2)) ] '
+        f'while [ "$(passes)" -lt $((n0 + {passes})) ] '
         "&& [ $i -lt 500 ]; do sleep 0.01; i=$((i + 1)); done; "
         "kill $c 2>/dev/null; wait $c 2>/dev/null"
     )

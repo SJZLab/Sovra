@@ -772,6 +772,103 @@ def outage_problems() -> list[str]:
             backend.close()
         if propagated != "IntegrityError":
             found.append(f"another constraint's refusal surfaced as {propagated}")
+        # FTF-H012-F4: a rename refused by the display-name unique constraint is 409; any other
+        # constraint propagates as itself (the update's database work replaced by its refusal)
+        from types import SimpleNamespace
+
+        for constraint, wanted in (
+            ("uq_dataset_source_connections_project_id_display_name", "409 display_name_taken"),
+            ("ck_dataset_source_connections_security_classification", "IntegrityError"),
+        ):
+
+            def refused(*_a: Any, _name: str = constraint, **_k: Any) -> Any:
+                orig = SimpleNamespace(diag=SimpleNamespace(constraint_name=_name))
+                raise IntegrityError("UPDATE", {}, orig)  # type: ignore[arg-type]
+
+            restore = _swap(routes, "update_dataset_source_connection", refused)
+            sessions.append(_Session())
+            app = FastAPI()
+            app.include_router(
+                routes.build_dataset_source_connection_router(
+                    lambda: None,  # type: ignore[arg-type,return-value]
+                    principal_resolver=lambda _r: AuthenticatedPrincipal("https://i", "admin"),
+                    role_lookup=lambda *_: Role.ORGANIZATION_ADMIN,
+                    secret_manager_config_factory=lambda: None,
+                )
+            )
+            try:
+                reply = TestClient(app, raise_server_exceptions=True).patch(
+                    f"/api/v1/organizations/{org}/projects/{project}/dataset-sources/"
+                    f"{uuid.uuid4()}",
+                    json={"display_name": "taken"},
+                )
+                renamed = f"{reply.status_code} {reply.json().get('detail')}"
+            except IntegrityError:
+                renamed = "IntegrityError"
+            except Exception as exc:  # noqa: BLE001 -- any other error is the finding
+                renamed = type(exc).__name__
+            finally:
+                restore()
+            if renamed != wanted:
+                found.append(f"a rename refused by {constraint}: {renamed}, not {wanted}")
+        # ...and every other answer of the edit route, so the handler is pinned whole
+        from app.auth.tenant_isolation_query_guards import TenantContextError
+
+        def answer(outcome: Any) -> Callable[..., Any]:
+            def edit(*_a: Any, **_k: Any) -> Any:
+                if isinstance(outcome, BaseException):
+                    raise outcome
+                return outcome
+
+            return edit
+
+        for label, outcome, want in (
+            ("an edit applied", "edited-row", (200, {"row": "edited-row"})),
+            (
+                "an unknown source",
+                crud.DatasetSourceConnectionNotFoundError("x"),
+                (404, {"detail": "not_found"}),
+            ),
+            ("no tenant context", TenantContextError("x"), (404, {"detail": "not_found"})),
+            (
+                "a revoked source",
+                crud.DatasetSourceConnectionStateError("revoked"),
+                (409, {"detail": "revoked"}),
+            ),
+            (
+                "an invalid edit",
+                ValueError("display_name too long"),
+                (400, {"detail": "display_name too long"}),
+            ),
+        ):
+            restores_edit = [
+                _swap(routes, "update_dataset_source_connection", answer(outcome)),
+                _swap(routes, "_serialize", lambda row: {"row": row}),
+            ]
+            app = FastAPI()
+            app.include_router(
+                routes.build_dataset_source_connection_router(
+                    lambda: None,  # type: ignore[arg-type,return-value]
+                    principal_resolver=lambda _r: AuthenticatedPrincipal("https://i", "admin"),
+                    role_lookup=lambda *_: Role.ORGANIZATION_ADMIN,
+                    secret_manager_config_factory=lambda: None,
+                )
+            )
+            try:
+                reply = TestClient(app, raise_server_exceptions=False).patch(
+                    f"/api/v1/organizations/{org}/projects/{project}/dataset-sources/"
+                    f"{uuid.uuid4()}",
+                    json={"display_name": "x"},
+                )
+                try:
+                    answered = (reply.status_code, reply.json())
+                except ValueError:
+                    answered = (reply.status_code, None)
+            finally:
+                for undo in restores_edit:
+                    undo()
+            if answered != want:
+                found.append(f"edit, {label}: {answered}, not {want}")
         # the same create with the backend up: stored and inserted with the request's own values
         backend = _Backend(_kv())
         sessions.append(_Session())

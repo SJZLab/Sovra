@@ -77,7 +77,21 @@ IDENTITY = {
     "source_fingerprint": "sha256:abc",
     "model_route": None,
     "model_route_connection_id": None,
+    "run_settings_sha256": "settings-1",
 }
+
+
+def full_compat(**over: str | None) -> tuple[tuple[str, str | None], ...]:
+    """A recorded run's compatibility tuple holding every replay identity key (as the runner
+    records them: the attestation, the model evidence and the run settings' digest)."""
+    values = {**dict(r5.compat()), **IDENTITY, **over}
+    return tuple(sorted((k, v) for k, v in values.items() if v != "<absent>"))
+
+
+def run_input(w: Any, **over: Any) -> Any:
+    return r5.run_input(w, **{"compatibility_tuple": full_compat(), **over})
+
+
 READER = store.EvaluationRunActor("user", "u-1", "viewer", "req-r")
 NS = "tenant-a"  # the P2 harness request's tenant namespace
 
@@ -103,7 +117,7 @@ def _find(w: Any, ctx: Any = None, **over: Any) -> Any:
 def part_store() -> None:
     with r5.sqlite_world() as w:
         check("STORE", "no run recorded under the bridge run id -> None", _find(w) is None)
-        got = r5.record(w, r5.run_input(w))
+        got = r5.record(w, run_input(w))
         found = _find(w)
         check(
             "STORE",
@@ -140,6 +154,21 @@ def part_store() -> None:
                 f"{label} -> evaluation_run_conflict ({r5.code_of(lambda over=over: _find(w, **over))})",
                 r5.code_of(lambda over=over: _find(w, **over)) == "evaluation_run_conflict",
             )
+        for label, over in (
+            (
+                "an identity without the run settings' digest",
+                {"identity": {k: v for k, v in IDENTITY.items() if k != "run_settings_sha256"}},
+            ),
+            ("an identity with a key of its own", {"identity": {**IDENTITY, "extra": "x"}}),
+            ("an identity naming nothing", {"identity": {}}),
+            ("no identity at all (None)", {"identity": None}),
+            ("the four keys as a list, not a mapping", {"identity": sorted(IDENTITY)}),
+        ):
+            check(
+                "STORE",
+                f"F2C-A: {label} -> invalid_evaluation_run, before any read ({r5.code_of(lambda over=over: _find(w, **over))})",
+                r5.code_of(lambda over=over: _find(w, **over)) == "invalid_evaluation_run",
+            )
         check(
             "STORE",
             f"a caller that may not record -> actor_not_permitted ({r5.code_of(lambda: _find(w, actor=READER))})",
@@ -173,7 +202,7 @@ def part_store() -> None:
             r5.code_of(lambda: _find(w)) == "evaluation_run_conflict",
         )
     with r5.sqlite_world() as w:
-        got = r5.record(w, r5.run_input(w))
+        got = r5.record(w, run_input(w))
         w.session.execute(
             text("UPDATE evaluation_runs SET status = 'blocked' WHERE id = :i"),
             {"i": got.run.id.hex},
@@ -209,12 +238,65 @@ def _self_consistent(w: Any, run_id: uuid.UUID, column: str, value: str) -> None
     w.session.expire_all()
 
 
+def part_store_missing() -> None:
+    """FTF-0615-F2C-A: a stored run that lacks a replay identity key is never this run, even
+    where the retry's value for it is None (a missing key is not a stored None)."""
+    for key in sorted(store.REPLAY_IDENTITY_KEYS):
+        with r5.sqlite_world() as w:
+            r5.record(w, run_input(w, compatibility_tuple=full_compat(**{key: "<absent>"})))
+            wanted = {**IDENTITY, key: None}
+            got = r5.code_of(lambda wanted=wanted: _find(w, identity=wanted))
+            check(
+                "MISSING",
+                f"a stored run without {key}, the retry asking {key}=None -> evaluation_run_conflict ({got})",
+                got == "evaluation_run_conflict",
+            )
+    with r5.sqlite_world() as w:
+        r5.record(w, run_input(w, compatibility_tuple=full_compat(model_route=None)))
+        check(
+            "MISSING",
+            "...while a stored None asked as None is the same run (replayed)",
+            _find(w) is not None,
+        )
+    # a stored value asked as None (a model-less retry of a routed run, say) is never the same run
+    for key in sorted(store.REPLAY_IDENTITY_KEYS):
+        with r5.sqlite_world() as w:
+            r5.record(w, run_input(w, compatibility_tuple=full_compat(**{key: "stored-value"})))
+            asked = {**IDENTITY, key: None}
+            got = r5.code_of(lambda asked=asked: _find(w, identity=asked))
+            check(
+                "MISSING",
+                f"a stored run with {key}='stored-value', the retry asking {key}=None -> evaluation_run_conflict ({got})",
+                got == "evaluation_run_conflict",
+            )
+    with r5.sqlite_world() as w:
+        bad = {**IDENTITY, "extra": "x"}
+        check(
+            "MISSING",
+            "a malformed identity is refused before any read: invalid_evaluation_run even with no run recorded",
+            r5.code_of(lambda: _find(w, identity=bad)) == "invalid_evaluation_run",
+        )
+    with r5.sqlite_world() as w:
+        r5.record(w, run_input(w, compatibility_tuple=tuple(sorted(IDENTITY.items()))))
+        check(
+            "MISSING",
+            "a stored tuple holding exactly the four identity keys and nothing else is the same run (replayed)",
+            _find(w) is not None,
+        )
+    check(
+        "MISSING",
+        "the replay identity is exactly the four keys the runner asks with",
+        store.REPLAY_IDENTITY_KEYS
+        == {"source_fingerprint", "model_route", "model_route_connection_id", jr.RUN_LIMITS_KEY},
+    )
+
+
 def part_store_exact() -> None:
     """Every comparison is exact (round 1 of the pre-review: the baseline target, and values in
     another case or with spaces)."""
     with r5.sqlite_world() as w:
         baseline_a, baseline_b = w.catalog, w.make_catalog(r5.ORG1)
-        r5.record(w, r5.run_input(w, model_version_id=None, baseline_catalog_entry_id=baseline_a))
+        r5.record(w, run_input(w, model_version_id=None, baseline_catalog_entry_id=baseline_a))
         on_a = {"model_version_id": None, "baseline_catalog_entry_id": baseline_a}
         check(
             "EXACT",
@@ -245,7 +327,7 @@ def part_store_exact() -> None:
                 r5.code_of(lambda over=over: _find(w, **over)) == "evaluation_run_conflict",
             )
     with r5.sqlite_world() as w:
-        got = r5.record(w, r5.run_input(w))
+        got = r5.record(w, run_input(w))
         for role in ("Evaluator", " evaluator", "EVALUATOR"):
             actor = store.EvaluationRunActor("worker", "evaluation-worker", role, "req-x")
             check(
@@ -268,7 +350,7 @@ def part_store_exact() -> None:
             r5.code_of(lambda: _find(w)) == "evaluation_run_conflict",
         )
     with r5.sqlite_world() as w:
-        got = r5.record(w, r5.run_input(w))
+        got = r5.record(w, run_input(w))
         _self_consistent(w, got.run.id, "suite_sha256", " " + r5.SUITE_SHA)
         check(
             "EXACT",
@@ -379,6 +461,49 @@ def part_runner() -> None:
             and Counting.invoked == 0
             and h.sink == [],
         )
+
+    # FTF-0615-F2C-B: a stored run whose cases are not exactly the loaded suite's is not this run
+    for label, reshape in (
+        ("a suite case the stored run lacks", lambda cases: cases[:-1]),
+        (
+            "a stored case the suite does not hold",
+            lambda cases: (
+                *cases,
+                SimpleNamespace(case_id=uuid.uuid4(), termination_reason=None, status="pass"),
+            ),
+        ),
+        (
+            "a stored case replaced by an unknown one",
+            lambda cases: (
+                *cases[:-1],
+                SimpleNamespace(case_id=uuid.uuid4(), termination_reason=None, status="pass"),
+            ),
+        ),
+        ("a stored case twice", lambda cases: (*cases, cases[0])),
+    ):
+        h = p2.Harness()
+        stored = _stored(h, "completed")
+        h.replay = store.ReplayableRun(run=stored.run, cases=tuple(reshape(stored.cases)))
+        result = h.run(adapter=_adapter())
+        check(
+            "CASES",
+            f"F2C-B: {label} -> blocked evaluation_run_conflict, nothing runs or is reported as a replay ({result.status}, {result.code}, {result.replayed}, {Counting.invoked} invoked)",
+            (result.status, result.code) == ("blocked", "evaluation_run_conflict")
+            and not result.replayed
+            and Counting.invoked == 0
+            and h.sink == [],
+        )
+    h = p2.Harness()
+    stored = _stored(h, "completed")
+    h.replay = store.ReplayableRun(run=stored.run, cases=tuple(reversed(stored.cases)))
+    result = h.run(adapter=_adapter())
+    check(
+        "CASES",
+        f"...while the suite's own cases, stored in another order, are replayed ({result.status}, {result.replayed}, {len(stored.cases)} of {len(h.cs.cases)})",
+        len(stored.cases) == len(h.cs.cases)
+        and result.status == "recorded"
+        and result.replayed is True,
+    )
 
     # the lookup is asked only after every check a fresh run passes
     for label, harness, kwargs in (
@@ -529,15 +654,15 @@ def part_limits() -> None:
     )
     ident = {**IDENTITY, jr.RUN_LIMITS_KEY: jr._limits_text(base, NS)}
     with r5.sqlite_world() as w:
-        r5.record(w, r5.run_input(w))
+        r5.record(w, run_input(w, compatibility_tuple=full_compat(run_settings_sha256="<absent>")))
         check(
             "LIMITS",
             "a run recorded without a limits identity (before F2-C) is never replayed: conflict",
             r5.code_of(lambda: _find(w, identity=ident)) == "evaluation_run_conflict",
         )
     with r5.sqlite_world() as w:
-        compat = (*r5.compat(), (jr.RUN_LIMITS_KEY, jr._limits_text(base, NS)))
-        r5.record(w, r5.run_input(w, compatibility_tuple=tuple(sorted(compat))))
+        compat = full_compat(run_settings_sha256=jr._limits_text(base, NS))
+        r5.record(w, run_input(w, compatibility_tuple=compat))
         check("LIMITS", "the same limits -> replayed", _find(w, identity=ident) is not None)
         other = {**IDENTITY, jr.RUN_LIMITS_KEY: jr._limits_text(p2.limits(max_steps=7), NS)}
         check(
@@ -549,6 +674,7 @@ def part_limits() -> None:
 
 def main() -> None:
     part_store()
+    part_store_missing()
     part_store_exact()
     part_runner()
     part_limits()
