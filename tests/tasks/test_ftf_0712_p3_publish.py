@@ -1229,6 +1229,20 @@ def final_problems(pub: Any) -> list[str]:
     if w.pointer.rows or w.publisher.outcome().published:
         found.append("an abandoned publication advanced the pointer after the outcome")
 
+    # abandoned during the first final poll: no further poll starts (the checkpoint that only
+    # becomes stable on the second is never uploaded)
+    w = World(pub, store=SlowStore(0.4), poll_seconds=5.0, final_seconds=0.3)
+    write_checkpoint(w.out, 4)
+    w.publisher.poll()  # step 4 seen while the trainer runs
+    with w.publisher.watching():
+        write_checkpoint(w.out, 8)
+    _publisher_thread_done(30)
+    late = [k for k in w.store.objects if "/step-8/" in k]
+    if late or w.pointer.rows:
+        found.append(
+            f"an abandoned publication went on polling: {len(late)} step-8 objects, {len(w.pointer.rows)} rows"
+        )
+
     # abandoned while a pointer write is still running: the outcome reported is the pointer's
     # final state (the write finishes before the outcome, or never happens)
     class SlowPointer(MemoryPointer):
