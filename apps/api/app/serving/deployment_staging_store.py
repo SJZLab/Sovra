@@ -410,8 +410,9 @@ def interrupt_staging(
 ) -> None:
     """FTF-1008-P2-F1: end a staging a `serving stage` left behind (its process ended after the
     row was written): a `created` or `staging` row unchanged for longer than `older_than`, by the
-    database's own clock, read under the row lock, becomes `failed stage_interrupted` (a `created`
-    row through `staging`, the only edges the guard admits). A younger one is refused
+    database's own clock (`clock_timestamp()`, read after the row lock is granted), becomes
+    `failed stage_interrupted` (a `created` row through `staging`, the only edges the guard
+    admits). A younger one is refused
     `staging_in_progress` (a stage may still be running; one that later tries to finish meets
     `state_changed` and never qualifies); any other state is `state_changed`; an id this
     organization does not hold is `not_found`."""
@@ -426,7 +427,7 @@ def interrupt_staging(
     if steps is None:
         raise DeploymentStagingError("state_changed")
     now: datetime = execute_tenant_scoped(
-        session, context.organization_id, select(func.now())
+        session, context.organization_id, select(func.clock_timestamp())
     ).scalar_one()
     if now - staging.updated_at <= older_than:
         raise DeploymentStagingError("staging_in_progress")

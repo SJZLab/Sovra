@@ -2097,7 +2097,7 @@ def part_h_interrupt() -> None:
         and sql[0].rstrip().endswith("FOR UPDATE")
         and "deployment_stagings" in sql[0]
         and f"organization_id='{ORG}'" in sql[0]
-        and sql[1].startswith("SELECT now()")
+        and sql[1].startswith("SELECT clock_timestamp()")
         and "SET state='failed'" in sql[2]
         and "failure_code='stage_interrupted'" in sql[2]
         and "deployment_stagings.state='staging'" in sql[2]
@@ -2123,6 +2123,7 @@ def part_h_interrupt() -> None:
         ("exactly the bound", at + bound),
         ("younger than the bound", at + timedelta(seconds=30)),
         ("a clock behind the row", at - timedelta(minutes=1)),
+        ("a clock behind the row by more than the bound", at - timedelta(minutes=10)),
     ):
         got, sql, audits = run([Result(staged(d, b, updated_at=at)), Clock(now)])
         check(

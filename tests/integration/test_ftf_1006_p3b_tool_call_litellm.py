@@ -1595,6 +1595,12 @@ def main() -> None:  # noqa: PLR0915 -- one proof, in order
                     and toggled_stagings() == 1,
                 )
                 gateway(["unstage", "--staging-id", str(answer.get("staging_id"))])
+                code, answer = gateway(["unregister", "--deployment-id", str(toggled[0])])
+                check(
+                    f"not-ready: the toggle deployment's staging binding is unregistered before its stop ({code}, {answer})",
+                    code == 0
+                    and [b.get("status") for b in answer.get("bindings", [])] == ["UNREGISTERED"],
+                )
                 stop(toggled, proc)
             else:
                 proc.kill()
