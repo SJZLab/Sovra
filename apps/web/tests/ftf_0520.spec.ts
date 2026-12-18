@@ -29,6 +29,7 @@ import {
   SPLIT_SCAN_PAGES,
 } from "../components/dataset-factory/dataset_report_ui";
 import { M0520, REPORT_ERRORS } from "../components/dataset-factory/strings_0520";
+import { serverError } from "../components/ui/errors";
 import { PHRASES } from "../components/ui/phrases";
 import {
   API,
@@ -1062,8 +1063,10 @@ test("P4-R10 the mapping scan that reaches its page cap is an error, never the n
 });
 
 test("P4-F4 an unknown error code reads as a localized unexpected answer; the code once, in its own <bdi>; a fitting recovery", async () => {
+  // FTF-LOOP-2-T-W2: the unknown-code wording is pinned on a non-5xx answer (422); a 5xx with an
+  // unknown code is the shared server text with its own next step, and the code is not shown.
   for (const locale of ["en", "ar"] as const) {
-    install({ ...fullRoutes(), [URLS.quality]: [500, { detail: "brand_new_failure" }] });
+    install({ ...fullRoutes(), [URLS.quality]: [422, { detail: "brand_new_failure" }] });
     mount(locale);
     await settled();
     const box = screen.getByTestId("quality-error");
@@ -1075,7 +1078,23 @@ test("P4-F4 an unknown error code reads as a localized unexpected answer; the co
     );
     // the server did answer: never the "check your connection" recovery
     expect(all, locale).not.toContain(PHRASES.errorRecoveryStep[locale]);
-    expect(all, locale).toContain(PHRASES.recoveryVerifyState[locale]);
+    expect(all, locale).toContain(PHRASES.recoveryRejected[locale]);
+    cleanup();
+
+    install({ ...fullRoutes(), [URLS.quality]: [500, { detail: "brand_new_failure" }] });
+    mount(locale);
+    await settled();
+    const server = serverError(500, "brand_new_failure", locale);
+    const box5 = screen.getByTestId("quality-error");
+    const all5 = box5.parentElement?.textContent ?? "";
+    expect(box5.getAttribute("role"), locale).toBe("alert");
+    expect(box5.textContent, locale).toBe(`${M0520.failedQuality[locale]} ${server.message}`);
+    expect(screen.getByTestId("quality-error-recovery").textContent, locale).toBe(
+      server.recoveryText,
+    );
+    expect(all5, locale).not.toContain("brand_new_failure");
+    expect(screen.queryByTestId("quality-error-ref")).toBeNull();
+    expect(all5, locale).not.toContain(PHRASES.errorRecoveryStep[locale]);
     cleanup();
   }
 });

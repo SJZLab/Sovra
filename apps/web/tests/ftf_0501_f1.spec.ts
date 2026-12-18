@@ -230,6 +230,7 @@ function seedDraft(overrides: Json = {}) {
 // FTF-0501-F1 Arabic
 // ---------------------------------------------------------------------------
 import { ERRORS_0501, M0501, PURPOSES_AR } from "../components/dataset-factory/strings_0501";
+import { serverFailureText } from "../components/ui/errors";
 
 const ARABIC = /[؀-ۿ]/;
 
@@ -489,10 +490,20 @@ test("AR-9 already verified, and a resume read that fails, read in Arabic", asyn
   cleanup();
   replies = {};
   window.localStorage.clear();
+  await resumeArWith(fail(404, null));
+  await waitFor(() => expect(screen.getByTestId("upload-resume-error")).toBeTruthy());
+  expect(screen.getByTestId("upload-resume-error").textContent).toBe(
+    M0501.requestFailed.ar.replace("{status}", new Intl.NumberFormat("ar").format(404)),
+  );
+  expect(latinOutsideData()).toEqual([]);
+  // FTF-LOOP-2-T-W2: a 5xx with no code is the shared Arabic server text.
+  cleanup();
+  replies = {};
+  window.localStorage.clear();
   await resumeArWith(fail(500, null));
   await waitFor(() => expect(screen.getByTestId("upload-resume-error")).toBeTruthy());
   expect(screen.getByTestId("upload-resume-error").textContent).toBe(
-    M0501.requestFailed.ar.replace("{status}", new Intl.NumberFormat("ar").format(500)),
+    serverFailureText(500, null, "ar"),
   );
   expect(latinOutsideData()).toEqual([]);
 });

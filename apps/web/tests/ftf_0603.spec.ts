@@ -35,6 +35,7 @@ import {
   type SuiteCase,
   type SuiteRecord,
 } from "../components/evaluation-factory/suite_validation_locking";
+import { serverError } from "../components/ui/errors";
 
 const API_BASE = "http://localhost:8000";
 const ORG = "11111111-1111-1111-1111-111111111111";
@@ -671,7 +672,11 @@ test("[LAW17] lock failures never read as a lock: 403, 409, 500, network, non-JS
   cleanup();
   expect(await lockWith(fail(409, { detail: "x" }))).toContain("refused the lock");
   cleanup();
-  expect(await lockWith(fail(500, { detail: "boom" }))).toContain("request failed");
+  // FTF-LOOP-2-T-W2: a 5xx with a code this screen does not map is the shared server text.
+  const server = serverError(500, "boom", "en");
+  expect(await lockWith(fail(500, { detail: "boom" }))).toBe(server.message);
+  expect(screen.getByTestId("suite-lock-error-recovery").textContent).toBe(server.recoveryText);
+  expect(screen.queryByTestId("suite-lock-notice")).toBeNull();
   cleanup();
   for (const reply of [
     { ok: false, reject: true } as Reply,

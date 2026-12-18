@@ -45,9 +45,11 @@ export function accessError(code: string | null | undefined, locale: Locale): Ui
 /** FTF-LOOP-2-T-W: the API's code for a busy database (503, `Retry-After`). */
 export const DATABASE_BUSY = "database_busy";
 
-/** True for the API's busy-database answer: a 5xx whose code is `database_busy`. Only this answer
- * gets the shared busy text (FTF-LOOP-2-T-W); every other 5xx keeps each screen's own wording
- * (the generic >= 500 unification is the follow-up FTF-LOOP-2-T-W2). */
+/** FTF-LOOP-2-T-W2: the API's code for a database it cannot reach (503, `Retry-After`;
+ * FTF-LOOP-0-F1). */
+export const DATABASE_UNAVAILABLE = "database_unavailable";
+
+/** True for the API's busy-database answer: a 5xx whose code is `database_busy`. */
 export function isDatabaseBusy(status: number, detail: string | null | undefined): boolean {
   return isServerFailure(status) && detail === DATABASE_BUSY;
 }
@@ -59,8 +61,10 @@ export function isServerFailure(status: number): boolean {
 
 /**
  * The shared error for a server-side failure (5xx), never the backend's own `detail` text: a busy
- * database says so and asks for a short wait; any other 5xx names the status and asks for a longer
- * one. Both are retryable (NN/g H9: what happened and what to do next, in the page's language).
+ * database says so and asks for a short wait; an unreachable database says so and asks for a longer
+ * one; any other 5xx names the status and asks for a longer one. FTF-LOOP-2-T-W2: every screen
+ * shows this for a 5xx whose code it does not map itself. All are retryable (NN/g H9: what happened
+ * and what to do next, in the page's language).
  */
 export function serverError(
   status: number,
@@ -72,6 +76,13 @@ export function serverError(
       message: phrase("databaseBusy", locale),
       kind: "retry",
       recoveryText: phrase("databaseBusyNext", locale),
+    };
+  }
+  if (detail === DATABASE_UNAVAILABLE) {
+    return {
+      message: phrase("databaseUnavailable", locale),
+      kind: "retry",
+      recoveryText: phrase("serverProblemNext", locale),
     };
   }
   return {
