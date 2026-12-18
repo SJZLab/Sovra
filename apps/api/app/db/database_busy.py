@@ -27,10 +27,13 @@ it; a statement that would exceed it fails visibly (Law 17) instead of pinning a
 from __future__ import annotations
 
 import logging
+import weakref
 from typing import Any, Final
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
+from sqlalchemy import event
+from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.exc import DBAPIError, OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
@@ -43,7 +46,9 @@ __all__ = [
     "is_database_busy",
     "DATABASE_BUSY",
     "DATABASE_BUSY_RETRY_AFTER_SECONDS",
+    "DATABASE_OUTCOME_UNKNOWN",
     "DATABASE_UNAVAILABLE",
+    "is_commit_outcome_unknown",
     "database_outage",
     "database_unavailable_response",
     "log_database_unavailable",
@@ -111,11 +116,14 @@ _UNAVAILABLE_CLASSES: Final = ("08", "53")
 
 
 def is_database_unavailable(exc: BaseException) -> bool:
-    """FTF-LOOP-0-F1: True for a driver error that means "the database cannot be reached right
-    now": an ``OperationalError`` with no SQLSTATE (the driver never got a server answer -- a
-    refused or dropped connection), a connection-exception or insufficient-resources SQLSTATE, a
-    server shutdown, or a connection SQLAlchemy has marked invalidated. A programming error (a
-    missing table or column, a constraint) is never this: it surfaces as itself."""
+    """FTF-LOOP-0-F1 / FTF-LOOP0-F2: True only for a driver error that means the connection to the
+    database is gone or was never made: a connection SQLAlchemy has marked invalidated (its
+    dialect's disconnect test), a connection-exception or insufficient-resources SQLSTATE (class
+    08 or 53), a server shutdown (57P01-03), or an ``OperationalError`` with no SQLSTATE raised
+    while connecting (no statement: the pool could not open a connection -- refused, DNS, TLS, a
+    wrong password). A no-SQLSTATE ``OperationalError`` raised by a statement on a live connection
+    ("another command is already in progress") is a bug, not an outage: it surfaces as itself, as
+    does a programming error (a missing table or column, a constraint)."""
     if not isinstance(exc, DBAPIError):
         return False
     if exc.connection_invalidated:
@@ -124,8 +132,44 @@ def is_database_unavailable(exc: BaseException) -> bool:
         return False
     sqlstate = getattr(exc.orig, "sqlstate", None)
     if sqlstate is None:
-        return True
+        return exc.statement is None
     return sqlstate in _UNAVAILABLE_SQLSTATES or sqlstate[:2] in _UNAVAILABLE_CLASSES
+
+
+#: FTF-LOOP0-F2: the typed code for a connection lost during COMMIT: the write may or may not have
+#: landed, so no Retry-After is sent (a client following it could duplicate a committed write).
+DATABASE_OUTCOME_UNKNOWN: Final = "database_outcome_unknown"
+_OUTCOME_UNKNOWN = "sovra_commit_outcome_unknown"
+#: Connections between SQLAlchemy's `commit` event and the end of that commit.
+_COMMITTING: weakref.WeakSet[Connection] = weakref.WeakSet()
+
+
+@event.listens_for(Engine, "commit")
+def _commit_started(conn: Connection) -> None:
+    _COMMITTING.add(conn)
+
+
+@event.listens_for(Engine, "begin")
+@event.listens_for(Engine, "rollback")
+def _commit_over(conn: Connection) -> None:
+    _COMMITTING.discard(conn)
+
+
+@event.listens_for(Engine, "handle_error")
+def _tag_commit_failure(context: Any) -> None:
+    """A driver error on a connection that is committing (no statement of its own) is tagged, so
+    the classifiers can tell a lost COMMIT from a lost statement."""
+    conn = context.connection
+    if conn is not None and context.statement is None and conn in _COMMITTING:
+        setattr(context.sqlalchemy_exception, _OUTCOME_UNKNOWN, True)
+        _COMMITTING.discard(conn)
+
+
+def is_commit_outcome_unknown(exc: BaseException) -> bool:
+    """FTF-LOOP0-F2: True for a connection lost while its COMMIT was in flight -- the server may
+    have committed before the connection went. A commit that failed with the connection still up
+    (a deferred constraint, a serialization failure) has a known outcome and is not this."""
+    return getattr(exc, _OUTCOME_UNKNOWN, False) is True and is_database_unavailable(exc)
 
 
 def database_outage(exc: BaseException) -> HTTPException | None:
@@ -136,6 +180,9 @@ def database_outage(exc: BaseException) -> HTTPException | None:
     retry = {"Retry-After": str(DATABASE_BUSY_RETRY_AFTER_SECONDS)}
     if isinstance(exc, PoolTimeoutError) or is_database_busy(exc):
         return HTTPException(status_code=503, detail=DATABASE_BUSY, headers=retry)
+    if is_commit_outcome_unknown(exc):
+        log_database_unavailable(exc)
+        return HTTPException(status_code=503, detail=DATABASE_OUTCOME_UNKNOWN)
     if is_database_unavailable(exc):
         log_database_unavailable(exc)
         return HTTPException(status_code=503, detail=DATABASE_UNAVAILABLE, headers=retry)
@@ -186,6 +233,9 @@ def install_database_busy_handler(app: FastAPI) -> None:
     async def on_database_error(_request: Request, exc: Exception) -> JSONResponse:
         if is_database_busy(exc):
             return database_busy_response()
+        if is_commit_outcome_unknown(exc):
+            log_database_unavailable(exc)
+            return JSONResponse({"detail": DATABASE_OUTCOME_UNKNOWN}, status_code=503)
         if is_database_unavailable(exc):
             log_database_unavailable(exc)
             return database_unavailable_response()

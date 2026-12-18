@@ -78,6 +78,24 @@ def _operational(sqlstate: str | None) -> OperationalError:
     return OperationalError("UPDATE t SET x = 1", {}, _Driver(sqlstate))
 
 
+def _refused() -> OperationalError:
+    """A connection the pool could not open: SQLAlchemy raises it with no statement."""
+    return OperationalError(None, None, _Driver(None))
+
+
+def _tagged(exc: Any) -> Any:
+    exc.sovra_commit_outcome_unknown = True
+    return exc
+
+
+def _lost_at_commit(sqlstate: str | None) -> OperationalError:
+    """A driver error SQLAlchemy raised during COMMIT on a connection it then invalidated, tagged
+    as database_busy's handle_error listener tags it."""
+    exc = OperationalError(None, None, _Driver(sqlstate), connection_invalidated=True)
+    exc.sovra_commit_outcome_unknown = True  # type: ignore[attr-defined]
+    return exc
+
+
 def part_a() -> None:
     check(
         "A",
@@ -213,7 +231,43 @@ def part_h() -> None:
     other_cases: tuple[tuple[str, BaseException], ...] = (
         ("another SQLSTATE (40001)", _operational("40001")),
         ("an IntegrityError (23505)", IntegrityError("INSERT", {}, _Driver("23505"))),
+        # FTF-LOOP0-F2 (A2): no SQLSTATE from a statement on a live connection is a bug.
+        ("a no-SQLSTATE error from a statement on a live connection", _operational(None)),
+        # A commit that failed with its connection up has a known outcome (not committed).
+        (
+            "a deferred constraint failing at COMMIT, connection up (23505)",
+            _tagged(IntegrityError(None, None, _Driver("23505"))),
+        ),
         ("a non-database error", RuntimeError("boom")),
+    )
+    # FTF-LOOP0-F2 (A6): a connection lost during COMMIT -- the write may have landed: 503
+    # database_outcome_unknown with NO Retry-After (a retry could duplicate it), logged.
+    for label, exc in (
+        ("a backend terminated during COMMIT (57P01)", _lost_at_commit("57P01")),
+        ("a connection dropped during COMMIT (no SQLSTATE)", _lost_at_commit(None)),
+    ):
+        raised["exc"] = exc
+        got = client.get("/boom")
+        check(
+            "H",
+            f"{label} answers {got.status_code} {got.text} Retry-After="
+            f"{got.headers.get('retry-after')}",
+            got.status_code == 503
+            and got.json() == {"detail": "database_outcome_unknown"}
+            and "retry-after" not in got.headers,
+        )
+    # The same loss before COMMIT (an invalidated connection on a statement) is unavailable, with
+    # Retry-After: nothing was written.
+    before = OperationalError("UPDATE t", {}, _Driver("57P01"), connection_invalidated=True)
+    raised["exc"] = before
+    got = client.get("/boom")
+    check(
+        "H",
+        f"the same loss on a statement before COMMIT answers {got.status_code} {got.text} "
+        f"Retry-After={got.headers.get('retry-after')}",
+        got.status_code == 503
+        and got.json() == {"detail": "database_unavailable"}
+        and got.headers.get("retry-after") == "5",
     )
     # FTF-LOOP0-F2: a database the API cannot reach answers 503 database_unavailable app-wide,
     # logged with the driver error's type and SQLSTATE only (never its message).
@@ -229,7 +283,7 @@ def part_h() -> None:
     logging.getLogger("app.db.database_busy").addHandler(keep)
     try:
         for label, exc in (
-            ("a driver error without a SQLSTATE (a refused connection)", _operational(None)),
+            ("a driver error without a SQLSTATE while connecting (refused)", _refused()),
             ("a lost connection (08006)", _operational("08006")),
             ("an administrator shutdown (57P01)", _operational("57P01")),
         ):
@@ -432,7 +486,7 @@ def part_f() -> None:
             )
         # FTF-LOOP0-F2: a database the API cannot reach lands on its own front-door notice.
         for label, exc in (
-            ("a driver error without a SQLSTATE (refused)", _operational(None)),
+            ("a driver error without a SQLSTATE while connecting (refused)", _refused()),
             ("a lost connection (08006)", _operational("08006")),
         ):
             state["raise"] = exc

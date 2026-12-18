@@ -36,7 +36,9 @@ R  FTF-LOOP-0-F1: database outages during `require_role`'s role lookup, on the r
    S) and an exhausted pool answer 503 `database_busy`; all with `Retry-After: 5`. A programming
    error (the lookup's table missing from the search path, 42P01) is still a 500; once released
    the same request succeeds. FTF-LOOP0-F2: outside the guards, the app-level handler answers a
-   refused connection as the same 503 `database_unavailable`.
+   refused connection as the same 503 `database_unavailable`; a backend terminated during COMMIT
+   (a deferred trigger holds it) answers 503 `database_outcome_unknown` with no Retry-After, and
+   the same termination on the INSERT before COMMIT answers `database_unavailable` with it.
 
 Requires SOVRA_DATABASE_URL (migration owner) and SOVRA_APP_DB_PASSWORD.
 Run: python3 tests/integration/test_ftf_loop2t_database_busy.py
@@ -380,6 +382,109 @@ def part_c(migration_url: str, app_url: str) -> None:
         owner.dispose()
 
 
+def _commit_loss(owner: Any, app_url: str) -> None:
+    from fastapi.testclient import TestClient
+
+    table = f"loop0f2_commit_probe_{uuid.uuid4().hex[:8]}"
+    with owner.begin() as conn:
+        conn.execute(text(f"CREATE TABLE {table} (x int)"))
+        conn.execute(
+            text(
+                f"CREATE FUNCTION {table}_slow() RETURNS trigger LANGUAGE plpgsql AS "
+                "$$ BEGIN PERFORM pg_sleep(4); RETURN NULL; END $$"
+            )
+        )
+        conn.execute(
+            text(
+                f"CREATE CONSTRAINT TRIGGER slow AFTER INSERT ON {table} DEFERRABLE INITIALLY "
+                f"DEFERRED FOR EACH ROW EXECUTE FUNCTION {table}_slow()"
+            )
+        )
+        conn.execute(text(f"GRANT INSERT ON {table} TO sovra_app"))
+    engine = create_platform_engine(app_url, connect_args=api_engine_connect_args())
+    # Autocommit: pg_stat_activity is a per-transaction snapshot, so each poll must be fresh.
+    signaller = create_engine(app_url, isolation_level="AUTOCOMMIT").connect()
+    app = FastAPI()
+    install_database_busy_handler(app)
+    factory = sessionmaker(bind=engine)
+
+    @app.post("/write")
+    def write() -> dict[str, bool]:
+        with factory() as session:
+            session.execute(text(f"INSERT INTO {table} VALUES (1)"))
+            session.commit()
+        return {"ok": True}
+
+    def terminate_when(query: str) -> Any:
+        for _ in range(60):
+            pid = signaller.execute(
+                text(
+                    "SELECT pid FROM pg_stat_activity WHERE usename = current_user "
+                    "AND query = :q AND state = 'active' AND pid <> pg_backend_pid()"
+                ),
+                {"q": query},
+            ).scalar()
+            if pid is not None:
+                signaller.execute(text("SELECT pg_terminate_backend(:p)"), {"p": pid})
+                return pid
+            time.sleep(0.1)
+        return None
+
+    client = TestClient(app, raise_server_exceptions=False)
+    try:
+        with ThreadPoolExecutor(1) as pool:
+            killer = pool.submit(terminate_when, "COMMIT")
+            got = client.post("/write")
+            pid = killer.result(timeout=30)
+        check(
+            f"R a backend terminated during COMMIT (pid {pid}) answers {got.status_code} "
+            f"{got.text} Retry-After={got.headers.get('retry-after')}",
+            pid is not None
+            and got.status_code == 503
+            and got.json() == {"detail": "database_outcome_unknown"}
+            and "retry-after" not in got.headers,
+        )
+        with owner.begin() as conn:
+            conn.execute(text(f"DROP TRIGGER slow ON {table}"))
+            conn.execute(
+                text(
+                    f"CREATE OR REPLACE FUNCTION {table}_slow() RETURNS trigger LANGUAGE "
+                    "plpgsql AS $$ BEGIN RETURN NULL; END $$"
+                )
+            )
+            conn.execute(
+                text(
+                    f"CREATE FUNCTION {table}_hold() RETURNS trigger LANGUAGE plpgsql AS "
+                    "$$ BEGIN PERFORM pg_sleep(4); RETURN NEW; END $$"
+                )
+            )
+            conn.execute(
+                text(
+                    f"CREATE TRIGGER hold BEFORE INSERT ON {table} FOR EACH ROW "
+                    f"EXECUTE FUNCTION {table}_hold()"
+                )
+            )
+        with ThreadPoolExecutor(1) as pool:
+            killer = pool.submit(terminate_when, f"INSERT INTO {table} VALUES (1)")
+            got = client.post("/write")
+            pid = killer.result(timeout=30)
+        check(
+            f"R the same termination on the INSERT, before COMMIT (pid {pid}), answers "
+            f"{got.status_code} {got.text} Retry-After={got.headers.get('retry-after')}",
+            pid is not None
+            and got.status_code == 503
+            and got.json() == {"detail": "database_unavailable"}
+            and got.headers.get("retry-after") == "5",
+        )
+    finally:
+        signaller.close()
+        engine.dispose()
+        with owner.begin() as conn:
+            conn.execute(text(f"DROP TABLE IF EXISTS {table}"))
+            conn.execute(text(f"DROP FUNCTION IF EXISTS {table}_slow()"))
+            conn.execute(text(f"DROP FUNCTION IF EXISTS {table}_hold()"))
+
+
 def part_r(migration_url: str, app_url: str) -> None:
     import socket
 
@@ -423,6 +528,12 @@ def part_r(migration_url: str, app_url: str) -> None:
         f"R a refused connection answers {got[0]} {got[1]} Retry-After={got[2].get('retry-after')}",
         typed("database_unavailable", got),
     )
+
+    # FTF-LOOP0-F2 (A6): a backend terminated while its COMMIT is in flight (a deferred trigger
+    # holds the commit) -- the real handle_error tag -- answers 503 database_outcome_unknown with
+    # no Retry-After; the same termination on a statement before COMMIT is database_unavailable
+    # with Retry-After.
+    _commit_loss(owner, app_url)
 
     # FTF-LOOP0-F2: outside the role guards, the app-level handler answers the same outage: a
     # route that reads the database through the API's own handlers (no guard) on the dead engine.

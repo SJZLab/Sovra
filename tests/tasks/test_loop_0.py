@@ -573,6 +573,10 @@ def part_e() -> None:
     def op(sqlstate: str | None) -> OperationalError:
         return OperationalError("SELECT role FROM memberships", {}, _Driver(sqlstate))
 
+    def refused() -> OperationalError:
+        # A connection the pool could not open: SQLAlchemy raises it with no statement.
+        return OperationalError(None, None, _Driver(None))
+
     import app.db.database_busy as _busy
 
     busy: Any = _busy
@@ -603,7 +607,7 @@ def part_e() -> None:
         ("a lock wait past the bound (55P03)", op("55P03"), "database_busy"),
         ("a statement past the bound (57014)", op("57014"), "database_busy"),
         ("no free pooled connection", PoolTimeoutError("QueuePool limit"), "database_busy"),
-        ("a refused connection (no SQLSTATE)", op(None), "database_unavailable"),
+        ("a refused connection (no SQLSTATE, no statement)", refused(), "database_unavailable"),
         ("a lost connection (08006)", op("08006"), "database_unavailable"),
         ("a connection never made (08001)", op("08001"), "database_unavailable"),
         ("an administrator shutdown (57P01)", op("57P01"), "database_unavailable"),
@@ -628,7 +632,7 @@ def part_e() -> None:
     keep = _Keep()
     logging.getLogger("app.db.database_busy").addHandler(keep)
     try:
-        state["raise"] = op(None)
+        state["raise"] = refused()
         got = call(lenient, "get", f"/organizations/{ORG_A}/things", None)
         logged = [r.getMessage() for r in records]
         check(
@@ -654,6 +658,20 @@ def part_e() -> None:
                 and got.json() == {"detail": code}
                 and got.headers.get("retry-after") == "5",
             )
+    # FTF-LOOP0-F2 (A6): a connection lost during the lookup's COMMIT is outcome-unknown: 503
+    # database_outcome_unknown with no Retry-After.
+    lost = OperationalError(None, None, _Driver("57P01"), connection_invalidated=True)
+    lost.sovra_commit_outcome_unknown = True  # type: ignore[attr-defined]
+    state["raise"] = lost
+    got = call(lenient, "get", f"/organizations/{ORG_A}/things", None)
+    check(
+        "E",
+        f"require_role: a connection lost during COMMIT answers {got.status_code} {got.text} "
+        f"Retry-After={got.headers.get('retry-after')}",
+        got.status_code == 503
+        and got.json() == {"detail": "database_outcome_unknown"}
+        and "retry-after" not in got.headers,
+    )
     surfaces: tuple[tuple[str, BaseException], ...] = (
         ("an undefined table (42P01)", ProgrammingError("SELECT", {}, _Driver("42P01"))),
         ("an undefined column (42703)", ProgrammingError("SELECT", {}, _Driver("42703"))),
@@ -670,6 +688,9 @@ def part_e() -> None:
             InterfaceError("SELECT", {}, _Driver(None)),
         ),
         ("another operational SQLSTATE (40001)", op("40001")),
+        # FTF-LOOP0-F2: no SQLSTATE on a live connection (a statement ran) is a bug, not an
+        # outage -- e.g. psycopg's "another command is already in progress".
+        ("a no-SQLSTATE error from a statement on a live connection", op(None)),
         ("a non-database error", RuntimeError("bug")),
     )
     for label, exc in surfaces:
@@ -740,7 +761,7 @@ def part_g() -> None:
     )
     for label, exc, want in (
         ("a lock wait past the bound", OperationalError("SELECT", {}, _Driver("55P03")), 503),
-        ("a refused connection", OperationalError("SELECT", {}, _Driver(None)), 503),
+        ("a refused connection", OperationalError(None, None, _Driver(None)), 503),
         ("a programming error", ProgrammingError("SELECT", {}, _Driver("42P01")), None),
     ):
 
