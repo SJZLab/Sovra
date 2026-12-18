@@ -3669,8 +3669,8 @@ def argilla_redis_bounds_selftest() -> int:
         ),
         (
             "a socket timeout on the worker",
-            '&socket_connect_timeout=5&health_check_interval=10"\n\tSOVRA_ARGILLA_CHILD=worker exec',
-            '&socket_connect_timeout=5&socket_timeout=5&health_check_interval=10"\n\tSOVRA_ARGILLA_CHILD=worker exec',
+            '&socket_connect_timeout=5&health_check_interval=10"\n\tstop_if_asked\n\tSOVRA_ARGILLA_CHILD=worker exec',
+            '&socket_connect_timeout=5&socket_timeout=5&health_check_interval=10"\n\tstop_if_asked\n\tSOVRA_ARGILLA_CHILD=worker exec',
         ),
     ):
         hit = old in text and bool(argilla_redis_bounds(text.replace(old, new)))

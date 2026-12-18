@@ -14,7 +14,10 @@ Deployments, connections and gateway alias bindings are real rows seeded as the 
     `binding_not_of_deployment`; a failed or blocked staging carries its code.
   - S2 the guard, as `sovra_app`: every transition outside the chain is refused
     (`transition_refused`, nothing changed); an insert whose identity is not the deployment's and
-    binding's, or that starts beyond `created`, is refused.
+    binding's, or that starts beyond `created`, is refused. FTF-1008-P1-F1: every edge out of
+    `failed`, `blocked` and `withdrawn` (to each of the six states) is refused by the guard; a
+    second staging while the first is `staging` or `qualified` is `staging_in_use` (store) and a
+    live-index violation (SQL); a terminal staging leaves room for a new one.
   - S3 privileges, as `sovra_app`: UPDATE of an identity column and DELETE are refused by the
     database's privileges; as the owner the guard still refuses both.
   - S4 row-level security: another organization cannot read the row and cannot write one for this
@@ -26,7 +29,8 @@ Deployments, connections and gateway alias bindings are real rows seeded as the 
   - S6 the fault list (each applied inside a rolled-back owner transaction, then the same probe
     run as `sovra_app`): transition trigger removed; identity-column UPDATE allowed; allow-all
     policy; DELETE granted; `production` state accepted; second live staging accepted;
-    cross-organisation FK accepted. Each turns its probe RED.
+    cross-organisation FK accepted; FTF-1008-P1-F1: `failed -> staging` admitted, the live
+    predicate shrunk to ('created', 'staging'). Each turns its probe RED.
 
 Requires SOVRA_DATABASE_URL (migration-owner role) and SOVRA_APP_DB_PASSWORD.
 Run as CI does: uv run --no-sync python3 tests/integration/test_ftf_1008_p1_staging_record.py
@@ -243,6 +247,19 @@ class World:
             "qualified": [
                 ("created", "staging", {}),
                 ("staging", "qualified", {"smoke_evidence_sha256": SMOKE}),
+            ],
+            "failed": [
+                ("created", "staging", {}),
+                ("staging", "failed", {"failure_code": "x_code"}),
+            ],
+            "blocked": [
+                ("created", "staging", {}),
+                ("staging", "blocked", {"failure_code": "x_code"}),
+            ],
+            "withdrawn": [
+                ("created", "staging", {}),
+                ("staging", "qualified", {"smoke_evidence_sha256": SMOKE}),
+                ("qualified", "withdrawn", {}),
             ],
         }
         steps = plan[state]
@@ -461,6 +478,35 @@ def bad_transition(w: World, staging: uuid.UUID, new: str) -> Callable[[Connecti
     return run
 
 
+TERMINAL = ("failed", "blocked", "withdrawn")
+STATES = ("created", "staging", "qualified", "failed", "blocked", "withdrawn")
+TRANSITION_REFUSED = "deployment_staging_transition_refused"
+LIVE_INDEX = f"uq_{TABLE}_live_deployment"
+
+
+def terminal_transition(w: World, staging: uuid.UUID, new: str) -> Callable[[Connection], bool]:
+    """As sovra_app, move a staging to `new` with the code and evidence `new` itself would carry
+    (so no CHECK refuses it first); True only when the guard refuses it as a transition."""
+
+    def run(conn: Connection) -> bool:
+        as_app(conn, w.org["a"])
+        return refused_by(
+            conn,
+            f"UPDATE {TABLE} SET state = :s, failure_code = :c, "
+            "smoke_evidence_sha256 = CAST(:e AS varchar) WHERE id = :i",
+            {
+                "s": new,
+                "c": "x_code" if new in ("failed", "blocked") else None,
+                # the evidence a staging in `new` carries: the row's own (immutable) or none
+                "e": SMOKE if new in ("qualified", "withdrawn") else None,
+                "i": str(staging),
+            },
+            TRANSITION_REFUSED,
+        )
+
+    return run
+
+
 def section_guard(w: World) -> None:
     stagings = {state: w.staged(state)[2] for state in ("created", "staging", "qualified")}
     for observed, new in TRANSITIONS_REFUSED:
@@ -468,6 +514,35 @@ def section_guard(w: World) -> None:
             f"S2: {observed} -> {new} is refused, nothing changed",
             probe(w, None, bad_transition(w, stagings[observed], new))
             and (w.row(stagings[observed]) or {}).get("state") == observed,
+        )
+    # FTF-1008-P1-F1: no edge leaves a terminal state, to any state
+    ended = {state: w.staged(state)[2] for state in TERMINAL}
+    for observed in TERMINAL:
+        for new in STATES:
+            check(
+                f"S2: {observed} -> {new} is refused by the guard, nothing changed",
+                probe(w, None, terminal_transition(w, ended[observed], new))
+                and (w.row(ended[observed]) or {}).get("state") == observed,
+            )
+    # FTF-1008-P1-F1: one live staging per deployment, whichever live state the first is in
+    for state in ("staging", "qualified"):
+        first_deployment, first_binding, _ = w.staged(state)
+        second = w.store(
+            ds.create_staging, actor=ACTOR, deployment_id=first_deployment, binding_id=first_binding
+        )
+        check(
+            f"S2: a second staging while the first is {state} is staging_in_use ({second})",
+            second == "staging_in_use",
+        )
+        check(
+            f"S2: a second insert while the first is {state} is refused by the live index (SQL, as sovra_app)",
+            probe(w, None, app_insert(w, first_deployment, first_binding, marker=LIVE_INDEX)),
+        )
+    for state in TERMINAL:
+        done_deployment, done_binding, _ = w.staged(state)
+        check(
+            f"S2: a new staging after one ended {state} is admitted (the live index covers live states only)",
+            not probe(w, None, app_insert(w, done_deployment, done_binding, marker=LIVE_INDEX)),
         )
     deployment = w.deployment()
     binding = w.binding(deployment)
@@ -780,7 +855,7 @@ def updated_at_forced(staging: uuid.UUID) -> Callable[[Connection], bool]:
 
 
 def app_insert(
-    w: World, deployment: uuid.UUID, binding: uuid.UUID, **over: str
+    w: World, deployment: uuid.UUID, binding: uuid.UUID, *, marker: str = "", **over: str
 ) -> Callable[[Connection], bool]:
     """As sovra_app, a `created` insert whose identity is the deployment's and binding's except for
     `over`; True when the guard refuses it as an identity mismatch."""
@@ -804,7 +879,7 @@ def app_insert(
             "serving_provider, vllm_version, engine_key_ref, created_by) "
             "VALUES (:o, :p, :v, :d, :b, :a, :g, :sha, :wd, :prov, :vllm, :ref, 'probe')",
             values,
-            MISMATCH,
+            marker or MISMATCH,
         )
 
     return run
@@ -952,7 +1027,23 @@ def section_faults(w: World) -> None:
     b_deployment = w.deployment("b")
     b_binding = w.binding(b_deployment, "b")
     qualified = w.staged("qualified")[2]
+    failed = w.staged("failed")[2]
+    live_deployment, live_binding, _ = w.staged("qualified")
     faults: list[tuple[str, str, Callable[[Connection], bool]]] = [
+        (
+            "failed -> staging admitted (FTF-1008-P1-F1)",
+            _without(
+                "(OLD.state = 'created' AND NEW.state = 'staging')",
+                "(OLD.state IN ('created', 'failed') AND NEW.state = 'staging')",
+            ),
+            terminal_transition(w, failed, "staging"),
+        ),
+        (
+            "the live predicate shrunk to ('created', 'staging') (FTF-1008-P1-F1)",
+            f"DROP INDEX {LIVE_INDEX}; CREATE UNIQUE INDEX {LIVE_INDEX} ON {TABLE} "
+            "(serving_deployment_id) WHERE state IN ('created', 'staging')",
+            app_insert(w, live_deployment, live_binding, marker=LIVE_INDEX),
+        ),
         (
             "transition trigger removed",
             f"DROP TRIGGER deployment_stagings_guard ON {TABLE}",

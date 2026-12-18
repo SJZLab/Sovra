@@ -553,7 +553,7 @@ entry_points:
   - {module: app.services.environment_preflight, commands: [], flows: [F24, F35, F36]}
   - {module: app.services.private_boundary_evidence, commands: [], local: "a boundary measurement command, not a product flow: its dials are listed under boundary_measurements, with what each sends"}
   - {module: app.services.zero_egress_qualification, commands: [], local: "reads and writes evidence files and calls the denial decisions in process; no network"}
-  - {module: workers.deploy.__main__, commands: [pod, reconcile, register, serving, start, unregister], flows: [F27, F28, F37]}
+  - {module: workers.deploy.__main__, commands: [pod, reconcile, register, serving, stage, start, unregister, unstage], flows: [F27, F28, F37]}
   - {module: workers.deploy.adapters.vllm_adapter.engine_parser_probe, commands: [], local: "inspects the locally installed vLLM engine; no network"}
   - {module: workers.evaluation.__main__, commands: [run-development-suite], flows: [F19, F20, F29, F30]}
   - {module: workers.training.__main__, commands: [admit, byoc-kubernetes, compute-cost, compute-estimate, compute-inventory, device-lease, estimate, heartbeat, materialise, preflight-calibration, prepare, provision, provisioning-security, reap-expired, reconcile, record-auto-inputs, reload-probe, reload-status, run, submit, sweep, terminate-verified, training-job, validate, validate-environment], flows: [F15, F16, F17, F18]}
@@ -645,6 +645,8 @@ call_sites:
   - {module: workers.deploy.adapters.vllm_adapter.vllm_serving_controller, symbol: _no_proxy_opener, transports: [build_opener], route: raw, surface: null, flow: F27, wiring: live, loopback_proof: "not proven: redirects are followed; the destination is not a loopback literal in this definition (it can be configured)", follow_up: FTF-1804-F1 (the probe follows redirects and its host is SOVRA_SERVING_BIND_HOST)}
   - {module: workers.deploy.gateway_registration_binding, symbol: SqlRegistrationStore, transports: [create_platform_engine], route: database, surface: null, flow: F28, wiring: live}
   - {module: workers.deploy.serving_store_binding, symbol: SqlServingStore, transports: [create_platform_engine], route: database, surface: null, flow: F28, wiring: live}
+  - {module: workers.deploy.staging_deployment_binding, symbol: SqlStagingStore, transports: [create_platform_engine], route: database, surface: null, flow: F28, wiring: live}
+  - {module: workers.deploy.staging_deployment_binding, symbol: gateway_http_with_headers, transports: [gateway_fetch], route: boundary_or_guard, surface: gateway, flow: F08, wiring: live}
   - {module: workers.evaluation.__main__, symbol: run_development_suite_command, transports: [create_platform_engine], route: database, surface: null, flow: F19, wiring: live}
   - {module: workers.evaluation.gateway_route, symbol: chat_transport, transports: [gateway_fetch], route: boundary_or_guard, surface: gateway, flow: F29, wiring: live}
   - {module: workers.evaluation.llm_judge_grader, symbol: _judge_fetch, transports: [guarded_fetch, guarded_fetch_in_boundary], route: boundary_or_guard, surface: judge, flow: F09, wiring: library-only}

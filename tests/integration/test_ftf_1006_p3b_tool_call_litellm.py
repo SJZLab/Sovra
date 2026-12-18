@@ -65,6 +65,19 @@ output, through LiteLLM, is real-GPU evidence (owed, docs/certifications/gpu-owe
    not_served`; no tool request reached the engine); `serving unregister` removes it.
 8. FTF-1006-P3a-F2 (ADV-4): a `serving start` ended by its signal unregisters its own deployment
    from the real proxy (binding `unregistered`, model no longer listed).
+9. FTF-1008-P2, `python -m workers.deploy serving stage` / `serving unstage` on the same proxy,
+   OpenBao and Postgres: a binding outside `sovra-staging/` is REFUSED
+   (`alias_not_staging_namespace`), nothing written; a staging-namespace binding is QUALIFIED
+   (`tool_calls: verified`) after ONE smoke chat call reached the engine through the proxy with the
+   deployment's key, the row qualified with its evidence SHA-256; a second staging while one is
+   live is `staging_in_use`; `unstage` withdraws it (again: `state_changed`; an unknown id:
+   `not_found`); a later staging smokes the engine again (the gateway's cache never answers). The
+   product's own `revoke_license` between the smoke and the commit leaves the staging FAILED with
+   the gate's code (the commit re-reads it); a revoked licence or role (the product's
+   `revoke_role`) is REFUSED before any write; an answer from another gateway entry is FAILED
+   `smoke_wrong_model`, also with the binding's record intact; a gateway 5xx is BLOCKED
+   `gateway_unavailable`; no role, tag or gateway model is written by any staging; a deployment
+   no longer ready is REFUSED `deployment_not_ready`.
 7. Neither the management key, the client key nor the minted engine key is in any command's
    output or any Factory table.
 
@@ -499,6 +512,421 @@ def main() -> None:  # noqa: PLR0915 -- one proof, in order
             )
             check("tools: the proxy no longer lists the model", gone(model_id))
 
+            # 9. FTF-1008-P2: `serving stage` / `serving unstage` on the real proxy, OpenBao and
+            # Postgres. A staging writes only its own row: never a role, a tag, or a gateway alias
+            from packages.litellm_client.gateway_model_registration import gateway_http
+            from workers.deploy import staging_deployment as sd
+            from workers.deploy.adapters.vllm_adapter.tool_call_compatibility_validation import (
+                ToolCallCompatibility,
+            )
+
+            version = ids["tools"]
+            from workers.deploy.staging_deployment_binding import gateway_http_with_headers
+
+            real_http = gateway_http(policy)
+            chat_http = gateway_http_with_headers(policy)
+
+            def stage(binding: Any, **options: Any) -> tuple[int, dict[str, Any]]:
+                return gateway(
+                    ["stage", "--deployment-id", str(row[0]), "--binding-id", str(binding)],
+                    **options,
+                )
+
+            def stagings() -> list[tuple[Any, ...]]:
+                return [
+                    tuple(r)
+                    for r in p3a._tenant_rows(
+                        app_url, org1,
+                        "SELECT id::text, state, failure_code, smoke_evidence_sha256 "
+                        "FROM deployment_stagings WHERE serving_deployment_id = :d ORDER BY created_at",
+                        {"d": row[0]},
+                    )
+                ]  # fmt: skip
+
+            def roles() -> list[tuple[str, ...]]:
+                with owner.connect() as conn:
+                    found = conn.execute(
+                        text(
+                            "SELECT id, role, model_version_id, revoked_at FROM model_role_assignments"
+                        )
+                    ).all()
+                return sorted(tuple(map(str, r)) for r in found)
+
+            artifact_sql = (
+                "FROM trainable_artifacts WHERE id = "
+                "(SELECT trainable_artifact_id FROM model_versions WHERE id = :v)"
+            )
+            with owner.connect() as conn:
+                artifact_id, licence_by, licence_at = conn.execute(
+                    text(f"SELECT id, license_accepted_by, license_accepted_at {artifact_sql}"),
+                    {"v": version},
+                ).one()
+
+            def revoke_licence(lock_timeout: str | None = None) -> None:
+                """The product's own revocation, as the app role (FTF-0305 `revoke_license`):
+                the licence fields cleared and a ready artifact moved back to `registered`."""
+                from app.artifacts.artifact_crud import ActorInfo, revoke_license
+                from app.db.tenant_context import TenantContext, tenant_scoped_session_for
+
+                with tenant_scoped_session_for(
+                    sessionmaker(bind=create_engine(app_url)), TenantContext(organization_id=org1)
+                ) as session:
+                    if lock_timeout:
+                        session.execute(text(f"SET LOCAL lock_timeout = '{lock_timeout}'"))
+                    revoke_license(
+                        session, TenantContext(organization_id=org1), artifact_id,
+                        actor=ActorInfo(actor_type="user", actor_id="p2-proof", request_id="p2"),
+                    )  # fmt: skip
+
+            def restore_licence() -> None:
+                with owner.begin() as conn:
+                    conn.execute(
+                        text(
+                            "UPDATE trainable_artifacts SET license_accepted_by = :by, "
+                            "license_accepted_at = :at, status = 'ready' WHERE id = :a"
+                        ),
+                        {"by": licence_by, "at": licence_at, "a": artifact_id},
+                    )
+
+            def set_roles(active: bool, lock_timeout: str | None = None) -> None:
+                """The product's own role surface, as the app role: `revoke_role` (a revoked
+                assignment never changes) and `assign_role` (a new assignment)."""
+                from app.db.tenant_context import TenantContext, tenant_scoped_session_for
+                from app.model_versions.model_role_crud import assign_role, revoke_role
+                from app.model_versions.model_version_crud import ActorInfo as VersionActor
+
+                context = TenantContext(organization_id=org1)
+                actor = VersionActor(actor_type="user", actor_id="p2-proof", request_id="p2")
+                scope_ids = {
+                    "project_id": project,
+                    "model_version_id": version,
+                    "role": "candidate",
+                }
+                with tenant_scoped_session_for(
+                    sessionmaker(bind=create_engine(app_url)), context
+                ) as session:
+                    if lock_timeout:
+                        session.execute(text(f"SET LOCAL lock_timeout = '{lock_timeout}'"))
+                    if active:
+                        assign_role(
+                            session, context, **scope_ids, actor=actor,
+                            idempotency_key=f"p2-{uuid.uuid4().hex}",
+                        )  # fmt: skip
+                    else:
+                        revoke_role(session, context, **scope_ids, actor=actor)
+
+            def smokes(since: int) -> list[dict[str, Any]]:
+                found, _ = engine_record(row)
+                return [
+                    r
+                    for r in found["requests"][since:]
+                    if r["method"] == "POST"
+                    and "tools" not in r["body"]
+                    and "Staging smoke" in json.dumps(r["body"])
+                ]
+
+            code, answer = register(row[0], "acme/tools-2")
+            outside = answer.get("binding_id", "")
+            roles_before = roles()
+            listed_before = gateway_ids()
+            code, answer = stage(outside)
+            check(
+                f"stage: a binding outside the staging namespace is REFUSED alias_not_staging_namespace, exit 3, nothing written ({code}, {answer})",
+                code == 3
+                and answer.get("status") == "REFUSED"
+                and answer.get("code") == "alias_not_staging_namespace"
+                and stagings() == [],
+            )
+            gateway(["unregister", "--deployment-id", str(row[0])])
+            code, answer = register(row[0], f"{sd.STAGING_NAMESPACE}tools-1")
+            staged_binding = answer.get("binding_id", "")
+            staged_model = answer.get("gateway_model_id")
+            check(
+                f"stage: a binding in the staging namespace is REGISTERED ({code}, {answer})",
+                code == 0 and answer.get("status") == "REGISTERED",
+            )
+            listed_before = gateway_ids()
+            seen = len(engine_record(row)[0]["requests"])
+            code, answer = stage(staged_binding)
+            rows = stagings()
+            check(
+                f"stage: QUALIFIED with tool_calls verified, exit 0, on the binding's gateway model ({code}, {answer})",
+                code == 0
+                and answer.get("status") == "QUALIFIED"
+                and answer.get("tool_calls") == "verified"
+                and answer.get("gateway_model_id") == staged_model
+                and answer.get("alias") == f"{sd.STAGING_NAMESPACE}tools-1",
+            )
+            check(
+                f"stage: the row is qualified with a SHA-256 of the smoke's evidence ({rows})",
+                len(rows) == 1
+                and rows[0][1:3] == ("qualified", None)
+                and len(rows[0][3] or "") == 64,
+            )
+            first = smokes(seen)
+            check(
+                f"stage: the engine received exactly one smoke chat call, from the proxy, with the deployment's key ({len(first)})",
+                len(first) == 1 and first[0]["auth"] and first[0]["body"].get("model") == p2b.BASE,
+            )
+            check(
+                "stage: no role, tag or gateway model was written (roles and the proxy's model list unchanged)",
+                roles() == roles_before and gateway_ids() == listed_before,
+            )
+            code, answer = stage(staged_binding)
+            check(
+                f"stage: a second staging while one is qualified is BLOCKED staging_in_use ({code}, {answer})",
+                code == 3 and answer.get("code") == "staging_in_use" and len(stagings()) == 1,
+            )
+            code, answer = gateway(["unstage", "--staging-id", rows[0][0]])
+            check(
+                f"unstage: WITHDRAWN, the row withdrawn, the binding left registered ({code}, {answer})",
+                code == 0
+                and answer.get("status") == "WITHDRAWN"
+                and stagings()[0][1] == "withdrawn"
+                and (binding_row(staged_binding) or ("",))[0] == "registered",
+            )
+            code, answer = gateway(["unstage", "--staging-id", rows[0][0]])
+            check(
+                f"unstage: a withdrawn staging cannot be withdrawn again (state_changed) ({code}, {answer})",
+                code == 3 and answer.get("code") == "state_changed",
+            )
+            code, answer = gateway(["unstage", "--staging-id", str(uuid.uuid4())])
+            check(
+                f"unstage: an unknown staging id is not_found ({code}, {answer})",
+                code == 3 and answer.get("code") == "not_found",
+            )
+            seen = len(engine_record(row)[0]["requests"])
+            code, answer = stage(staged_binding)
+            check(
+                f"stage: a later staging smokes again -- the gateway's cache never answers for the engine ({code}, {len(smokes(seen))})",
+                code == 0 and answer.get("status") == "QUALIFIED" and len(smokes(seen)) == 1,
+            )
+            gateway(["unstage", "--staging-id", str(answer.get("staging_id"))])
+
+            # the binding's gateway model id routed to something other than the recorded version
+            # (an adapter route loaded beside the base): refused before anything is written
+            with owner.connect() as conn:
+                endpoint = conn.execute(
+                    text(f"SELECT endpoint FROM {p2i.TABLE} WHERE id = :d"), {"d": row[0]}
+                ).scalar_one()
+
+            def route_entry(served_route: str) -> None:
+                harness.call(proxy, "POST", "/model/delete", proxy.master_key, {"id": staged_model})
+                harness.call(
+                    proxy, "POST", "/model/new", proxy.master_key,
+                    {"model_name": f"{sd.STAGING_NAMESPACE}tools-1", "model_info": {"id": staged_model},
+                     "litellm_params": {"model": f"openai/{served_route}",
+                                        "api_base": f"http://{endpoint}/v1", "api_key": minted}},
+                )  # fmt: skip
+
+            count = len(stagings())
+            route_entry("acme-adapter-1")
+            try:
+                code, answer = stage(staged_binding)
+            finally:
+                route_entry(p2b.BASE)
+            check(
+                f"stage: a binding whose gateway model id routes to an adapter beside the base is REFUSED binding_not_recorded_version, nothing written ({code}, {answer})",
+                code == 3
+                and answer.get("status") == "REFUSED"
+                and answer.get("code") == "binding_not_recorded_version"
+                and len(stagings()) == count,
+            )
+            code, answer = stage(staged_binding)
+            check(
+                f"stage: the entry routed back to the recorded version qualifies again ({code}, {answer})",
+                code == 0 and answer.get("status") == "QUALIFIED",
+            )
+            gateway(["unstage", "--staging-id", str(answer.get("staging_id"))])
+
+            # the licence revoked between the smoke and the commit: the commit re-reads it
+            def probe_then_revoke(base_url: str, model: str, key: str) -> Any:
+                report = ToolCallCompatibility(http=real_http).check_gateway(
+                    base_url=base_url, model=model, api_key=key
+                )
+                revoke_licence()
+                return report
+
+            try:
+                code, answer = stage(staged_binding, gateway_probe=probe_then_revoke)
+            finally:
+                restore_licence()
+            check(
+                f"stage: a licence revoked between the smoke and the commit leaves the staging FAILED artifact_not_usable (the gate re-read at commit) ({code}, {answer}, {stagings()[-1][1:3]})",
+                code == 3
+                and answer.get("status") == "FAILED"
+                and answer.get("code") == "artifact_not_usable"
+                and stagings()[-1][1:4] == ("failed", "artifact_not_usable", None),
+            )
+            count = len(stagings())
+            revoke_licence()
+            try:
+                code, answer = stage(staged_binding)
+            finally:
+                restore_licence()
+            check(
+                f"stage: a revoked licence is REFUSED artifact_not_usable before anything is written ({code}, {answer})",
+                code == 3
+                and answer.get("code") == "artifact_not_usable"
+                and len(stagings()) == count,
+            )
+            check(
+                "stage: the stagings so far wrote no role (the proof's own role change follows)",
+                roles() == roles_before,
+            )
+            set_roles(False)
+            try:
+                code, answer = stage(staged_binding)
+            finally:
+                set_roles(True)
+                roles_before = roles()
+            check(
+                f"stage: a revoked role is REFUSED model_version_not_approved before anything is written ({code}, {answer})",
+                code == 3
+                and answer.get("code") == "model_version_not_approved"
+                and len(stagings()) == count,
+            )
+
+            # the commit's locks (lock_gate_rows, as the app role): while they are held, the
+            # product's own revocations wait for that transaction -- they cannot land between the
+            # gate's re-read and the commit -- and go through once it ends
+            from sqlalchemy.exc import OperationalError
+            from workers.deploy.staging_gate import lock_gate_rows
+
+            from app.db.tenant_context import TenantContext, tenant_scoped_session_for
+
+            def lock_waits(revoke: Any) -> bool:
+                try:
+                    revoke()
+                except OperationalError as exc:
+                    return getattr(exc.orig, "sqlstate", None) == "55P03"  # lock_not_available
+                return False
+
+            context1 = TenantContext(organization_id=org1)
+            with tenant_scoped_session_for(
+                sessionmaker(bind=create_engine(app_url)), context1
+            ) as gate_locks:
+                lock_gate_rows(gate_locks, context1, project, version)
+                licence_waits = lock_waits(lambda: revoke_licence("700ms"))
+                role_waits = lock_waits(lambda: set_roles(False, "700ms"))
+            check(
+                f"stage: while the commit's locks are held, revoke_license and revoke_role wait (lock_not_available under a short lock_timeout) ({licence_waits}, {role_waits})",
+                licence_waits and role_waits,
+            )
+            try:
+                revoke_licence("5s")
+                set_roles(False, "5s")
+                with owner.connect() as conn:
+                    after = conn.execute(
+                        text(
+                            "SELECT (SELECT license_accepted_at IS NULL FROM trainable_artifacts WHERE id = :a), "
+                            "(SELECT count(*) FROM model_role_assignments WHERE model_version_id = :v AND revoked_at IS NULL)"
+                        ),
+                        {"a": artifact_id, "v": version},
+                    ).one()
+            finally:
+                restore_licence()
+                set_roles(True)
+                roles_before = roles()
+            check(
+                f"stage: once that transaction ends, both revocations go through ({tuple(after)})",
+                tuple(after) == (True, 0),
+            )
+
+            # an answer from another gateway model (the foreign backend behind its own id) fails
+            foreign_port = _correct_backend()
+            harness.call(
+                proxy, "POST", "/model/new", proxy.master_key,
+                {"model_name": "acme/foreign", "model_info": {"id": "foreign-1"},
+                 "litellm_params": {"model": "openai/foreign-model",
+                                    "api_base": f"http://127.0.0.1:{foreign_port}/v1", "api_key": "x"}},
+            )  # fmt: skip
+
+            def chat_to(model: str) -> Any:
+                def chat(base_url: str, _model: str, key: str, nonce: str) -> Any:
+                    return sd.gateway_chat(chat_http, base_url, model, key, nonce)
+
+                return chat
+
+            code, answer = stage(staged_binding, gateway_chat=chat_to("foreign-1"))
+            check(
+                f"stage: a smoke answered by another gateway model is FAILED smoke_wrong_model ({code}, {answer})",
+                code == 3
+                and answer.get("code") == "smoke_wrong_model"
+                and stagings()[-1][1:3] == ("failed", "smoke_wrong_model"),
+            )
+
+            # the chat answered by another gateway entry while the gateway's record of the
+            # binding's id is right: only the answer's own headers (the entry and backend that
+            # answered) can tell, and they do
+            def answered_by(other: str) -> Any:
+                def http(method: str, url: str, *, headers: Any, body: Any = None) -> Any:
+                    if method == "POST":
+                        body = json.dumps({**json.loads(body), "model": other}).encode()
+                    return chat_http(method, url, headers=headers, body=body)
+
+                def chat(base_url: str, model: str, key: str, nonce: str) -> Any:
+                    return sd.gateway_chat(http, base_url, model, key, nonce)
+
+                return chat
+
+            code, answer = stage(staged_binding, gateway_chat=answered_by("foreign-1"))
+            check(
+                f"stage: an answer from another gateway entry, the binding's record intact, is FAILED smoke_wrong_model ({code}, {answer})",
+                code == 3
+                and answer.get("code") == "smoke_wrong_model"
+                and stagings()[-1][1:3] == ("failed", "smoke_wrong_model"),
+            )
+            # the gateway answers 5xx (its backend unreachable): blocked, never qualified (Law 17)
+            harness.call(
+                proxy, "POST", "/model/new", proxy.master_key,
+                {"model_name": "acme/dead", "model_info": {"id": "dead-1"},
+                 "litellm_params": {"model": f"openai/{p2b.BASE}",
+                                    "api_base": f"http://127.0.0.1:{p2i.free_port()}/v1", "api_key": "x"}},
+            )  # fmt: skip
+            status = sd.gateway_chat(chat_http, proxy.base_url, "dead-1", admin_key, "probe").status
+            code, answer = stage(staged_binding, gateway_chat=chat_to("dead-1"))
+            check(
+                f"stage: a gateway answering 5xx ({status}) leaves the staging BLOCKED gateway_unavailable ({code}, {answer})",
+                status >= 500
+                and code == 3
+                and answer.get("status") == "BLOCKED"
+                and answer.get("code") == "gateway_unavailable"
+                and stagings()[-1][1:3] == ("blocked", "gateway_unavailable"),
+            )
+            # a 200 that carries no completion (an empty `choices`, relayed by the proxy as 200
+            # with this entry's headers): never a passed smoke (pre-review r1)
+            harness.call(
+                proxy, "POST", "/model/new", proxy.master_key,
+                {"model_name": "acme/empty", "model_info": {"id": "empty-1"},
+                 "litellm_params": {"model": f"openai/{p2b.BASE}",
+                                    "api_base": f"http://127.0.0.1:{_empty_backend()}/v1", "api_key": "x"}},
+            )  # fmt: skip
+            empty = sd.gateway_chat(chat_http, proxy.base_url, "empty-1", admin_key, "probe")
+            code, answer = stage(staged_binding, gateway_chat=chat_to("empty-1"))
+            check(
+                f"stage: a 200 without a completion ({empty.status}, completed {empty.completed}) is FAILED smoke_no_completion ({code}, {answer})",
+                empty.status == 200
+                and empty.completed is False
+                and code == 3
+                and answer.get("code") == "smoke_no_completion"
+                and stagings()[-1][1:3] == ("failed", "smoke_no_completion"),
+            )
+            harness.call(proxy, "POST", "/model/delete", proxy.master_key, {"id": "empty-1"})
+            harness.call(proxy, "POST", "/model/delete", proxy.master_key, {"id": "foreign-1"})
+            harness.call(proxy, "POST", "/model/delete", proxy.master_key, {"id": "dead-1"})
+            check(
+                "stage: the later stagings wrote no role, tag or gateway model either",
+                roles() == roles_before and gateway_ids() == listed_before,
+            )
+            code, answer = gateway(["unregister", "--deployment-id", str(row[0])])
+            check(
+                f"stage: `serving unregister` removes the staging binding ({code}, {answer})",
+                code == 0
+                and [b.get("status") for b in answer.get("bindings", [])] == ["UNREGISTERED"]
+                and gone(staged_model),
+            )
+
             # 4. negative acceptance, live: the engine's tool behaviour changes after readiness
             switch = engine_cwd / "tool-mode"
             for mode, cause, label in (
@@ -588,10 +1016,6 @@ def main() -> None:  # noqa: PLR0915 -- one proof, in order
             # the probe itself is addressed to the registered model id, never the alias: through
             # the real proxy, the foreign model answers its alias while the probe on the alias
             # cannot tell the two apart
-            from packages.litellm_client.gateway_model_registration import gateway_http
-            from workers.deploy.adapters.vllm_adapter.tool_call_compatibility_validation import (
-                ToolCallCompatibility,
-            )
 
             on_alias = ToolCallCompatibility(http=gateway_http(policy)).check_gateway(
                 base_url=proxy.base_url, model="acme/shared", api_key=admin_key
@@ -1021,6 +1445,11 @@ def main() -> None:  # noqa: PLR0915 -- one proof, in order
                 f"tools: the stop has no live binding and no pending residue left to retry ({final.get('gateway')})",
                 final.get("gateway") == [],
             )
+            code, answer = stage(staged_binding)
+            check(
+                f"stage: a deployment that is no longer ready is REFUSED deployment_not_ready ({code}, {answer})",
+                code == 3 and answer.get("code") == "deployment_not_ready",
+            )
 
             # 6. a version without a recorded parser: registered without the probe
             proc = start("p3b-plain", ids["unrecorded"], "serve")
@@ -1176,6 +1605,32 @@ def _correct_backend() -> int:
                     "usage": {"prompt_tokens": 9, "completion_tokens": 5, "total_tokens": 14},
                 }
             ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return int(server.server_address[1])
+
+
+def _empty_backend() -> int:
+    """An OpenAI-shaped backend that answers every chat call 200 with an empty `choices`."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            raw = json.dumps(
+                {"id": "x", "object": "chat.completion", "created": 1, "model": "m", "choices": [],
+                 "usage": {"prompt_tokens": 1, "completion_tokens": 0, "total_tokens": 1}}
+            ).encode()  # fmt: skip
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(raw)))
