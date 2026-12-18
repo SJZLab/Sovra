@@ -457,6 +457,7 @@ class _Backend:
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
         self.requests: list[str] = []
+        self.written: list[dict[str, Any]] = []  # the data of every KV write it received
         if answer is None:
             probe = socket.socket()
             probe.bind(("127.0.0.1", 0))
@@ -465,13 +466,15 @@ class _Backend:
             self.server: ThreadingHTTPServer | None = None
             return
         seen = self.requests
+        written = self.written
         script: Callable[[str, str, int], int] = answer
 
         class Handler(BaseHTTPRequestHandler):
             def _answer(self) -> None:
                 length = int(self.headers.get("Content-Length") or 0)
-                if length:
-                    self.rfile.read(length)
+                raw = self.rfile.read(length) if length else b""
+                if self.command == "POST" and raw:
+                    written.append(json.loads(raw).get("data", {}))
                 seen.append(f"{self.command} {self.path}")
                 posts = sum(1 for r in seen if r.startswith("POST /v1/secret/data/"))
                 status = script(self.command, self.path, posts)
@@ -556,17 +559,25 @@ def outage_problems() -> list[str]:
     ]
     org, project = uuid.UUID(int=40), uuid.UUID(int=41)
     prefix = f"DELETE /v1/secret/metadata/dataset-sources/{org}/"
-    # (label, backend, session, expected answer, the create's own path deleted)
-    cases: list[tuple[str, Any, _Session, tuple[int, Any], bool]] = [
-        ("down (nothing listens)", None, _Session(), UNAVAILABLE, False),
+    # (label, backend, session, expected answer, the create's own path deleted, body changes)
+    cases: list[tuple[str, Any, _Session, tuple[int, Any], bool, dict[str, Any]]] = [
+        ("down (nothing listens)", None, _Session(), UNAVAILABLE, False, {}),
         # a failed request may still have landed, so the create's own path is deleted too
-        ("failing every request (HTTP 500)", lambda m, p, n: 500, _Session(), UNAVAILABLE, True),
+        (
+            "failing every request (HTTP 500)",
+            lambda m, p, n: 500,
+            _Session(),
+            UNAVAILABLE,
+            True,
+            {},
+        ),
         (
             "the credential stored, the config write refused",
             _kv(fail_post_from=2),
             _Session(),
             UNAVAILABLE,
             True,
+            {},
         ),
         (
             "...and the clean-up refused too (the create's own error stands)",
@@ -574,11 +585,28 @@ def outage_problems() -> list[str]:
             _Session(),
             UNAVAILABLE,
             True,
+            {},
         ),
-        ("both stored, the row write failing", _kv(), _FailingFlush(), (500, None), True),
+        ("both stored, the row write failing", _kv(), _FailingFlush(), (500, None), True, {}),
+        (
+            "the credential alone stored, the row write failing",
+            _kv(),
+            _FailingFlush(),
+            (500, None),
+            True,
+            {"connection_config": None},
+        ),
+        (
+            "nothing to store, the row write failing (no delete: nothing was written)",
+            _kv(),
+            _FailingFlush(),
+            (500, None),
+            False,
+            {"connection_config": None, "credential": None},
+        ),
     ]
     try:
-        for label, answer, session, expected, cleaned in cases:
+        for label, answer, session, expected, cleaned, change in cases:
             backend = _Backend(answer)
             sessions.append(session)
             written.clear()
@@ -595,14 +623,8 @@ def outage_problems() -> list[str]:
             try:
                 reply = client.post(
                     f"/api/v1/organizations/{org}/projects/{project}/dataset-sources",
-                    json={
-                        "source_type": "s3",
-                        "display_name": "h012-f2",
-                        "allowed_purposes": ["training"],
-                        "security_classification": "internal",
-                        "credential": S3_CREDENTIAL,
-                        "connection_config": S3_CONFIG,
-                    },
+                    # a None in `change` leaves that field out of the request
+                    json={k: v for k, v in {**_REQUEST, **change}.items() if v is not None},
                 )
             finally:
                 backend.close()
@@ -619,12 +641,54 @@ def outage_problems() -> list[str]:
                 found.append(f"backend {label}: its stored secret was not deleted ({deletes})")
             if not cleaned and deletes:
                 found.append(f"backend {label}: a delete with nothing stored ({deletes})")
-            if answer is not None and not backend.requests:
+            if answer is not None and not backend.requests and change.get("credential", 1):
                 found.append(f"backend {label}: the secret manager was never asked")
+        # the same create with the backend up: stored and inserted with the request's own values
+        backend = _Backend(_kv())
+        sessions.append(_Session())
+        written.clear()
+        try:
+            created = crud.create_dataset_source_connection(
+                sessions[-1],  # type: ignore[arg-type]
+                _Context(),  # type: ignore[arg-type]
+                project_id=project,
+                source_type="s3",
+                display_name="h012-f2",
+                allowed_purposes=["training"],
+                security_classification="internal",
+                credential=S3_CREDENTIAL,
+                connection_config=S3_CONFIG,
+                secret_manager_config=backend.config(),
+                actor=crud.ActorInfo(actor_type="user", actor_id="u", request_id="r"),
+            )
+        finally:
+            backend.close()
+        stored = {k: v for data in backend.written for k, v in data.items()}
+        if (
+            created.display_name != "h012-f2"
+            or stored.get("credential") != S3_CREDENTIAL
+            or json.loads(str(stored.get("config_json"))) != S3_CONFIG
+            or sessions[-1].added != [created]
+            or written != ["audit"]
+            or backend.deletes()
+        ):
+            found.append(
+                f"backend up: {created.display_name} {sorted(stored)} {written} {backend.deletes()}"
+            )
     finally:
         for restore in restores:
             restore()
     return found
+
+
+_REQUEST: dict[str, Any] = {
+    "source_type": "s3",
+    "display_name": "h012-f2",
+    "allowed_purposes": ["training"],
+    "security_classification": "internal",
+    "credential": S3_CREDENTIAL,
+    "connection_config": S3_CONFIG,
+}
 
 
 def _swap(module: Any, name: str, replacement: Any) -> Callable[[], None]:
