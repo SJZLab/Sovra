@@ -1963,7 +1963,8 @@ FAULTS: list[tuple[Path, str, str, str]] = [
 
 def run_faults() -> None:
     originals = {
-        path: path.read_text(encoding="utf-8") for path in (BOUNDARY_MODULE, PAYLOAD_MODULE)
+        path: path.read_text(encoding="utf-8")
+        for path in (BOUNDARY_MODULE, PAYLOAD_MODULE, URL_POLICY_MODULE)
     }
     try:
         for path, description, pattern, replacement in FAULTS:
