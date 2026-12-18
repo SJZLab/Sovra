@@ -303,6 +303,22 @@ def compile_suite(fx: Any) -> None:
             artifact=variant.artifact,
         )
 
+    def plan_capped(variant: Any, cap: int) -> Any:
+        return sc.plan_serving_inputs(
+            variant.request(max_output_tokens=cap),
+            declaration=variant.declaration,
+            artifact=variant.artifact,
+        )
+
+    plan_below = refusal(lambda: plan_capped(hermes, floor - 1))
+    check(
+        f"plan: the file-free plan (BYOC's) refuses a tool-capable cap one below too ({plan_below})",
+        plan_below == ("tool_call_output_cap_too_small", "output_cap_below_tool_call_round_trip"),
+    )
+    check(
+        "plan: ... and plans one exactly at the probe's tokens, with the parser",
+        plan_capped(hermes, floor).tool_call_parser == "hermes",
+    )
     below = refusal(lambda: capped(hermes, floor - 1))
     check(
         f"compile: a tool-capable cap one below the probe's {floor} tokens is refused (got {below})",
@@ -1268,6 +1284,22 @@ def byoc_suite(fx: Any, gate: Any, factory: Any) -> None:
             and refused_world.k.dry_runs == []
             and not refused_world.active_leases(),
         )
+    # FTF-1006-P2b-A3: a tool-capable cap below the probe's tokens is refused by the controller's
+    # own plan, before anything is dry-run, leased, recorded or applied
+    small = pb.World(factory)
+    outcome = small.start(
+        key="small-cap", serving={**p2.SERVING, "max_output_tokens": tcv.MAX_TOKENS - 1}
+    )
+    check(
+        f"byoc: a tool-capable cap below the probe's tokens: REFUSED, nothing leased, recorded or "
+        f"applied ({outcome.status} {outcome.code})",
+        (outcome.status, outcome.code) == ("REFUSED", "tool_call_output_cap_too_small")
+        and not small.k.jobs
+        and not small.k.objects
+        and small.k.dry_runs == []
+        and not small.active_leases()
+        and outcome.deployment is None,
+    )
     gate.version.tool_call_parser = "pythonic"
     unpinned = pb.World(factory)
     outcome = unpinned.start(key="unpinned", serving=dict(p2.SERVING))

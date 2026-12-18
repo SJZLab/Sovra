@@ -20,8 +20,9 @@ Order of a registration, each refusal recorded on the binding row:
 5. the engine answers its model list with the deployment's key (the served model's name);
 6. `POST /model/new` with the engine key, then `GET /model/info` reads it back
    (`packages.litellm_client.gateway_model_registration`);
-7. FTF-1006-P3b: when the deployment's model version serves tool calls (`tool_calls_of`, read
-   before any write; anything but exactly `not_served` is probed), one tool-call round trip
+7. FTF-1006-P3b: when the deployment serves tool calls (`tool_calls_of`, read before any write;
+   FTF-1006-P2b-A1: from the parser the deployment was compiled with, never its version's record;
+   anything but exactly `not_served` is probed), one tool-call round trip
    THROUGH THE GATEWAY must pass (`ToolCallCompatibility.check_gateway`: an AUTO call, a forced
    call and the tool result, tagged as the registration probe). It is addressed to the gateway
    model id just registered, not to the alias: the gateway balances an alias over every model that
@@ -32,7 +33,7 @@ Order of a registration, each refusal recorded on the binding row:
    again and the removal verified against the gateway's own model list: `failed`
    `gateway_tool_call_unverified` (the probe's code is the outcome's `cause`), or `failed`
    `gateway_model_residue` with the gateway model id kept on the row when the model could not be
-   shown gone. A version without tool calls is registered without the probe and says
+   shown gone. A deployment compiled without tool calls is registered without the probe and says
    `tool_calls: not_served`.
 
 The engine key and the management key are resolved from OpenBao for the call and dropped: they

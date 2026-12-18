@@ -1858,7 +1858,8 @@ def part_g_store() -> None:
             ),
         )
         check(
-            "G: tool_calls answers the version's recorded tool verdict",
+            "G: tool_calls answers the deployment's own verdict (FTF-1006-P2b-A1: its compiled "
+            "parser, asked by its id)",
             store.tool_calls(project, version) == "verified"
             and log[-1][1][2] == (ctx, project, version),
         )

@@ -82,8 +82,17 @@ and `chat_template` in the configuration are refused). In both placements it:
   function, breaks the argument schema or does not consume the result is never ready.
 
 A version with no recorded parser (also every version imported before the record existed) is
-served without tool calls; `serving status` says `"tool_calls": "not_served"` (`served` with a
-record, `unknown` when the version cannot be read).
+served without tool calls. FTF-1006-P2b-A1: `serving status` (and registration and staging) read
+the parser the deployment was COMPILED with, kept on its own record
+(`serving_deployments.tool_call_parser`, migration 0077), never the version's record, so a
+re-validation that rewrites the version cannot change what a running deployment reports:
+`"tool_calls": "served"` with a compiled parser, `"not_served"` without one (also every deployment
+written before 0077: there is no backfill), `unknown` when the deployment cannot be read.
+
+FTF-1006-P2b-A3: a tool-capable configuration whose `max_output_tokens` is below the tokens the
+readiness probe's round trip asks for (`tool_call_compatibility_validation.MAX_TOKENS`, 256; the
+one constant both read) is refused at compile, `tool_call_output_cap_too_small`, before anything
+is leased or recorded: such a deployment could never get ready.
 
 Not proven:
 

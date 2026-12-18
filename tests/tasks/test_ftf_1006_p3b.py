@@ -898,17 +898,17 @@ def test_sql_store_tool_calls() -> None:
     saved = (gb.tenant_scoped_session_for, gb.tool_calls_of)
     gb.tenant_scoped_session_for = session_for
     gb.tool_calls_of = lambda s, c, p, v: seen.append((s, c.organization_id, p, v)) or "served"
-    org, version = uuid.uuid4(), uuid.uuid4()
+    org, deployment = uuid.uuid4(), uuid.uuid4()
     try:
         value = gb.SqlRegistrationStore("factory", org, request_id="r").tool_calls(
-            p3a.PROJECT, version
+            p3a.PROJECT, deployment
         )
     finally:
         gb.tenant_scoped_session_for, gb.tool_calls_of = saved
     check(
         "the SQL store reads the deployment's tool calls in one session of this organization",
         value == "served"
-        and seen == [("session", org, p3a.PROJECT, version)]
+        and seen == [("session", org, p3a.PROJECT, deployment)]
         and opened == [("factory", org)],
     )
 
