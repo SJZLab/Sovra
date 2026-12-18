@@ -678,3 +678,31 @@ Everything else is per request: the session (`tenant_scoped_session_for`, a fres
   - W: a user with role `admin` under the reviewer's username answers 409 `reviewer_identity_orphaned`, no row, no key write;
   - M: an `annotator` under the reviewer's username that already belongs to a foreign workspace answers 409 `reviewer_identity_orphaned`, no row, no key write.
 - F1's pending checks (task proof P and R's pending half, integration part R) are removed under Law 15; R's race is now F4's live part R.
+
+## FTF-LOOP2N-1-F2: the Argilla binding resolved after the session closes, re-read before writing
+
+**Change.**
+- `review_export_routes` splits the binding resolution:
+  - `read_scope_binding` / `read_org_binding`: the binding row, read in the handler's session (database only), as a frozen `ArgillaBinding` snapshot;
+  - `endpoint_of` / `owner_api_of`: the URL shape, real DNS and the OpenBao key, called with no session open;
+  - `require_binding_unchanged`: re-reads the row under a share lock (`FOR SHARE OF b`, or `FOR SHARE` for the organization's binding), so an edit in flight is waited for, not missed. Any difference (binding id, mode, endpoint, key reference, a vanished row) answers 409 `argilla_binding_changed`.
+  - `resolve_scope_endpoint`, `resolve_org_endpoint` and `resolve_owner_api` keep their behaviour by composing the two halves.
+- All six Argilla-reaching review handlers read the snapshot inside their session and resolve it after the session closes:
+  - create_queue, respond, reconcile, sync_reviewers and create_export write, so they re-check the binding (`resolve_for_write`) in a short session before their first write;
+  - list_items only reads, so it does not re-check (control-plane ruling). A key or endpoint that changes mid-read fails closed through the existing codes.
+- Before: each held handler kept one pooled connection idle in a transaction across DNS and the OpenBao read (measured in FTF-LOOP2N-1 H). Now it keeps none.
+- Remaining window: the re-check's lock ends with its transaction, so a binding edited between the re-check and the write is not seen. Before F2 the read held no lock at all, so this window is no wider than before.
+- The new code is in both routers' `ERROR_STATUS`, `x-review-queue-error-status` and `x-review-export-error-status` (05-interface.yaml, with 409 descriptions on every writing route) and the review screen's copy (en and ar). The copy says retrying uses the new settings.
+
+**Proofs.**
+- `tests/tasks/test_ftf_loop2n1_f2.py`:
+  - S: from the syntax trees, each handler reads its binding inside a session block and resolves nothing there; each writer re-checks, and the reader does not.
+  - B: snapshot, resolve and re-check units, including each changed field and the lock clauses.
+  - R: at run time, read at session depth 1, resolve at depth 0, re-check at depth 1. respond, reconcile, sync_reviewers and create_queue answer 409 before any write; list_items never re-checks.
+- `tests/integration/test_ftf_loop2n1_f2_off_loop.py` (real uvicorn, PostgreSQL 16 as sovra_app, a local OpenBao whose answer is held and a local Argilla that records requests):
+  - I: eight responds held at the OpenBao read leave 0 sovra_app connections idle in a transaction, and fifteen concurrent reads by another organization all answer 200 within 2 s;
+  - C: a binding edited during a held respond answers 409 `argilla_binding_changed`, with no Argilla request and no response row;
+  - E: the same for an export, with no export row.
+- `tests/integration/test_argilla_real_server.py` (control-plane A2), against the real argilla-server: a duplicate username is a conflict; `GET /users` lists the user under its exact name and reads it back by id; `/me/workspaces` under the user's own key lists none, then exactly the workspace it was added to.
+
+**Follow-up.** create_queue and create_export still read the approved mapping from object storage inside their session (`resolve_approved_mapping`). That is a storage peer, not Argilla, and outside this slice.
