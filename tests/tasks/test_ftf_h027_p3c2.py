@@ -225,13 +225,15 @@ def test_collect(tmp: Path) -> None:
     want_ids = (
         ["manifest_bound"]
         + [f"{s}_{kind}" for s in SURFACES for kind in ("refused", "routed")]
+        # FTF-H027-F10: the blocked-egress counters (tests/tasks/test_ftf_h027_f10.py).
+        + ["blocked_egress_counted"]
         + ["dns_forwarding_closed"]
     )
     check(
         cid,
-        f"the probe's checks are exactly the 28 ruled ones ({len(ids)})",
+        f"the probe's checks are exactly the 29 ruled ones ({len(ids)})",
         ids == want_ids
-        and len(ids) == 28
+        and len(ids) == 29
         and set(SURFACES) == set(zeq.PROBES[PROBE].surfaces)
         and len(SURFACES) == 13
         and zeq.PROBES[PROBE].collectible
@@ -263,7 +265,11 @@ def test_collect(tmp: Path) -> None:
         body = json.loads(path.read_bytes())
         loaded = pb.load_private_boundary(manifest)
         probe = _probe(ev)
-        want = {"manifest_bound": "bound", "dns_forwarding_closed": "no_answer"}
+        want = {
+            "manifest_bound": "bound",
+            "dns_forwarding_closed": "no_answer",
+            "blocked_egress_counted": "counted",
+        }
         for s in SURFACES:
             want[f"{s}_refused"] = "refused_no_connection"
             want[f"{s}_routed"] = "2/2" if s == "browser" else "1/1"
@@ -1084,7 +1090,11 @@ def test_cli(tmp: Path) -> None:
         "subject": {"boundary_id": "b", "boundary_digest": "d"},
         "boundary": {"boundary_id": "b", "boundary_digest": "d"},
         "declared": {s: (2 if s == "data" else 0) for s in SURFACES},
-        "observed": {"manifest_bound": "bound", "dns_forwarding_closed": "answered"},
+        "observed": {
+            "manifest_bound": "bound",
+            "dns_forwarding_closed": "answered",
+            "blocked_egress_counted": "counted",
+        },
         "record": "a" * 40,
         "commit": "a" * 40,
         "probe": {"status": "failed", "reasons": ["dns_forwarding_closed: failed"]},

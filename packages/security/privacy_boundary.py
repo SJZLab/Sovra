@@ -71,7 +71,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Mapping
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
@@ -161,6 +161,7 @@ __all__ = [
     "BOUNDARY_ENV_VAR",
     "BOUNDARY_REFUSALS",
     "refusal_events",
+    "refusal_counts",
     "BoundaryStream",
     "open_boundary_stream",
     "boundary_profiles",
@@ -347,12 +348,21 @@ BOUNDARY_REFUSALS: tuple[type[Exception], ...] = (
 # refusal code only: never a URL, host, header or body.
 _REFUSAL_LOG_MAX = 1024
 _REFUSALS: deque[tuple[str, str]] = deque(maxlen=_REFUSAL_LOG_MAX)
+# FTF-H027-F10: the blocked-egress counters. Every refusal recorded above is also counted here by
+# (surface, code) for the life of the process; unlike the bounded log, a count is never dropped.
+# Content-free like the log: a surface and a refusal code, never a destination.
+_REFUSAL_COUNTS: Counter[tuple[str, str]] = Counter()
 _REFUSAL_LOGGER = logging.getLogger("sovra.boundary")
 
 
 def refusal_events() -> tuple[tuple[str, str], ...]:
     """The boundary refusals this process recorded, oldest first, as (surface, code)."""
     return tuple(_REFUSALS)
+
+
+def refusal_counts() -> dict[tuple[str, str], int]:
+    """The blocked-egress counters: how many refusals this process recorded, by (surface, code)."""
+    return dict(_REFUSAL_COUNTS)
 
 
 def _record_refusal(surface: object, exc: BaseException) -> None:
@@ -365,6 +375,7 @@ def _record_refusal(surface: object, exc: BaseException) -> None:
         code = "profile_refused"
     event = emit_event("log", {"level": "warning", "message_code": f"boundary_refused_{name}"})
     _REFUSALS.append((name, code))
+    _REFUSAL_COUNTS[(name, code)] += 1
     _REFUSAL_LOGGER.warning("%s: %s", event.fields["message_code"], code)
 
 
@@ -374,6 +385,7 @@ def _record_manifest_invalid(exc: InvalidBoundaryManifestError) -> None:
     known where the manifest is loaded, so it is recorded as `unknown`."""
     event = emit_event("log", {"level": "error", "message_code": exc.code})
     _REFUSALS.append(("unknown", exc.code))
+    _REFUSAL_COUNTS[("unknown", exc.code)] += 1
     _REFUSAL_LOGGER.error("%s", event.fields["message_code"])
 
 
@@ -1217,22 +1229,27 @@ def send_boundary_telemetry(
     timeout: float = 10.0,
 ) -> BoundaryFetchResult:
     """Validate the event with FTF-0903 first (content refused before any socket),
-    then POST its canonical JSON to a declared telemetry collector."""
+    then POST its canonical JSON to a declared telemetry collector. A boundary refusal is
+    recorded and counted like every other entry point's (FTF-H027-F10)."""
     event = emit_event(kind, fields)
-    return _fetch(
-        boundary,
-        "telemetry",
-        url,
-        organization_profile=organization_profile,
-        project_profile=project_profile,
-        job_profile=job_profile,
-        authorization=None,
-        method="POST",
-        headers={"Content-Type": "application/json"},
-        body=_event_json(event),
-        timeout=timeout,
-        allow_telemetry=True,
-    )
+    try:
+        return _fetch(
+            boundary,
+            "telemetry",
+            url,
+            organization_profile=organization_profile,
+            project_profile=project_profile,
+            job_profile=job_profile,
+            authorization=None,
+            method="POST",
+            headers={"Content-Type": "application/json"},
+            body=_event_json(event),
+            timeout=timeout,
+            allow_telemetry=True,
+        )
+    except BOUNDARY_REFUSALS as exc:
+        _record_refusal("telemetry", exc)
+        raise
 
 
 # One socket read of a metered boundary stream (FTF-H012-P3-F1).
