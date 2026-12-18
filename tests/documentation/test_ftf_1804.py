@@ -121,6 +121,8 @@ TRANSPORT_SOURCES: Mapping[str, str] = {
     "guarded_fetch_in_boundary": "packages.security.privacy_boundary",
     "guarded_stream_fetch_in_boundary": "packages.security.privacy_boundary",
     "send_boundary_telemetry": "packages.security.privacy_boundary",
+    # FTF-0006-F1: OTLP/HTTP trace export on the telemetry surface.
+    "send_boundary_spans": "packages.security.privacy_boundary",
     # FTF-H027-P3b: a reachability probe's connection, admitted and pinned by the boundary.
     "connect_in_boundary": "packages.security.privacy_boundary",
     "gateway_fetch": "packages.litellm_client.gateway_transport",
@@ -194,6 +196,7 @@ BOUNDARY_TRANSPORTS = frozenset(
         "guarded_fetch_in_boundary",
         "guarded_stream_fetch_in_boundary",
         "send_boundary_telemetry",
+        "send_boundary_spans",
         "connect_in_boundary",
     }
 )
@@ -368,6 +371,10 @@ LOCAL_MODULES: Mapping[str, str] = {
     "itsdangerous": "signs and verifies tokens; opens nothing",
     "authlib.jose": "JOSE / JWT cryptography; the OIDC calls go through urlopen_in_boundary",
     "fastapi": "the inbound API framework; this map documents outbound paths",
+    # FTF-0006-F1: spans are recorded in process; the only exporter is BoundarySpanExporter,
+    # whose transport (send_boundary_spans / guarded_fetch_in_boundary) is a call site here.
+    "opentelemetry": "the OpenTelemetry API and SDK (tracer, span processor, sampler); no "
+    "exporter of the SDK's own is used, so it opens nothing",
     "safetensors": "reads and writes tensor files; opens nothing",
     "torch": "tensors on the local device; the network paths it has that this code could "
     "reach (`torch.hub`, `torch.distributed`, `torch.utils.model_zoo`) are network libraries",
@@ -397,6 +404,9 @@ RUNTIME_LIBRARIES: Mapping[str, str] = {
     "inspect_ai": "the evaluation runtime; its own calls are governed by the Inspect runtime "
     "guard (C-EVAL-01)",
     "uvicorn": "the inbound ASGI server; this map documents outbound paths",
+    # FTF-0006-F1.
+    "prometheus_client": "the metrics registry and its loopback-only inbound listener "
+    "(start_http_server on SOVRA_METRICS_BIND, refused off loopback); it makes no outbound call",
 }
 # Libraries judged by a closed list instead of name by name: only these names open a
 # connection, so everything else they export is not a network use.

@@ -313,7 +313,7 @@ def _run(migration_url: str, app_password: str) -> None:
         allow_origins=[f"http://127.0.0.1:{web_port}"],
         allow_credentials=True,
         allow_methods=["GET", "POST"],
-        allow_headers=["Content-Type", "Idempotency-Key"],
+        allow_headers=["Content-Type", "Idempotency-Key", "traceparent"],
     )
     resolver = SessionPrincipalResolver(
         signing_key=KEY, max_age_seconds=3600, revocations=SessionRevocationStore()

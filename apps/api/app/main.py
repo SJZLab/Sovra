@@ -147,6 +147,11 @@ from app.auth.tenant_isolation_query_guards import install_tenant_pool_reset_gua
 from app.budget.budget_policy_routes import build_budget_policy_router
 from app.component_bindings.component_binding_routes import build_component_binding_router
 from app.config.configuration_system import Settings
+from app.config.observability_telemetry import (
+    ObservabilityMiddleware,
+    app_routes,
+    configure_observability,
+)
 from app.costs.cost_profile_routes import build_cost_profile_router
 from app.datasets.dataset_mapping_routes import build_dataset_mapping_router
 from app.datasets.dataset_quality_routes import build_dataset_quality_router
@@ -237,6 +242,9 @@ def create_app() -> FastAPI:
     # FTF-R008-P2c-U: and the upload store browsers are handed presigned URLs for must be declared
     # on `data` (the surface the API's own calls to it use), or the API does not start.
     require_upload_endpoint_in_boundary(os.environ.get("SOVRA_UPLOAD_S3_ENDPOINT"), boundary)
+    # FTF-0006-F1: traces and metrics. An OTLP endpoint outside the enforced boundary's
+    # `telemetry` surface, or a metrics listener off loopback, stops the start (typed).
+    observability = configure_observability(boundary)
     app_settings = Settings.from_env()
 
     # See module docstring: resolving `*_secret_ref` to a real value is a
@@ -251,7 +259,9 @@ def create_app() -> FastAPI:
     install_tenant_pool_reset_guard(engine)
     session_factory = sessionmaker(bind=engine)
 
-    app = FastAPI(title="Sovra Factory API")
+    app = FastAPI(
+        title="Sovra Factory API", lifespan=observability.lifespan(lambda: app_routes(app))
+    )
     # FTF-LOOP-2-T: a lock wait past the bound, or no free pooled connection, is 503
     # database_busy with Retry-After -- never an untyped 500 or a hang.
     install_database_busy_handler(app)
@@ -265,8 +275,12 @@ def create_app() -> FastAPI:
         allow_origins=[settings.allowed_origin],
         allow_credentials=True,
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
-        allow_headers=["Content-Type", "Idempotency-Key", "X-CSRF-Token"],
+        # FTF-0006-F1: the web app's `traceparent` (correlation only; see observability_telemetry).
+        allow_headers=["Content-Type", "Idempotency-Key", "X-CSRF-Token", "traceparent"],
     )
+    # Outermost, so every answer is observed, a CORS preflight included.
+    app.add_middleware(ObservabilityMiddleware, observability=observability)
+    app.state.observability = observability
     revocations = SessionRevocationStore()
     # FTF-0103A: the one real resolver + role lookup every router receives.
     principal_resolver = SessionPrincipalResolver(

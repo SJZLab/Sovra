@@ -37,7 +37,10 @@ taken from the caller.
 * The `telemetry` surface accepts no raw body. `send_boundary_telemetry`
   builds the event with FTF-0903 `emit_event` first, so content is refused
   before any socket opens. A worker cannot post an arbitrary payload to the
-  permitted collector through this module (§12).
+  permitted collector through this module (§12). `send_boundary_spans`
+  (FTF-0006-F1) is the OTLP/HTTP trace export on the same surface: its body is
+  written by `otlp_spans.encode_spans` from spans each checked as an FTF-0903
+  `span` event, never from a caller's bytes.
 
 Errors carry a stable `code`, and their messages are constant: they never
 echo a host, URL, path or body (§65.4).
@@ -72,7 +75,7 @@ import time
 import urllib.error
 import urllib.request
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from http.client import (
@@ -93,6 +96,7 @@ from app.services.project_security_profile import (
     resolve_effective_security_profile,
 )
 from packages.security.content_free_telemetry import ContentRef, TelemetryEvent, emit_event
+from packages.security.otlp_spans import ExportSpan, encode_spans
 from packages.security.outbound_guard import (
     FETCH_BODY,
     HEADER_DEADLINE_S,
@@ -158,6 +162,7 @@ __all__ = [
     "endpoint_connection_policy",
     "boundary_fetch",
     "send_boundary_telemetry",
+    "send_boundary_spans",
     "BOUNDARY_ENV_VAR",
     "BOUNDARY_REFUSALS",
     "refusal_events",
@@ -1254,6 +1259,41 @@ def send_boundary_telemetry(
         timeout=timeout,
         allow_telemetry=True,
     )
+
+
+def send_boundary_spans(
+    boundary: PrivateBoundary,
+    url: str,
+    service: str,
+    spans: Sequence[ExportSpan],
+    *,
+    organization_profile: str,
+    project_profile: str,
+    job_profile: str | None = None,
+    timeout: float = 10.0,
+) -> BoundaryFetchResult:
+    """FTF-0006-F1: POST one OTLP/HTTP trace export to a declared telemetry collector. The body
+    is built by `encode_spans` (each span checked as an FTF-0903 `span` event, content refused
+    before any socket); an undeclared `url` is refused like every other boundary effect."""
+    try:
+        body = encode_spans(service, spans)
+        return _fetch(
+            boundary,
+            "telemetry",
+            url,
+            organization_profile=organization_profile,
+            project_profile=project_profile,
+            job_profile=job_profile,
+            authorization=None,
+            method="POST",
+            headers={"Content-Type": "application/x-protobuf"},
+            body=body,
+            timeout=timeout,
+            allow_telemetry=True,
+        )
+    except BOUNDARY_REFUSALS as exc:
+        _record_refusal("telemetry", exc)
+        raise
 
 
 # One socket read of a metered boundary stream (FTF-H012-P3-F1).

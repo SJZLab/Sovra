@@ -247,7 +247,7 @@ beforeAll(async () => {
     const origin = req.headers.origin ?? "*";
     res.setHeader("Access-Control-Allow-Origin", origin);
     res.setHeader("Access-Control-Allow-Credentials", "true");
-    res.setHeader("Access-Control-Allow-Headers", "content-type, idempotency-key");
+    res.setHeader("Access-Control-Allow-Headers", "content-type, idempotency-key, traceparent");
     res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, OPTIONS");
     res.setHeader("Vary", "Origin");
     if (req.method === "OPTIONS") {
