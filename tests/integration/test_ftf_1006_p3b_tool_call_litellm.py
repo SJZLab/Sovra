@@ -791,7 +791,7 @@ def main() -> None:  # noqa: PLR0915 -- one proof, in order
             # product's own revocations wait for that transaction -- they cannot land between the
             # gate's re-read and the commit -- and go through once it ends
             from sqlalchemy.exc import OperationalError
-            from workers.deploy.staging_deployment_binding import lock_gate_rows
+            from workers.deploy.staging_gate import lock_gate_rows
 
             from app.db.tenant_context import TenantContext, tenant_scoped_session_for
 
@@ -894,6 +894,25 @@ def main() -> None:  # noqa: PLR0915 -- one proof, in order
                 and answer.get("code") == "gateway_unavailable"
                 and stagings()[-1][1:3] == ("blocked", "gateway_unavailable"),
             )
+            # a 200 that carries no completion (an empty `choices`, relayed by the proxy as 200
+            # with this entry's headers): never a passed smoke (pre-review r1)
+            harness.call(
+                proxy, "POST", "/model/new", proxy.master_key,
+                {"model_name": "acme/empty", "model_info": {"id": "empty-1"},
+                 "litellm_params": {"model": f"openai/{p2b.BASE}",
+                                    "api_base": f"http://127.0.0.1:{_empty_backend()}/v1", "api_key": "x"}},
+            )  # fmt: skip
+            empty = sd.gateway_chat(chat_http, proxy.base_url, "empty-1", admin_key, "probe")
+            code, answer = stage(staged_binding, gateway_chat=chat_to("empty-1"))
+            check(
+                f"stage: a 200 without a completion ({empty.status}, completed {empty.completed}) is FAILED smoke_no_completion ({code}, {answer})",
+                empty.status == 200
+                and empty.completed is False
+                and code == 3
+                and answer.get("code") == "smoke_no_completion"
+                and stagings()[-1][1:3] == ("failed", "smoke_no_completion"),
+            )
+            harness.call(proxy, "POST", "/model/delete", proxy.master_key, {"id": "empty-1"})
             harness.call(proxy, "POST", "/model/delete", proxy.master_key, {"id": "foreign-1"})
             harness.call(proxy, "POST", "/model/delete", proxy.master_key, {"id": "dead-1"})
             check(
@@ -1586,6 +1605,32 @@ def _correct_backend() -> int:
                     "usage": {"prompt_tokens": 9, "completion_tokens": 5, "total_tokens": 14},
                 }
             ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return int(server.server_address[1])
+
+
+def _empty_backend() -> int:
+    """An OpenAI-shaped backend that answers every chat call 200 with an empty `choices`."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            raw = json.dumps(
+                {"id": "x", "object": "chat.completion", "created": 1, "model": "m", "choices": [],
+                 "usage": {"prompt_tokens": 1, "completion_tokens": 0, "total_tokens": 1}}
+            ).encode()  # fmt: skip
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(raw)))

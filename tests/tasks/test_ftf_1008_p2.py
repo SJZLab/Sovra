@@ -15,7 +15,8 @@ tests/integration/test_ftf_1006_p3b_tool_call_litellm.py).
      gateway's record of that id; the answering entry, backend and fallbacks read from the
      gateway's own headers; `answered_by_deployment` requires every clause.
   C  `evidence_sha256` binds every field.
-  D  `qualify_staging`: the staging FOR UPDATE, the deployment and binding FOR SHARE; any drift
+  D  `qualify_staging`: the staging FOR UPDATE, the deployment FOR SHARE, the binding re-read
+     without a row lock (FTF-1006-P3a-F2 keeps that table's only lock on registration); any drift
      or a gate refusal is `failed` with its reason (the gate never runs on drift); a passed gate
      is `qualified` with the evidence; an unknown id is not_found, a staging no longer `staging`
      state_changed.
@@ -50,6 +51,7 @@ sys.path[:0] = [str(ROOT), str(ROOT / "apps" / "api")]
 from packages.security.outbound_guard import OutboundGuardError, OutboundPolicyError  # noqa: E402
 from workers.deploy import staging_deployment as sd  # noqa: E402
 from workers.deploy import staging_deployment_binding as sdb_module  # noqa: E402
+from workers.deploy import staging_gate as gate_module  # noqa: E402
 
 from app.db.tenant_context import TenantContext  # noqa: E402
 from app.serving import deployment_staging_store as staging_store  # noqa: E402
@@ -62,6 +64,7 @@ CRITERION = "FTF-1008-P2"
 FAILURES: list[str] = []
 ds: Any = staging_store
 sdb: Any = sdb_module
+gm: Any = gate_module
 ORG = uuid.uuid4()
 CTX = TenantContext(organization_id=ORG)
 ACTOR = ServingDeploymentActor(actor_type="worker", actor_id="staging", request_id="r-1008")
@@ -80,7 +83,23 @@ _spec = importlib.util.spec_from_file_location(
 assert _spec is not None and _spec.loader is not None
 p1: Any = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(p1)
-Result, Session, doubles, render = p1.Result, p1.Session, p1.doubles, p1.render
+Result, Session, render = p1.Result, p1.Session, p1.render
+from app.serving import deployment_staging_locks as locks_module  # noqa: E402
+
+locks: Any = locks_module
+
+
+@contextlib.contextmanager
+def doubles(results: list[Any]) -> Iterator[tuple[list[tuple[Any, Any]], list[dict[str, Any]]]]:
+    """P1's statement doubles, also standing in for the lock module's statement runner (the
+    store's locked reads run there), so every statement lands in one ordered record."""
+    with p1.doubles(results) as recorded:
+        saved = locks.execute_tenant_scoped
+        locks.execute_tenant_scoped = lambda *args: ds.execute_tenant_scoped(*args)
+        try:
+            yield recorded
+        finally:
+            locks.execute_tenant_scoped = saved
 
 
 def check(description: str, condition: object) -> None:
@@ -168,7 +187,7 @@ class FakeStore:
 def good_answer(**over: Any) -> sd.SmokeAnswer:
     fields: dict[str, Any] = {
         "status": 200, "answered_id": MODEL_ID, "answered_api_base": API_BASE, "fallbacks": "0",
-        "routed_model": f"openai/{SERVED}", "routed_api_base": API_BASE,
+        "routed_model": f"openai/{SERVED}", "routed_api_base": API_BASE, "completed": True,
     }  # fmt: skip
     fields.update(over)
     return sd.SmokeAnswer(**fields)
@@ -410,6 +429,20 @@ def part_a_stage() -> None:
             "smoke_refused",
         ),
         ("a 499", {}, {"answer": sd.SmokeAnswer(499)}, "failed", "smoke_refused"),
+        (
+            "a 200 without a completion (pre-review r1: failed smoke qualifies)",
+            {},
+            {"answer": good_answer(completed=False)},
+            "failed",
+            "smoke_no_completion",
+        ),
+        (
+            "a completion flag that is truthy but not True",
+            {},
+            {"answer": good_answer(completed=1)},
+            "failed",
+            "smoke_no_completion",
+        ),
         ("a 201", {}, {"answer": sd.SmokeAnswer(201)}, "failed", "smoke_refused"),
         (
             "an answer from another gateway entry (fault: smoke from another gateway model accepted)",
@@ -690,6 +723,21 @@ def info(entry: Any) -> bytes:
     return json.dumps({"data": [entry]}).encode()
 
 
+COMPLETION = json.dumps(
+    {"choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}}]}
+).encode()
+
+
+def completion_of_size(size: int) -> bytes:
+    """A completion whose JSON is exactly `size` bytes."""
+    empty = len(json.dumps({"choices": [{"message": {"role": "assistant", "content": ""}}]}))
+    body = json.dumps(
+        {"choices": [{"message": {"role": "assistant", "content": "o" * (size - empty)}}]}
+    ).encode()
+    assert len(body) == size
+    return body
+
+
 ROUTE_URL = f"https://gw.example/model/info?litellm_model_id={MODEL_ID}"
 ENTRY = {
     "model_info": {"id": MODEL_ID},
@@ -698,7 +746,7 @@ ENTRY = {
 
 
 def part_b_gateway_chat() -> None:
-    http, calls = recorder((200, HEADERS, b'{"model": "x"}'), (200, {}, info(ENTRY)))
+    http, calls = recorder((200, HEADERS, COMPLETION), (200, {}, info(ENTRY)))
     answer = sd.gateway_chat(http, "https://gw.example/", MODEL_ID, "k", "nonce-9")
     body = json.loads(calls[0]["body"])
     check(
@@ -726,7 +774,7 @@ def part_b_gateway_chat() -> None:
         f"B: the answer reads the answering entry, backend and fallbacks from the gateway's headers (any case) and the entry's route ({answer})",
         answer == good_answer() and sd.answered_by_deployment(answer, MODEL_ID, SERVED, API_BASE),
     )
-    http, calls = recorder((200, HEADERS, b"{}"), (200, {}, info(ENTRY)))
+    http, calls = recorder((200, HEADERS, COMPLETION), (200, {}, info(ENTRY)))
     sd.gateway_chat(http, "https://gw.example", "sovra id/1", "k", "n")
     check(
         "B: the record read url-encodes the id",
@@ -746,56 +794,92 @@ def part_b_gateway_chat() -> None:
         ),
         (
             "an answer of exactly the bound is read",
-            [(200, HEADERS, b"x" * (64 * 1024)), (200, {}, info(ENTRY))],
+            [(200, HEADERS, completion_of_size(64 * 1024)), (200, {}, info(ENTRY))],
             good_answer(),
         ),
         (
             "a record read that fails answers its status",
-            [(200, HEADERS, b"{}"), (502, {}, b"")],
+            [(200, HEADERS, COMPLETION), (502, {}, b"")],
             sd.SmokeAnswer(502),
         ),
         (
             "a record that is not JSON keeps only the headers",
-            [(200, HEADERS, b"{}"), (200, {}, b"<html>")],
+            [(200, HEADERS, COMPLETION), (200, {}, b"<html>")],
             good_answer(routed_model=None, routed_api_base=None),
         ),
         (
             "a record of two entries keeps only the headers",
-            [(200, HEADERS, b"{}"), (200, {}, json.dumps({"data": [ENTRY, ENTRY]}).encode())],
+            [(200, HEADERS, COMPLETION), (200, {}, json.dumps({"data": [ENTRY, ENTRY]}).encode())],
             good_answer(routed_model=None, routed_api_base=None),
         ),
         (
             "a record of another id keeps only the headers",
-            [(200, HEADERS, b"{}"), (200, {}, info({**ENTRY, "model_info": {"id": "other"}}))],
+            [(200, HEADERS, COMPLETION), (200, {}, info({**ENTRY, "model_info": {"id": "other"}}))],
             good_answer(routed_model=None, routed_api_base=None),
         ),
         (
             "a record without params keeps only the headers",
-            [(200, HEADERS, b"{}"), (200, {}, info({"model_info": {"id": MODEL_ID}}))],
+            [(200, HEADERS, COMPLETION), (200, {}, info({"model_info": {"id": MODEL_ID}}))],
             good_answer(routed_model=None, routed_api_base=None),
         ),
         (
             "a record whose route is not text is no route",
             [
-                (200, HEADERS, b"{}"),
+                (200, HEADERS, COMPLETION),
                 (200, {}, info({**ENTRY, "litellm_params": {"model": 7, "api_base": ["x"]}})),
             ],
             good_answer(routed_model=None, routed_api_base=None),
         ),
         (
             "duplicated headers name nobody",
-            [(200, {**HEADERS, "X-LITELLM-MODEL-ID": MODEL_ID}, b"{}"), (200, {}, info(ENTRY))],
+            [
+                (200, {**HEADERS, "X-LITELLM-MODEL-ID": MODEL_ID}, COMPLETION),
+                (200, {}, info(ENTRY)),
+            ],
             good_answer(answered_id=None),
         ),
         (
             "missing headers name nobody",
-            [(200, {}, b"{}"), (200, {}, info(ENTRY))],
+            [(200, {}, COMPLETION), (200, {}, info(ENTRY))],
             good_answer(answered_id=None, answered_api_base=None, fallbacks=None),
         ),
     ):
         http, calls = recorder(*answers)
         got = sd.gateway_chat(http, "https://gw.example", MODEL_ID, "k", "n")
         check(f"B: {label} ({got})", got == expected and len(calls) == len(answers))
+    for label, body in (
+        ("an answer with no choices", json.dumps({"choices": []}).encode()),
+        (
+            "an answer without choices",
+            json.dumps({"id": "x", "object": "chat.completion"}).encode(),
+        ),
+        (
+            "choices that are not a list",
+            json.dumps({"choices": {"message": {"role": "assistant"}}}).encode(),
+        ),
+        (
+            "a choice without a message",
+            json.dumps({"choices": [{"index": 0, "finish_reason": "stop"}]}).encode(),
+        ),
+        ("a choice that is not an object", json.dumps({"choices": ["ok"]}).encode()),
+        ("a message that is not an object", json.dumps({"choices": [{"message": "ok"}]}).encode()),
+        (
+            "a message from another role",
+            json.dumps({"choices": [{"message": {"role": "user", "content": "ok"}}]}).encode(),
+        ),
+        (
+            "a role that only resembles assistant",
+            json.dumps(
+                {"choices": [{"message": {"role": "Assistant ", "content": "ok"}}]}
+            ).encode(),
+        ),
+        ("an answer that is not JSON", b"ok"),
+        ("an answer that is a JSON list", b"[]"),
+        ("an answer that is not UTF-8", b"\xff\xfe"),
+    ):
+        http, _ = recorder((200, HEADERS, body), (200, {}, info(ENTRY)))
+        got = sd.gateway_chat(http, "https://gw.example", MODEL_ID, "k", "n")
+        check(f"B: {label} is no completion ({got.completed})", got == good_answer(completed=False))
     for field in ("answered_id", "answered_api_base", "routed_model", "routed_api_base"):
         value = getattr(good_answer(), field)
         for variant in (value.lower(), value.upper(), f" {value}", f"{value} "):
@@ -931,10 +1015,10 @@ def part_d_qualify() -> None:
         and [a["action"] for a in audits] == ["deployment_staging.qualified"],
     )
     check(
-        "D: the staging is locked FOR UPDATE, the deployment and the binding FOR SHARE, all in this organization",
+        "D: the staging is locked FOR UPDATE, the deployment FOR SHARE, the binding re-read without a lock, all in this organization",
         sql[0].rstrip().endswith("FOR UPDATE")
         and sql[1].rstrip().endswith("FOR SHARE")
-        and sql[2].rstrip().endswith("FOR SHARE")
+        and " FOR " not in sql[2]
         and f"serving_deployments.id = '{d.id}'" in sql[1]
         and f"gateway_alias_bindings.id = '{b.id}'" in sql[2]
         and all(o == ORG for o, _ in ran)
@@ -1066,7 +1150,7 @@ def part_d_qualify() -> None:
 
 def part_e_binding() -> None:
     called: list[str] = []
-    saved = (sdb.approve_for_serving, sdb.approve_adapter_for_serving)
+    saved = (gm.approve_for_serving, gm.approve_adapter_for_serving)
 
     def weights(code: str | None) -> Any:
         def approve(session: Any, context: Any, project_id: Any, version_id: Any) -> None:
@@ -1119,9 +1203,9 @@ def part_e_binding() -> None:
             ),
         ):
             called.clear()
-            sdb.approve_for_serving, sdb.approve_adapter_for_serving = weights(w), adapter(a)
+            gm.approve_for_serving, gm.approve_adapter_for_serving = weights(w), adapter(a)
             try:
-                sdb.serving_gate(None, CTX, uuid.uuid4(), uuid.uuid4(), (Path("/r"),))
+                gm.serving_gate(None, CTX, uuid.uuid4(), uuid.uuid4(), (Path("/r"),))
                 got = None
             except ServingDeploymentError as exc:
                 got = exc.code
@@ -1136,9 +1220,9 @@ def part_e_binding() -> None:
             called.append("weights")
             raise resembling
 
-        sdb.approve_for_serving = weights_resembling
+        gm.approve_for_serving = weights_resembling
         try:
-            sdb.serving_gate(None, CTX, uuid.uuid4(), uuid.uuid4(), ())
+            gm.serving_gate(None, CTX, uuid.uuid4(), uuid.uuid4(), ())
             raised: ServingDeploymentError | None = None
         except ServingDeploymentError as exc:
             raised = exc
@@ -1147,7 +1231,7 @@ def part_e_binding() -> None:
             raised is resembling and called == ["weights"],
         )
     finally:
-        sdb.approve_for_serving, sdb.approve_adapter_for_serving = saved
+        gm.approve_for_serving, gm.approve_adapter_for_serving = saved
 
     ran: list[tuple[Any, Any]] = []
     queue: list[Any] = []
@@ -1166,12 +1250,12 @@ def part_e_binding() -> None:
         ran.append((organization_id, statement))
         return Rows(queue.pop(0) if queue else None)
 
-    saved_execute = sdb.execute_tenant_scoped
-    sdb.execute_tenant_scoped = execute
+    saved_execute = gm.execute_tenant_scoped
+    gm.execute_tenant_scoped = execute
     project, version, artifact = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
     try:
         queue[:] = [artifact]
-        sdb.lock_gate_rows(None, CTX, project, version)
+        gm.lock_gate_rows(None, CTX, project, version)
         sql = [render(st) for _o, st in ran]
         check(
             "E: lock_gate_rows reads the version's artifact id in this organization and project, then locks the artifact and the active role rows FOR SHARE",
@@ -1190,7 +1274,7 @@ def part_e_binding() -> None:
         )
         ran.clear()
         queue[:] = [None]
-        sdb.lock_gate_rows(None, CTX, project, version)
+        gm.lock_gate_rows(None, CTX, project, version)
         sql = [render(st) for _o, st in ran]
         check(
             "E: a version without an artifact locks only its role rows (the gate then refuses it)",
@@ -1199,7 +1283,7 @@ def part_e_binding() -> None:
             and sql[1].rstrip().endswith("FOR SHARE"),
         )
     finally:
-        sdb.execute_tenant_scoped = saved_execute
+        gm.execute_tenant_scoped = saved_execute
 
     # SqlStagingStore over a fake tenant session
     sessions: list[Any] = []
@@ -1686,7 +1770,7 @@ def part_f_cli() -> None:
         method: str, url: str, *, headers: dict[str, str], body: bytes | None = None
     ) -> Any:
         wired.append(("smoke", method, url, headers.get("Authorization")))
-        return (200, HEADERS, b"{}") if method == "POST" else (200, {}, info(ENTRY))
+        return (200, HEADERS, COMPLETION) if method == "POST" else (200, {}, info(ENTRY))
 
     class Probe:
         def __init__(self, *, http: Any) -> None:

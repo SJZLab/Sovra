@@ -28,8 +28,10 @@ Order of `stage_candidate`, each refusal typed:
    record of that entry (read again) still routes to the recorded version. When the version
    serves tool calls, `check_gateway`'s tool-call round trip must pass on the same gateway model
    id. A gateway that cannot be reached or answers 5xx leaves the staging `blocked`
-   (`gateway_unavailable`, Law 17); a refused call (`smoke_refused`), an answer from another
-   entry, backend or model (`smoke_wrong_model`) or a failed tool round trip leaves it `failed`;
+   (`gateway_unavailable`, Law 17); a refused call (`smoke_refused`), an answer that is no
+   completion (no choice carrying an assistant message: `smoke_no_completion`), an answer from
+   another entry, backend or model (`smoke_wrong_model`) or a failed tool round trip leaves it
+   `failed`;
 6. the evidence's SHA-256 binds (deployment, serving config SHA-256, gateway model id, alias, the
    run's nonce, the answering model, the tool verdict);
 7. `qualified` is committed in ONE transaction that locks the staging (FOR UPDATE), the
@@ -161,6 +163,20 @@ class SmokeAnswer:
     fallbacks: str | None = None
     routed_model: str | None = None
     routed_api_base: str | None = None
+    completed: bool = False  # the answer carries a completion: a choice with an assistant message
+
+
+def _completed(raw: bytes) -> bool:
+    """The chat answer is a completion: a JSON object whose `choices` is a non-empty list whose
+    first entry carries a `message` from the `assistant` (an answer without one is no smoke)."""
+    try:
+        document = json.loads(raw)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return False
+    choices = document.get("choices") if isinstance(document, dict) else None
+    first = choices[0] if isinstance(choices, list) and choices else None
+    message = first.get("message") if isinstance(first, dict) else None
+    return isinstance(message, dict) and message.get("role") == "assistant"
 
 
 def _lowered(headers: Mapping[str, str]) -> dict[str, list[str]]:
@@ -221,6 +237,7 @@ def gateway_chat(
         answered.fallbacks,
         route.routed_model,
         route.routed_api_base,
+        _completed(raw),
     )
 
 
@@ -367,6 +384,9 @@ def stage_candidate(
     if answer.status != 200:
         del management_key
         return ended("failed", "smoke_refused")
+    if answer.completed is not True:
+        del management_key
+        return ended("failed", "smoke_no_completion")
     if not answered_by_deployment(answer, model_id, served, api_base):
         del management_key
         return ended("failed", "smoke_wrong_model")
