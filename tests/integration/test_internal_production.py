@@ -2032,7 +2032,7 @@ RENDER_REFUSALS: list[tuple[str, list[str], str]] = [
     (
         "the provided network 169.254.0.0/16 (link-local, cloud metadata)",
         ["--set", "provided.network=169.254.0.0/16"],
-        "must not overlap 169.254.0.0/16",
+        "must not overlap 169.254.0.0/16 (link-local, cloud metadata): declare a narrower range that excludes 169.254.0.0/16",
     ),
     (
         "the upload store network 169.254.169.254/32 (the metadata address itself)",
@@ -2052,7 +2052,7 @@ RENDER_REFUSALS: list[tuple[str, list[str], str]] = [
     (
         "the provided network 100.64.0.0/10 (it contains 100.100.100.200)",
         ["--set", "provided.network=100.64.0.0/10"],
-        "must not overlap 100.100.100.200",
+        "must not overlap 100.100.100.200 (cloud metadata): declare a narrower range that excludes 100.100.100.200",
     ),
     # FTF-H027-P3c-2 (E2): the declared browser origin is the public web origin, or no render.
     (
@@ -2226,6 +2226,17 @@ RENDER_REFUSALS: list[tuple[str, list[str], str]] = [
         "a Temporal admin-tools image by tag",
         ["--set", "images.temporalAdminTools=temporalio/admin-tools:1.24.2"],
         "images.temporalAdminTools must be pinned by digest",
+    ),
+]
+
+
+# FTF-H027-F7: the metadata rule refuses only what contains a metadata address. A CGNAT range beside
+# 100.100.100.200 still renders, and its egress ipBlock is the declared range.
+RENDER_ACCEPTS: list[tuple[str, list[str], str]] = [
+    (
+        "the provided network 100.64.0.0/11 (CGNAT, excludes 100.100.100.200)",
+        ["--set", "provided.network=100.64.0.0/11"],
+        "cidr: 100.64.0.0/11",
     ),
 ]
 
@@ -3987,6 +3998,15 @@ def run_static() -> int:
             else f"FAIL R12 render not refused as expected: {label} (rc={rc}) {err.strip()[-300:]}"
         )
         missed += 0 if refused else 1
+    for label, extra, rendered in RENDER_ACCEPTS:
+        out = run(render_cmd(extra, "render-check", VALUES_PROVIDED))
+        accepted = out.returncode == 0 and rendered in out.stdout
+        print(
+            f"ok   R12 render accepted: {label}"
+            if accepted
+            else f"FAIL R12 render not accepted: {label} (rc={out.returncode}) {out.stderr.strip()[-300:]}"
+        )
+        missed += 0 if accepted else 1
     # R10
     blockers = strict_privacy(docs)
     print(

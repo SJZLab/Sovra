@@ -185,12 +185,12 @@ them contains it. Two CIDRs overlap when their addresses agree on the shorter pr
 {{- $o := splitList "." (index $parts 0) -}}
 {{- $ip := add (mul (atoi (index $o 0)) 16777216) (mul (atoi (index $o 1)) 65536) (mul (atoi (index $o 2)) 256) (atoi (index $o 3)) -}}
 {{- $p := atoi (index $parts 1) -}}
-{{- range $meta := list (list 2851995648 16 "169.254.0.0/16 (link-local, cloud metadata)") (list 1684301000 32 "100.100.100.200 (cloud metadata)") -}}
+{{- range $meta := list (list 2851995648 16 "169.254.0.0/16 (link-local, cloud metadata)" "169.254.0.0/16") (list 1684301000 32 "100.100.100.200 (cloud metadata)" "100.100.100.200") -}}
 {{- $m := min $p (index $meta 1) -}}
 {{- $unit := 1 -}}
 {{- range until (int (sub 32 $m)) }}{{ $unit = mul $unit 2 }}{{ end -}}
 {{- if eq (div $ip $unit) (div (index $meta 0) $unit) -}}
-{{- fail (printf "%s must not overlap %s: the default-deny keeps cloud metadata unreachable only while no admitted network contains it" $.what (index $meta 2)) -}}
+{{- fail (printf "%s must not overlap %s: declare a narrower range that excludes %s (the default-deny keeps cloud metadata unreachable only while no admitted network contains it)" $.what (index $meta 2) (index $meta 3)) -}}
 {{- end -}}
 {{- end -}}
 {{- $c -}}
