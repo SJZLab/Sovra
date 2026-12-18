@@ -996,6 +996,25 @@ def main() -> None:  # noqa: PLR0915 -- one proof, in order
             )
             harness.call(proxy, "POST", "/model/delete", proxy.master_key, {"id": "empty-1"})
             harness.call(proxy, "POST", "/model/delete", proxy.master_key, {"id": "foreign-1"})
+
+            # FTF-1008-P2-F2 (R1): the gateway answers the smoke but 5xx on the tool-call round
+            # trip (that round trip addressed to the unreachable entry): an outage, blocked --
+            # never a tool-call verdict
+            def probe_on(entry: str) -> Any:
+                def probe(base_url: str, model: str, key: str) -> Any:
+                    return sd.probe_gateway(ToolCallCompatibility, real_http, base_url, entry, key)
+
+                return probe
+
+            code, answer = stage(staged_binding, gateway_probe=probe_on("dead-1"))
+            check(
+                f"stage: a gateway that answers 5xx only on the tool-call round trip leaves the staging BLOCKED gateway_unavailable ({code}, {answer})",
+                code == 3
+                and answer.get("status") == "BLOCKED"
+                and answer.get("code") == "gateway_unavailable"
+                and answer.get("cause") == "tool_call_request_failed"
+                and stagings()[-1][1:3] == ("blocked", "gateway_unavailable"),
+            )
             harness.call(proxy, "POST", "/model/delete", proxy.master_key, {"id": "dead-1"})
             check(
                 "stage: the later stagings wrote no role, tag or gateway model either",
@@ -1007,6 +1026,88 @@ def main() -> None:  # noqa: PLR0915 -- one proof, in order
                 code == 0
                 and [b.get("status") for b in answer.get("bindings", [])] == ["UNREGISTERED"]
                 and gone(staged_model),
+            )
+
+            # FTF-1008-P2-F2 (R3): the binding unregistered while a stage runs. After the smoke
+            # and before the commit, the commit's re-read refuses it (failed). Inside the commit,
+            # after that re-read (the binding row is never locked: FTF-1006-P3a-F2), it
+            # qualifies by design, and staging_still_valid then answers binding_not_registered
+            from workers.deploy import staging_deployment_binding as staging_binding_module
+
+            staging_binding: Any = staging_binding_module
+
+            from app.db.tenant_context import TenantContext as StagingContext
+            from app.db.tenant_context import tenant_scoped_session_for as staging_session
+            from app.serving import deployment_staging_store as staging_store
+
+            def unregister_all() -> list[Any]:
+                code, answer = gateway(["unregister", "--deployment-id", str(row[0])])
+                return [b.get("status") for b in answer.get("bindings", [])]
+
+            code, answer = register(row[0], f"{sd.STAGING_NAMESPACE}tools-r3a")
+            r3a = answer.get("binding_id", "")
+            unregistered: list[Any] = []
+
+            def probe_then_unregister(base_url: str, model: str, key: str) -> Any:
+                report = sd.probe_gateway(ToolCallCompatibility, real_http, base_url, model, key)
+                unregistered.extend(unregister_all())
+                return report
+
+            code, answer = stage(r3a, gateway_probe=probe_then_unregister)
+            check(
+                f"stage: a binding unregistered after the smoke, before the commit, is caught by the commit's re-read: FAILED binding_not_registered ({unregistered}, {code}, {answer})",
+                unregistered == ["UNREGISTERED"]
+                and code == 3
+                and answer.get("code") == "binding_not_registered"
+                and stagings()[-1][1:4] == ("failed", "binding_not_registered", None),
+            )
+            code, answer = register(row[0], f"{sd.STAGING_NAMESPACE}tools-r3b")
+            r3b = answer.get("binding_id", "")
+            real_gate = staging_binding.serving_gate
+            in_window: list[Any] = []
+
+            gate_calls: list[int] = []
+
+            def gate_after_unregister(*args: Any) -> None:
+                # the gate runs twice: before anything is written, then inside qualify_staging,
+                # where the binding was just re-read and found registered. There the product's
+                # own unregister lands, before the commit
+                gate_calls.append(1)
+                if len(gate_calls) == 2:
+                    in_window.extend(unregister_all())
+                real_gate(*args)
+
+            staging_binding.serving_gate = gate_after_unregister
+            try:
+                code, answer = stage(r3b)
+            finally:
+                staging_binding.serving_gate = real_gate
+            window_staging = answer.get("staging_id")
+            window_answer = (code, answer)
+            still: Any = None
+            if window_staging:
+                context1 = StagingContext(organization_id=org1)
+                with staging_session(
+                    sessionmaker(bind=create_engine(app_url)), context1
+                ) as session:
+                    still = staging_store.staging_still_valid(
+                        session, context1, uuid.UUID(str(window_staging))
+                    )
+            check(
+                f"stage: a binding unregistered inside the commit, after its re-read, QUALIFIES by design ({in_window}, {window_answer})",
+                in_window == ["UNREGISTERED"]
+                and len(gate_calls) == 2
+                and window_answer[0] == 0
+                and window_answer[1].get("status") == "QUALIFIED",
+            )
+            check(
+                f"stage: staging_still_valid then answers (False, binding_not_registered) ({still})",
+                still == (False, "binding_not_registered"),
+            )
+            code, answer = gateway(["unstage", "--staging-id", str(window_staging)])
+            check(
+                f"unstage: that staging is withdrawn ({code}, {answer})",
+                code == 0 and answer.get("status") == "WITHDRAWN",
             )
 
             # 4. negative acceptance, live: the engine's tool behaviour changes after readiness

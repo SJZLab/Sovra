@@ -28,7 +28,9 @@ Order of `stage_candidate`, each refusal typed:
    gateway entry answered, from the deployment's serving address, with no fallback, and its
    record of that entry (read again) still routes to the recorded version. When the version
    serves tool calls, `check_gateway`'s tool-call round trip must pass on the same gateway model
-   id. A gateway that cannot be reached or answers 5xx leaves the staging `blocked`
+   id; a gateway that does not answer that round trip (no answer or a 5xx on the request it
+   stopped on) is `blocked` too, never a tool-call verdict. A gateway that cannot be reached or
+   answers 5xx leaves the staging `blocked`
    (`gateway_unavailable`, Law 17); a refused call (`smoke_refused`), an answer that is no
    completion (no choice carrying an assistant message: `smoke_no_completion`), an answer from
    another entry, backend or model (`smoke_wrong_model`) or a failed tool round trip leaves it
@@ -41,6 +43,11 @@ Order of `stage_candidate`, each refusal typed:
    active role assignments (FOR SHARE: a revocation either committed before or waits for this
    commit) and re-runs the serving gate (`qualify_staging`); any drift or a gate refusal there
    leaves it `failed` with that reason.
+
+A whole stage runs within `STAGE_DEADLINE_S` (20 minutes, a monotonic clock checked before each
+call and before the commit; each gateway exchange is itself bounded by the outbound guard): past
+it, the stage ends BLOCKED `gateway_unavailable` with cause `stage_deadline_exceeded`, so a stage
+really is over before `STAGE_INTERRUPT_AFTER`.
 
 `unstage`: a `qualified` staging becomes `withdrawn`; one a stage left behind (`created` or
 `staging`, unchanged for longer than `STAGE_INTERRUPT_AFTER`) becomes `failed stage_interrupted`.
@@ -65,6 +72,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import time
 import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -73,12 +81,15 @@ from typing import Any, Final, Protocol
 from urllib.parse import urlencode
 
 __all__ = [
+    "STAGE_DEADLINE_S",
     "STAGE_INTERRUPT_AFTER",
     "STAGING_NAMESPACE",
     "SmokeAnswer",
     "StagingOutcome",
     "answered_by_deployment",
+    "ProbeOutcome",
     "evidence_sha256",
+    "probe_gateway",
     "gateway_chat",
     "gateway_route",
     "routes_to_recorded_version",
@@ -89,12 +100,20 @@ __all__ = [
 STAGING_NAMESPACE: Final = "sovra-staging/"
 NOT_SERVED: Final = "not_served"
 SMOKE_TAG: Final = "sovra-staging-smoke"
+GATEWAY_UNAVAILABLE: Final = "gateway_unavailable"
+DEADLINE_EXCEEDED: Final = "stage_deadline_exceeded"
+# a stage's whole budget, checked before each call and before the commit. Each gateway exchange
+# is itself bounded (60 s to the headers, 60 s for the body: the outbound guard), so a stage ends
+# by about 22 minutes -- under STAGE_INTERRUPT_AFTER, which is then true in code
+STAGE_DEADLINE_S: Final = 20 * 60.0
+# the tool-call check's code for a request the gateway did not answer with 200
+_REQUEST_FAILED: Final = "tool_call_request_failed"
 # a name under the namespace: one or more non-empty segments, each starting with a letter or digit
 # (inside the alias character set registration admits); `sovra-staging/`, `sovra-staging//x`,
 # `sovra-staging/x/` and `sovra-staging/.x` are degenerate
 _STAGING_ALIAS: Final = re.compile(r"sovra-staging/[a-z0-9][a-z0-9._-]*(?:/[a-z0-9][a-z0-9._-]*)*")
-# longer than any one `serving stage` can run: each gateway call is bounded at 120 s and a stage
-# makes at most six (route, chat, record, three tool-probe calls) plus the engine read
+# longer than any one `serving stage` can run: a stage stops at STAGE_DEADLINE_S, at most one
+# bounded exchange (120 s) after its last check
 STAGE_INTERRUPT_AFTER: Final = timedelta(minutes=30)
 _SMOKE_MAX_BYTES: Final = 64 * 1024
 
@@ -153,6 +172,42 @@ class StagingStore(Protocol):
     def withdraw(
         self, project_id: uuid.UUID, staging_id: uuid.UUID, *, interrupt_after: timedelta
     ) -> bool: ...
+
+
+@dataclass(frozen=True)
+class ProbeOutcome:
+    """The tool-call round trip's answer as a stage reads it: `ok`, the probe's own `code`, and
+    whether the probe failed because the gateway could not answer (`unavailable`: the request it
+    stopped on got no answer or a 5xx), as opposed to answering wrongly."""
+
+    ok: bool
+    code: str
+    unavailable: bool = False
+
+
+def probe_gateway(
+    check: Callable[..., Any],
+    http: Callable[..., tuple[int, bytes]],
+    base_url: str,
+    model: str,
+    api_key: str,
+) -> ProbeOutcome:
+    """`check(http=...)` is the tool-call check (`ToolCallCompatibility`); its gateway round trip
+    runs on `http`, whose statuses are recorded: a refusal on a request that got status 0 (no
+    answer) or a 5xx is `unavailable` -- the gateway is out, which is `blocked` (Law 17), never a
+    tool-call verdict."""
+    statuses: list[int] = []
+
+    def recording(method: str, url: str, **fields: Any) -> tuple[int, bytes]:
+        answer = http(method, url, **fields)
+        statuses.append(answer[0])
+        return answer
+
+    report = check(http=recording).check_gateway(base_url=base_url, model=model, api_key=api_key)
+    ok, code = report.ok is True, str(report.code)
+    last = statuses[-1] if statuses else 0
+    unavailable = not ok and code == _REQUEST_FAILED and (last == 0 or last >= 500)
+    return ProbeOutcome(ok, code, unavailable)
 
 
 def evidence_sha256(
@@ -340,11 +395,21 @@ def stage_candidate(
     deployment_id: uuid.UUID,
     binding_id: uuid.UUID,
     nonce: str,
+    clock: Callable[[], float] = time.monotonic,
+    deadline_s: float = STAGE_DEADLINE_S,
 ) -> StagingOutcome:
     """`gateway_chat(base_url, gateway_model_id, management_key, nonce)` is `gateway_chat` above
     bound to the connection's policy; `gateway_probe(base_url, model, management_key)` is
     `check_gateway`; `gateway_route(base_url, gateway_model_id, management_key)` is
-    `gateway_route` above; `engine_models(endpoint, engine_key)` is the engine's served model."""
+    `gateway_route` above; `engine_models(endpoint, engine_key)` is the engine's served model.
+    The whole stage runs within `deadline_s` on `clock`, checked before each call it makes and
+    before the commit: past it, the stage ends BLOCKED `gateway_unavailable` with cause
+    `stage_deadline_exceeded` and never qualifies."""
+    started = clock()
+
+    def late() -> bool:
+        return clock() - started > deadline_s
+
     from app.serving.serving_deployment_store import ServingDeploymentError
 
     deployment = store.deployment(project_id, deployment_id)
@@ -369,8 +434,8 @@ def stage_candidate(
         return StagingOutcome("REFUSED", "staging_alias_invalid", alias=alias)
     connection = store.connection(binding.connection_id)
 
-    def blocked(code: str) -> StagingOutcome:
-        return StagingOutcome("BLOCKED", code, alias=alias, gateway_model_id=model_id)
+    def blocked(code: str, cause: str | None = None) -> StagingOutcome:
+        return StagingOutcome("BLOCKED", code, alias=alias, gateway_model_id=model_id, cause=cause)
 
     if not connection.management_secret_ref or not deployment.engine_key_ref:
         return blocked("secret_unavailable")
@@ -387,6 +452,9 @@ def stage_candidate(
     # before anything is written: the binding's gateway model id must route to the deployment's
     # recorded version (never an adapter loaded beside it, nor any other model or address)
     api_base = f"http://{deployment.endpoint}/v1"
+    if late():
+        del management_key
+        return blocked(GATEWAY_UNAVAILABLE, DEADLINE_EXCEEDED)
     try:
         route = gateway_route(connection.base_url, model_id, management_key)
     except Exception:  # noqa: BLE001 -- a call that cannot be made is an unreachable gateway
@@ -400,6 +468,9 @@ def stage_candidate(
     if not routes_to_recorded_version(route, served, api_base):
         del management_key
         return StagingOutcome("REFUSED", "binding_not_recorded_version", alias=alias)
+    if late():
+        del management_key
+        return blocked(GATEWAY_UNAVAILABLE, DEADLINE_EXCEEDED)
     tool_calls = store.tool_calls(project_id, version_id)
     staging = store.create(deployment_id, binding_id)
     store.transition(staging, observed="created", state="staging")
@@ -408,6 +479,9 @@ def stage_candidate(
         store.transition(staging, observed="staging", state=state, failure_code=code)
         return StagingOutcome(state.upper(), code, str(staging), alias, model_id, cause=cause)
 
+    if late():
+        del management_key
+        return ended("blocked", GATEWAY_UNAVAILABLE, DEADLINE_EXCEEDED)
     try:
         answer = gateway_chat(connection.base_url, model_id, management_key, nonce)
     except Exception:  # noqa: BLE001 -- a call that cannot be made is an unreachable gateway
@@ -426,11 +500,18 @@ def stage_candidate(
         return ended("failed", "smoke_wrong_model")
     verdict = NOT_SERVED
     if tool_calls != NOT_SERVED:
+        if late():
+            del management_key
+            return ended("blocked", GATEWAY_UNAVAILABLE, DEADLINE_EXCEEDED)
         try:
             report = gateway_probe(connection.base_url, model_id, management_key)
             ok, cause = report.ok is True, str(report.code)
+            unavailable = getattr(report, "unavailable", False) is True
         except Exception:  # noqa: BLE001 -- a probe that cannot run is a failed probe
-            ok, cause = False, "tool_call_probe_error"
+            ok, cause, unavailable = False, "tool_call_probe_error", False
+        if unavailable:
+            del management_key
+            return ended("blocked", "gateway_unavailable", cause)
         if not ok:
             del management_key
             return ended("failed", "smoke_tool_call_unverified", cause)
@@ -445,6 +526,8 @@ def stage_candidate(
         answered_by=f"openai/{served}@{api_base}",
         tool_calls=verdict,
     )
+    if late():
+        return ended("blocked", GATEWAY_UNAVAILABLE, DEADLINE_EXCEEDED)
     refused = store.qualify(
         staging, smoke_evidence_sha256=evidence, project_id=project_id, model_version_id=version_id
     )

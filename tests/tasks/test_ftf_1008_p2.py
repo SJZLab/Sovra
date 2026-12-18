@@ -213,31 +213,41 @@ def run_stage(store: FakeStore, **over: Any) -> tuple[sd.StagingOutcome, dict[st
             raise RuntimeError("bao down")
         return MGMT_KEY if ref == "openbao://mgmt" else ENGINE_KEY
 
+    def drip(step: str) -> None:
+        if step in over.get("drip", ()):
+            now[0] += over.get("drip_s", 0.0)
+
+    now = over.get("now", [0.0])
+
     def engine_models(endpoint: str, key: str) -> str | None:
         seen["engine"].append((endpoint, key))
+        drip("engine")
         return over.get("served", SERVED)
 
     def chat(base_url: str, model: str, key: str, nonce: str) -> Any:
         seen["chat"].append((base_url, model, key, nonce))
+        drip("chat")
         if over.get("chat_error"):
             raise OSError("reset")
         return over.get("answer", good_answer())
 
     def route(base_url: str, model: str, key: str) -> Any:
         seen["route"].append((base_url, model, key))
+        drip("route")
         if over.get("route_error"):
             raise OSError("reset")
         return over.get("route", good_route())
 
     def probe(base_url: str, model: str, key: str) -> Any:
         seen["probe"].append((base_url, model, key))
+        drip("probe")
         if over.get("probe_error"):
             raise RuntimeError("probe")
         return over.get("report", SimpleNamespace(ok=True, code="verified"))
 
     outcome = sd.stage_candidate(
         store=store, resolve=resolve, engine_models=engine_models, gateway_chat=chat,
-        gateway_route=route, gateway_probe=probe, project_id=store.project, deployment_id=store.deployment_id,
+        gateway_route=route, gateway_probe=probe, clock=over.get("clock", lambda: 0.0), project_id=store.project, deployment_id=store.deployment_id,
         binding_id=store.binding_id, nonce="n-1",
     )  # fmt: skip
     return outcome, seen
@@ -569,6 +579,27 @@ def part_a_stage() -> None:
             "smoke_tool_call_unverified",
         ),
         (
+            "a tool round trip the gateway did not answer (FTF-1008-P2-F2: outage is blocked)",
+            {},
+            {"report": sd.ProbeOutcome(False, "tool_call_request_failed", True)},
+            "blocked",
+            "gateway_unavailable",
+        ),
+        (
+            "an unavailable flag that is truthy but not True",
+            {},
+            {"report": SimpleNamespace(ok=False, code="tool_call_request_failed", unavailable=1)},
+            "failed",
+            "smoke_tool_call_unverified",
+        ),
+        (
+            "a tool round trip the gateway answered wrongly",
+            {},
+            {"report": sd.ProbeOutcome(False, "tool_call_in_text", False)},
+            "failed",
+            "smoke_tool_call_unverified",
+        ),
+        (
             "a tool round trip that raises",
             {},
             {"probe_error": True},
@@ -740,6 +771,83 @@ def part_a_stage() -> None:
     )
     outcome, _ = run_stage(FakeStore(), probe_error=True)
     check("A: a tool round trip that cannot run says so", outcome.cause == "tool_call_probe_error")
+
+    # FTF-1008-P2-F2 (S1): the whole stage within STAGE_DEADLINE_S, under the interrupt bound
+    check(
+        "A: a stage's budget plus one bounded exchange (120 s) stays under the interrupt bound",
+        sd.STAGE_DEADLINE_S == 1200.0
+        and sd.STAGE_DEADLINE_S + 120 < sd.STAGE_INTERRUPT_AFTER.total_seconds(),
+    )
+    over_budget = sd.STAGE_DEADLINE_S + 1
+    for step, written in (("engine", False), ("route", False), ("chat", True), ("probe", True)):
+        store = FakeStore()
+        now = [0.0]
+        outcome, seen = run_stage(
+            store, clock=lambda now=now: now[0], now=now, drip=(step,), drip_s=over_budget
+        )
+        check(
+            f"A: a {step} call that drips past the stage's deadline ends BLOCKED gateway_unavailable (stage_deadline_exceeded), never qualified ({outcome.to_dict()})",
+            (outcome.status, outcome.code, outcome.cause)
+            == ("BLOCKED", "gateway_unavailable", "stage_deadline_exceeded")
+            and "qualify" not in store.names()
+            and ("create" in store.names()) == written
+            and (
+                store.ended()
+                == {
+                    "observed": "staging",
+                    "state": "blocked",
+                    "failure_code": "gateway_unavailable",
+                }
+                if written
+                else True
+            ),
+        )
+        check(
+            f"A: after the {step} call ran over, no further call is made",
+            {
+                "engine": seen["route"] == [],
+                "route": seen["chat"] == [],
+                "chat": seen["probe"] == [],
+                "probe": True,
+            }[step],
+        )
+    now = [0.0]
+
+    class SlowWrite(FakeStore):
+        def create(self, deployment_id: Any, binding_id: Any) -> Any:
+            now[0] += over_budget  # the database write itself runs past the deadline
+            return super().create(deployment_id, binding_id)
+
+    store = SlowWrite()
+    outcome, seen = run_stage(store, clock=lambda: now[0], now=now)
+    check(
+        f"A: a stage that ran over while its row was written ends BLOCKED before the smoke ({outcome.to_dict()})",
+        outcome.cause == "stage_deadline_exceeded"
+        and seen["chat"] == []
+        and store.ended()
+        == {"observed": "staging", "state": "blocked", "failure_code": "gateway_unavailable"},
+    )
+    store = FakeStore()
+    now = [0.0]
+    outcome, _ = run_stage(
+        store, clock=lambda now=now: now[0], now=now, drip=("chat",), drip_s=sd.STAGE_DEADLINE_S
+    )
+    check(
+        "A: a stage exactly at its deadline is not over it (it qualifies)",
+        outcome.status == "QUALIFIED",
+    )
+    store = FakeStore()
+    started: list[float] = []
+
+    def clock() -> float:
+        started.append(1.0)
+        return 1000.0 + (sd.STAGE_DEADLINE_S + 1 if len(started) > 1 else 0.0)
+
+    outcome, _ = run_stage(store, clock=clock)
+    check(
+        "A: the deadline is measured from the stage's start (a clock that jumps after the start ends it)",
+        outcome.cause == "stage_deadline_exceeded" and store.writes() == [],
+    )
 
     store = FakeStore()
     outcome = sd.unstage(store=store, project_id=store.project, staging_id=store.staging)
@@ -1059,6 +1167,74 @@ def part_b2_route() -> None:
         and not sd.routes_to_recorded_version(good_route(), "Acme/Adapter", API_BASE)
         and not sd.routes_to_recorded_version(good_route(), SERVED, API_BASE + "/")
         and not sd.routes_to_recorded_version(sd.SmokeAnswer(200), SERVED, API_BASE),
+    )
+
+
+def part_b3_probe() -> None:
+    def run(statuses: list[int], ok: bool, code: str) -> tuple[sd.ProbeOutcome, list[Any]]:
+        sent: list[Any] = []
+        answers = iter(statuses)
+
+        def http(method: str, url: str, **fields: Any) -> tuple[int, bytes]:
+            sent.append((method, url, fields))
+            return next(answers), b"{}"
+
+        class Check:
+            def __init__(self, *, http: Any) -> None:
+                self.http = http
+
+            def check_gateway(self, *, base_url: str, model: str, api_key: str) -> Any:
+                sent.append(("args", base_url, model, api_key))
+                for _ in statuses:
+                    got = self.http(
+                        "POST", f"{base_url}/v1/chat/completions", headers={"a": "b"}, body=b"x"
+                    )
+                    sent.append(("answer", got))
+                return SimpleNamespace(ok=ok, code=code)
+
+        outcome = sd.probe_gateway(Check, http, "https://gw", MODEL_ID, "k")
+        return outcome, sent
+
+    outcome, sent = run([200, 200, 200], True, "compatible")
+    check(
+        f"B: probe_gateway passes the round trip through the transport unchanged ({outcome})",
+        outcome == sd.ProbeOutcome(True, "compatible", False)
+        and sent[0] == ("args", "https://gw", MODEL_ID, "k")
+        and sent[1]
+        == ("POST", "https://gw/v1/chat/completions", {"headers": {"a": "b"}, "body": b"x"})
+        and sent[2] == ("answer", (200, b"{}")),
+    )
+    for statuses, code, unavailable, label in (
+        ([200, 503], "tool_call_request_failed", True, "a 503 on the request it stopped on"),
+        ([0], "tool_call_request_failed", True, "no answer on the request it stopped on"),
+        ([200, 200, 500], "tool_call_request_failed", True, "a 500 on the last request"),
+        ([599], "tool_call_request_failed", True, "a 599"),
+        ([499], "tool_call_request_failed", False, "a 499 (an answer, not an outage)"),
+        ([401], "tool_call_request_failed", False, "a refused key"),
+        ([503, 200], "tool_call_in_text", False, "an earlier 5xx, then a wrong answer"),
+        ([200], "tool_call_in_text", False, "a wrong answer"),
+        ([500], "tool_call_not_issued", False, "a 5xx with another refusal code"),
+        (
+            [503],
+            "Tool_Call_Request_Failed ",
+            False,
+            "a 5xx with a code that only resembles a failed request",
+        ),
+    ):
+        outcome, _ = run(statuses, False, code)
+        check(
+            f"B: probe_gateway -- {label}: unavailable {unavailable} ({outcome})",
+            outcome == sd.ProbeOutcome(False, code, unavailable),
+        )
+    outcome, _ = run([500, 200, 200], True, "compatible")
+    check(
+        "B: probe_gateway -- a passed round trip is never unavailable",
+        outcome == sd.ProbeOutcome(True, "compatible", False),
+    )
+    outcome, _ = run([], False, "tool_call_request_failed")
+    check(
+        "B: probe_gateway -- a refusal before any request counts as no answer",
+        outcome.unavailable is True,
     )
 
 
@@ -1967,10 +2143,11 @@ def part_f_cli() -> None:
 
     class Probe:
         def __init__(self, *, http: Any) -> None:
-            wired.append(("probe_http", http))
+            self.http = http
 
         def check_gateway(self, **kwargs: Any) -> Any:
             wired.append(("probe", kwargs))
+            self.http("POST", "https://gw.example/v1/chat/completions", headers={}, body=b"{}")
             return SimpleNamespace(ok=True, code="verified")
 
     saved_wiring = (
@@ -1978,7 +2155,15 @@ def part_f_cli() -> None:
         sdb.gateway_http_with_headers,
         tcv.ToolCallCompatibility,
     )
-    registration.gateway_http = lambda policy: ("GATEWAY_HTTP", policy)
+
+    def policy_http(policy: Any) -> Any:
+        def http(method: str, url: str, **fields: Any) -> tuple[int, bytes]:
+            wired.append(("probe_http", policy, method, url))
+            return 200, b"{}"
+
+        return http
+
+    registration.gateway_http = policy_http
 
     def smoke_transport(policy: Any) -> Any:
         wired.append(("smoke_policy", policy))
@@ -2022,7 +2207,7 @@ def part_f_cli() -> None:
     )
     check(
         "F: the default tool round trip goes over the policy's gateway transport, to the gateway model id, with the management key",
-        ("probe_http", ("GATEWAY_HTTP", "POLICY")) in wired
+        ("probe_http", "POLICY", "POST", "https://gw.example/v1/chat/completions") in wired
         and ("probe", {"base_url": "https://gw.example", "model": MODEL_ID, "api_key": MGMT_KEY})
         in wired,
     )
@@ -2153,6 +2338,7 @@ def main() -> None:
     part_a_stage()
     part_b_gateway_chat()
     part_b2_route()
+    part_b3_probe()
     part_c_evidence()
     part_d_qualify()
     part_e_binding()
