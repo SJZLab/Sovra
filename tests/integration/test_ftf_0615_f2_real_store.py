@@ -511,6 +511,38 @@ def main() -> None:
         "d. ... and once its newest artifact is past the grace too, the unrecorded run is deleted whole",
         not in_bucket(str(first.uri)) and not in_bucket(str(second.uri)),
     )
+    # a session scoped to another organization reads none of org1's rows under RLS: refused
+    guard = put_orphan(org1)
+    crossed = sweep.sweep_orphan_artifacts(
+        storage,
+        lambda: tenant_scoped_session_for(view_factory, TenantContext(org2)),
+        org1,
+        now=later,
+    )
+    check(
+        f"d. org1 swept through an org2-scoped session: blocked {sweep.CODE_TENANT_MISMATCH}, every recorded artifact and the orphan kept ({crossed.document()})",
+        crossed.code == sweep.CODE_TENANT_MISMATCH
+        and in_bucket(guard)
+        and all(in_bucket(u) for u in recorded),
+    )
+    # ListObjectsV2 on the real server, two keys a page: every object, each once
+    paged: list[str] = []
+    token = ""
+    while True:
+        page, nxt = s3.list_objects_page(
+            bucket, prefix=sweep.artifact_prefix(org1), token=token, max_keys=2
+        )
+        paged += [str(o["Key"]) for o in page]
+        if nxt is None:
+            break
+        token = nxt
+    whole = [
+        str(o["Key"]) for o in s3.list_objects_page(bucket, prefix=sweep.artifact_prefix(org1))[0]
+    ]
+    check(
+        f"d. the real ListObjectsV2 paged two at a time returns every object once ({len(paged)} keys, {len(whole)} in one page)",
+        len(paged) > 2 and len(paged) == len(set(paged)) and set(paged) == set(whole),
+    )
     # (e) Law 17: the object store or the database away -> blocked, typed, nothing deleted
     left = put_orphan(org1)
     dead = socket.socket()

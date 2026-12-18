@@ -375,12 +375,14 @@ def part_sweep() -> None:
     storage = CaseArtifactStorage.__new__(CaseArtifactStorage)
     object.__setattr__(storage, "bucket", "sovra-evaluation")
 
-    def session(rows: Any) -> Any:
+    def session(rows: Any, tenant: str | None = None) -> Any:
         """A session over case rows `(uri, uri)` (this organization's) or `(org, uri, uri)`, which
         applies the query's own organization predicate, so a reader that filtered wrongly sees
         another organization's rows."""
 
         def execute(_self: Any, query: Any) -> Any:
+            if "current_setting" in str(query):
+                return type("R", (), {"scalar": lambda _s: tenant})()
             compiled = query.compile()
             sql, params = str(compiled), compiled.params
             want = next(v for k, v in params.items() if k.startswith("organization_id"))
@@ -392,6 +394,8 @@ def part_sweep() -> None:
             else:
                 kept = [r[1:] for r in full]
             return type("R", (), {"all": lambda _s: kept})()
+
+        tenant = str(org) if tenant is None else tenant
 
         @contextlib.contextmanager
         def open_session() -> Any:
@@ -559,6 +563,24 @@ def part_sweep() -> None:
         "SWEEP",
         f"a run split across pages, its fresh artifact on the last page: kept whole ({len(s3.prefixes)} pages, {got.document()})",
         early in s3.objects and late in s3.objects and len(s3.prefixes) == 3 and got.deleted == 4,
+    )
+    # a session scoped to another organization (or none) would read no rows: refused, nothing deleted
+    for label, scoped in (("another organization's", str(other)), ("no organization's", "")):
+        s3 = _SweepS3(objects)
+        got = sw.sweep_orphan_artifacts(storage, session(rows, scoped), org, now=now, client=s3)
+        check(
+            "SWEEP",
+            f"a session that is {label}: blocked {sw.CODE_TENANT_MISMATCH}, nothing deleted ({got.document()})",
+            got.code == sw.CODE_TENANT_MISMATCH and not s3.deleted and got.listed == 5,
+        )
+    # the key must be exactly an artifact's: a suffix after `.json` is not one
+    tail = key(org) + ".bak"
+    s3 = _SweepS3({tail: old})
+    got = sw.sweep_orphan_artifacts(storage, session([]), org, now=now, client=s3)
+    check(
+        "SWEEP",
+        f"a key with a suffix after the artifact name is kept ({got.document()})",
+        tail in s3.objects,
     )
     many = {key(org): old for _ in range(7)}
     s3 = _SweepS3(many, page=2)

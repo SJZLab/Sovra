@@ -6,7 +6,9 @@ leaves objects no case row references. This sweep, for one organization:
 
 1. lists every object under that organization's `evaluation-case-artifacts/` prefix in the
    evaluation bucket (ListObjectsV2, paged);
-2. then reads, as that tenant (row-level security), every artifact URI its recorded case rows hold;
+2. then reads, as that tenant (row-level security), every artifact URI its recorded case rows hold,
+   after checking the session really is that tenant's (`app.current_organization_id`): a session
+   scoped to another organization would read no rows and make every artifact look unreferenced;
 3. deletes an object only when its key is exactly an evaluation case artifact of this organization,
    no case row references any artifact of its run (the run key every artifact of one run carries),
    and the NEWEST artifact of that run was written more than the grace period ago.
@@ -43,6 +45,13 @@ GRACE_FLOOR_SECONDS: Final = 48 * 3600
 CODE_STORAGE_UNAVAILABLE: Final = "case_artifact_storage_unavailable"
 CODE_STORE_UNAVAILABLE: Final = "evaluation_store_unavailable"
 CODE_GRACE_BELOW_FLOOR: Final = "sweep_grace_below_floor"
+CODE_TENANT_MISMATCH: Final = "sweep_tenant_mismatch"
+
+
+class _TenantMismatch(Exception):
+    """The session is scoped to another organization (or none): under row-level security it would
+    read no rows, and every recorded artifact would look unreferenced."""
+
 
 _log = logging.getLogger("sovra.evaluation.artifact_sweep")
 _UUID: Final = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
@@ -111,11 +120,16 @@ def _last_modified(entry: dict[str, Any]) -> datetime | None:
 def _referenced_uris(
     open_session: Callable[[], AbstractContextManager[Any]], org: uuid.UUID
 ) -> set[str]:
-    from sqlalchemy import or_, select
+    from sqlalchemy import or_, select, text
 
     from app.evaluation.evaluation_run_store import EvaluationCaseResult
 
     with open_session() as session:
+        scoped = session.execute(
+            text("SELECT current_setting('app.current_organization_id', true)")
+        ).scalar()
+        if scoped != str(org):
+            raise _TenantMismatch
         rows = session.execute(
             select(EvaluationCaseResult.raw_output_uri, EvaluationCaseResult.tool_trace_uri).where(
                 EvaluationCaseResult.organization_id == org,
@@ -158,6 +172,9 @@ def sweep_orphan_artifacts(
         return SweepResult("blocked", CODE_STORAGE_UNAVAILABLE)
     try:
         referenced = _referenced_uris(open_session, organization_id)
+    except _TenantMismatch:
+        _log.warning("evaluation artifact sweep: the session is not this tenant's; nothing deleted")
+        return SweepResult("blocked", CODE_TENANT_MISMATCH, listed=len(listed))
     except Exception:  # noqa: BLE001 -- any store failure deletes nothing (Law 17)
         _log.warning("evaluation artifact sweep: case rows unreadable; nothing deleted")
         return SweepResult("blocked", CODE_STORE_UNAVAILABLE, listed=len(listed))
