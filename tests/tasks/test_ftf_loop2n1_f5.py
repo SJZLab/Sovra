@@ -9,6 +9,8 @@ B  bulk calls hold at most ARGILLA_BULK_LIMIT (3) slots, one organization's bulk
    refused while an interactive call is served. The limiters are taken in one fixed order (the
    organization's bulk limiter, the bulk limiter, the organization's limiter, the gate): a bulk
    call waiting on the gate already holds its bulk tokens.
+D  one deadline for every limiter: bulk tokens freed partway through the wait, the gate full, and
+   the refusal still comes within ARGILLA_CAPACITY_WAIT_S.
 L  every token is released on every path (served, refused at the wait, an error inside), and the
    per-organization limiters exist only while used.
 H  the 503 carries `Retry-After: ARGILLA_RETRY_AFTER_S` (5).
@@ -205,6 +207,111 @@ def main() -> int:
             and got["refused"]["org_bulk"] == []
             and "4" not in got["refused"]["orgs"]
             and got["after"] == clean,
+        )
+
+        async def deadline_and_order() -> dict[str, Any]:
+            """D: the single deadline -- the bulk tokens free partway through the wait while the
+            gate stays full, and the refusal still comes within ARGILLA_CAPACITY_WAIT_S of the
+            start (a deadline per limiter would restart it at the gate).
+            Q: the fixed order between the bulk and organization limiters -- a bulk call waiting on
+            its organization's full cap already holds a bulk token; one waiting on the full bulk
+            limiter holds no token of its organization's limiter."""
+            out: dict[str, Any] = {}
+            release = threading.Event()
+            started = threading.Semaphore(0)
+
+            def held() -> None:
+                started.release()
+                release.wait(10)
+
+            async def hold(org: uuid.UUID) -> None:
+                try:
+                    await at.run_argilla_off_loop(held, org=org)
+                except HTTPException:
+                    out.setdefault("holders_refused", []).append(org)
+                    started.release()
+
+            async def probe(org: uuid.UUID, key: str) -> None:
+                began = anyio.current_time()
+                try:
+                    await at.run_argilla_off_loop(lambda: None, org=org, bulk=True)
+                    out[key] = ("served", anyio.current_time() - began)
+                except HTTPException as exc:
+                    out[key] = (exc.status_code, anyio.current_time() - began)
+
+            async def wait_started(n: int) -> None:
+                for _ in range(n):
+                    await anyio.to_thread.run_sync(
+                        lambda: started.acquire(timeout=10), limiter=anyio.CapacityLimiter(1)
+                    )
+
+            # D: three bulk tokens borrowed directly, the gate full with eight interactive calls.
+            owners = [object() for _ in range(at.ARGILLA_BULK_LIMIT)]
+            for owner in owners:
+                at._BULK.acquire_on_behalf_of_nowait(owner)
+            async with anyio.create_task_group() as tg:
+                for n in range(at.ARGILLA_THREAD_LIMIT):
+                    tg.start_soon(hold, uuid.UUID(int=20 + n % 2))
+                await wait_started(at.ARGILLA_THREAD_LIMIT)
+                tg.start_soon(probe, uuid.UUID(int=30), "deadline")
+                await anyio.sleep(WAIT_S * 0.6)
+                for owner in owners:
+                    at._BULK.release_on_behalf_of(owner)
+                await anyio.sleep(WAIT_S)
+                release.set()
+            release.clear()
+
+            # Q1: org E's four interactive calls fill its cap; its bulk call waits there.
+            async with anyio.create_task_group() as tg:
+                org_e = uuid.UUID(int=40)
+                for _ in range(at.ARGILLA_ORG_LIMIT):
+                    tg.start_soon(hold, org_e)
+                await wait_started(at.ARGILLA_ORG_LIMIT)
+                tg.start_soon(probe, org_e, "own_cap")
+                await anyio.sleep(WAIT_S / 2)
+                out["own_cap_waiting"] = at._BULK.borrowed_tokens
+                await anyio.sleep(WAIT_S)
+                release.set()
+            release.clear()
+
+            # Q2: the bulk limiter full; org F's bulk call waits there.
+            owners = [object() for _ in range(at.ARGILLA_BULK_LIMIT)]
+            for owner in owners:
+                at._BULK.acquire_on_behalf_of_nowait(owner)
+            org_f = uuid.UUID(int=50)
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(probe, org_f, "bulk_full")
+                await anyio.sleep(WAIT_S / 2)
+                shared = at._ORG.get(org_f)
+                out["bulk_full_org_tokens"] = (
+                    None if shared is None else shared.limiter.borrowed_tokens
+                )
+            for owner in owners:
+                at._BULK.release_on_behalf_of(owner)
+            out["after"] = _tokens()
+            return out
+
+        dq = asyncio.run(deadline_and_order())
+        check(
+            "D",
+            f"bulk tokens freed at {WAIT_S * 0.6:.2f}s with the gate full: the bulk call is "
+            f"refused {dq.get('deadline')} (wait {WAIT_S}s, one deadline)",
+            isinstance(dq.get("deadline"), tuple)
+            and dq["deadline"][0] == 503
+            and dq["deadline"][1] < WAIT_S + 0.15
+            and "holders_refused" not in dq,
+        )
+        check(
+            "B",
+            f"a bulk call waiting on its organization's full cap holds a bulk token "
+            f"({dq.get('own_cap_waiting')} borrowed), refused {dq.get('own_cap')}; one waiting on "
+            f"the full bulk limiter holds {dq.get('bulk_full_org_tokens')} of its organization's "
+            f"tokens, refused {dq.get('bulk_full')}; after {dq.get('after')}",
+            dq.get("own_cap_waiting") == 1
+            and dq.get("own_cap", (None,))[0] == 503
+            and dq.get("bulk_full_org_tokens") == 0
+            and dq.get("bulk_full", (None,))[0] == 503
+            and dq.get("after") == clean,
         )
 
         async def errors() -> dict[bool, Any]:
