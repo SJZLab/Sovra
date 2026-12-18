@@ -592,7 +592,8 @@ def blocking_wait_findings(program: str, tag: str) -> list[str]:
     handler only sets a flag, the call does not return, and the child is never told. The window
     is too narrow to hit on demand, so it is pinned on the program itself: every wait is a direct
     `os.waitpid(..., os.WNOHANG)` call (no os.wait/wait3/wait4, no waitpid by another name), and
-    every loop that polls sleeps between polls (0.01-0.5 s: no busy spin, a bounded delay)."""
+    every loop that polls sleeps 0.01-0.5 s in its `if pid == 0:` branch (no busy spin, a bounded
+    delay; FTF-R008-P3a-F3)."""
     try:
         tree = ast.parse(program)
     except SyntaxError:
@@ -644,9 +645,25 @@ def blocking_wait_findings(program: str, tag: str) -> list[str]:
         inner = [n for stmt in loop.body for n in ast.walk(stmt)]
         if not any(id(n) in polls for n in inner):
             continue
+        # The sleep sits in the branch taken when no child has ended (`if pid == 0:`): a sleep
+        # anywhere else in the loop -- or in a branch that never runs -- leaves a busy spin.
+        idle = [
+            n
+            for n in inner
+            if isinstance(n, ast.If)
+            and isinstance(n.test, ast.Compare)
+            and isinstance(n.test.left, ast.Name)
+            and n.test.left.id == "pid"
+            and len(n.test.ops) == 1
+            and isinstance(n.test.ops[0], ast.Eq)
+            and isinstance(n.test.comparators[0], ast.Constant)
+            and n.test.comparators[0].value == 0
+        ]
         sleeps = [
             n.args[0].value
-            for n in inner
+            for branch in idle
+            for stmt in branch.body
+            for n in ast.walk(stmt)
             if isinstance(n, ast.Call)
             and isinstance(n.func, ast.Attribute)
             and n.func.attr == "sleep"
@@ -656,10 +673,11 @@ def blocking_wait_findings(program: str, tag: str) -> list[str]:
             and isinstance(n.args[0], ast.Constant)
             and isinstance(n.args[0].value, int | float)
         ]
-        if not any(0.01 <= value <= 0.5 for value in sleeps):
+        if len(idle) != 1 or not any(0.01 <= value <= 0.5 for value in sleeps):
             found.append(
-                f"{tag}: the supervisor's wait loop at line {loop.lineno} polls without a "
-                f"0.01-0.5 s sleep between polls ({sleeps}): a busy spin or an unbounded delay"
+                f"{tag}: the supervisor's wait loop at line {loop.lineno} does not sleep "
+                f"0.01-0.5 s in its `if pid == 0:` branch ({len(idle)} such branch(es), sleeps "
+                f"{sleeps}): a busy spin or an unbounded delay"
             )
     return found
 

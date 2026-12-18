@@ -11,7 +11,12 @@ F3B each part is RED when taken away: the traps set from the first line, and the
     worker's exec;
 F3C the owner step prints the owner's API key (from its Secret file) on stdout and stderr, and
     the key is in no line of the start script's output -- the container's log;
-F3D sending either stream of the owner step to the log is RED, in both placements.
+F3D sending either stream of the owner step to the log is RED, in both placements;
+F3E a change to either start script selects internal-placement-integration and
+    internal-production-integration (the jobs that run it in a real container), RED without the
+    paths named in their ci.yml blocks;
+F3F each copy's poll loop sleeps in its `if pid == 0:` branch: a busy spin or a sleep moved to a
+    branch that never runs is RED in both.
 Needs root or `sudo -n` (a PID and mount namespace), as P3b's PID-1 escalation does.
 """
 
@@ -94,6 +99,45 @@ def main() -> int:
                 f"the {where} owner step's {label} sent to the log is RED ({found})",
                 anchored and found == ["F3D: the owner's API key reached the container's log"],
             )
+
+    # F3E: a change to either start script selects both integration jobs that run it in a real
+    # container (ci_policy: a job block names the changed file); without the paths it does not.
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import ci_policy
+
+    workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    jobs = [j for j in ci_policy.workflow_jobs(workflow) if j.endswith("-integration")]
+    wanted = ["internal-placement-integration", "internal-production-integration"]
+    paths = ("infra/internal/argilla/start.sh", "infra/internal/helm/files/argilla/start.sh")
+    for path in paths:
+        got, _ = ci_policy.select_jobs([path], workflow, workflow, "", jobs)
+        check("F3E", f"a change to {path} selects {wanted} ({got})", all(j in got for j in wanted))
+    unnamed = workflow
+    for path in paths:
+        unnamed = unnamed.replace(" " + path, "")
+    for path in paths:
+        got, _ = ci_policy.select_jobs([path], unnamed, unnamed, "", jobs)
+        check(
+            "F3E",
+            f"without the paths in the job blocks, {path} selects neither ({got})",
+            not any(j in got for j in wanted),
+        )
+
+    # F3F: the poll loop's sleep is pinned in its `if pid == 0:` branch, in each placement's copy:
+    # a busy spin, and a sleep moved to a branch that never runs, are each RED in both.
+    branch = "    if pid == 0:\n        time.sleep(0.05)\n        continue\n"
+    for where, script in scripts.items():
+        program = redaction.supervisor_program(script) or ""
+        for label, new in (
+            ("a busy spin", "    if pid == 0:\n        continue\n"),
+            (
+                "the sleep in a branch that never runs",
+                "    if pid == 0:\n        continue\n    if pid == -1:\n        time.sleep(0.05)\n",
+            ),
+        ):
+            anchored = program.count(branch) == 1
+            found = redaction.blocking_wait_findings(program.replace(branch, new), "F3F")
+            check("F3F", f"{label} in the {where} copy is RED ({found})", anchored and bool(found))
 
     failed = RESULTS.count(False)
     print(f"FTF-R008-P3a-F3: {len(RESULTS) - failed}/{len(RESULTS)} checks passed")

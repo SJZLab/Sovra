@@ -146,9 +146,9 @@ for signum in FORWARDED:
 signal.pthread_sigmask(signal.SIG_UNBLOCK, FORWARDED)
 started = subprocess.Popen(CHILDREN[role], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 # The pump threads start with the forwarded signals blocked (a thread inherits its creator's
-# mask), so the kernel delivers them only to this main thread: its waitpid is interrupted and the
-# handler runs at once. A signal delivered to a pump thread instead would only set a flag that
-# the main thread, blocked in waitpid, does not see until the child exits by itself.
+# mask), so the kernel delivers them only to this main thread, where the handler runs: at once if
+# it interrupts the poll loop's sleep, otherwise at the next bytecode. A signal delivered to a pump
+# thread instead would only set a flag, which the main thread sees only after its next check.
 signal.pthread_sigmask(signal.SIG_BLOCK, FORWARDED)
 child = started
 pumps = [

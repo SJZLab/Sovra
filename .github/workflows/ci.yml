@@ -7300,6 +7300,9 @@ jobs:
     # every store refusing no credential and a wrong one, each identity held to its scope, no port
     # published, and the dependency inventory equal to what compose runs --
     # tests/integration/test_internal_placement.py. Every secret is generated in the test run.
+    # FTF-R008-P3a-F3: the Argilla containers run these start scripts (the log-redacting supervisor,
+    # stop forwarding as PID 1), so a change to either selects this job (ci_policy: a job block that
+    # names a changed file): infra/internal/argilla/start.sh infra/internal/helm/files/argilla/start.sh
     needs: classify
     if: needs.classify.outputs.scope == 'full' || contains(needs.classify.outputs.focus, ' internal-placement-integration ')
     runs-on: ubuntu-24.04
@@ -7333,6 +7336,9 @@ jobs:
     # default-deny NetworkPolicy, the private boundary), every check shown RED by a fault; then
     # the chart is installed on a three-node kind cluster with Calico and the provided-store
     # stand-ins, and plaintext is refused on every link -- tests/integration/test_internal_production.py.
+    # FTF-R008-P3a-F3: the Argilla containers run these start scripts (the log-redacting supervisor,
+    # stop forwarding as PID 1), so a change to either selects this job (ci_policy: a job block that
+    # names a changed file): infra/internal/argilla/start.sh infra/internal/helm/files/argilla/start.sh
     needs: classify
     if: needs.classify.outputs.scope == 'full' || contains(needs.classify.outputs.focus, ' internal-production-integration ')
     runs-on: ubuntu-24.04
