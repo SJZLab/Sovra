@@ -28,8 +28,9 @@ E  FTF-LOOP-0-F1: a database outage during the role lookup is a typed 503 from t
    connection are `database_busy`; a refused or lost connection (an OperationalError with no
    SQLSTATE, class 08, 57P01/57P02/57P03, class 53, an invalidated connection) is
    `database_unavailable`; both with `Retry-After: 5`. A programming error (42P01, 42703), a
-   constraint (23505), a data error (22P02), another operational SQLSTATE (40001) and a
-   non-database error still surface as themselves.
+   constraint (23505), a data error (22P02), another operational SQLSTATE (40001), a client-side
+   programming or interface error with no SQLSTATE (the connection is fine) and a non-database
+   error still surface as themselves.
 
 The live proof (real server process, PostgreSQL holding the lookup) is
 tests/integration/test_loop_0_role_lookup_off_loop.py; FTF-LOOP-0-F1's live outages (a refused
@@ -614,6 +615,16 @@ def part_e() -> None:
         ("an undefined column (42703)", ProgrammingError("SELECT", {}, _Driver("42703"))),
         ("a constraint (23505)", IntegrityError("SELECT", {}, _Driver("23505"))),
         ("a data error (22P02)", DataError("SELECT", {}, _Driver("22P02"))),
+        # A client-side driver error (no server answer, but not a connection failure): a misused
+        # query or a closed cursor is a bug, never an outage.
+        (
+            "a client-side programming error (no SQLSTATE)",
+            ProgrammingError("SELECT", {}, _Driver(None)),
+        ),
+        (
+            "a client-side interface error (no SQLSTATE)",
+            InterfaceError("SELECT", {}, _Driver(None)),
+        ),
         ("another operational SQLSTATE (40001)", op("40001")),
         ("a non-database error", RuntimeError("bug")),
     )
