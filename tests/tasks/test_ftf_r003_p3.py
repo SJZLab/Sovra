@@ -45,7 +45,7 @@ import sys
 import tempfile
 import time
 import unittest.mock
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -483,24 +483,52 @@ def preflight_path_suite() -> None:
 # -- resume --------------------------------------------------------------------------------------
 
 
+@contextlib.contextmanager
+def _hash_count() -> Iterator[list[str]]:
+    """FTF-0713-F3: every base hash the supervisor takes, by directory."""
+    real = sv.base_manifest_sha256
+    seen: list[str] = []
+
+    def counted(base_directory: Path) -> str:
+        seen.append(str(base_directory))
+        return real(base_directory)
+
+    sv.base_manifest_sha256 = counted
+    try:
+        yield seen
+    finally:
+        sv.base_manifest_sha256 = real
+
+
 def resume_suite() -> None:
     case, compiled, job = t2.compiled_job()
     record = scratch("rec")
     out = job / "output"
     first = t2.synthetic_output(scratch("syn") / "output", steps=(4,))
-    t2.supervise(compiled, job, trainer(first, out, record))
+    with _hash_count() as hashed:
+        t2.supervise(compiled, job, trainer(first, out, record))
+    check(
+        f"FTF-0713-F3: a run hashes the base twice, before launch and after the run ({hashed})",
+        hashed == [str(Path(compiled.config["base_model"]))] * 2,
+    )
     full = t2.synthetic_output(scratch("syn") / "output", steps=(4, 8))
     shutil.rmtree(full / "checkpoint-4")
     shutil.copytree(out / "checkpoint-4", full / "checkpoint-4")
     resumer = trainer(full, out, record)
 
-    receipt = sv.resume_axolotl_run(
-        compiled,
-        job_directory=job,
-        step=4,
-        device="cpu",
-        wall_clock_seconds=120,
-        interpreter=resumer,
+    with _hash_count() as hashed:
+        receipt = sv.resume_axolotl_run(
+            compiled,
+            job_directory=job,
+            step=4,
+            device="cpu",
+            wall_clock_seconds=120,
+            interpreter=resumer,
+        )
+    check(
+        f"FTF-0713-F3: a resume hashes the base once before launch and once after the run, "
+        f"not once per check ({len(hashed)})",
+        hashed == [str(Path(compiled.config["base_model"]))] * 2,
     )
     resume_path = job / "axolotl" / "resume-4.yml"
     document = json.loads(resume_path.read_text())
