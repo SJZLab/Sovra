@@ -190,10 +190,16 @@ TEMPORAL_SERVER_IMAGE = (
 )
 
 
-def archival_rendered() -> tuple[dict[str, object], str]:
+START_MARK = "=====temporal-server start====="
+
+
+def archival_rendered() -> tuple[dict[str, object], str, str]:
     """B6 (A): the pinned temporalio/server image with the SHIPPED compact start.sh's archival-off
     block, then the image's own entrypoint rendering (dockerize over config_template.yaml), read
-    back: the effective config a started server runs with."""
+    back: the effective config a started server runs with. Then the real `temporal-server` is
+    started on it with no reachable database: Temporal validates its config (archival included)
+    before any database call, so a config it refuses ends there, and a valid one reaches the
+    database step (CI run of #1455 at bdafb181: the two state lines alone were refused)."""
     import yaml
 
     text = (ROOT / "infra/internal/temporal/start.sh").read_text(encoding="utf-8")
@@ -202,26 +208,55 @@ def archival_rendered() -> tuple[dict[str, object], str]:
     script = (
         block
         + "disable_archival /etc/temporal/config\n"
-        + "dockerize -template /etc/temporal/config/config_template.yaml:/tmp/docker.yaml\n"
-        + "cat /tmp/docker.yaml\n"
+        + "mkdir -p /tmp/c\n"
+        + "dockerize -template /etc/temporal/config/config_template.yaml:/tmp/c/docker.yaml\n"
+        + "cat /tmp/c/docker.yaml\n"
+        + f"echo {START_MARK}\n"
+        + "timeout 30 temporal-server --root / --config /tmp/c --env docker start 2>&1 | tail -n 40\n"
     )
+    env = [
+        "-e", "BIND_ON_IP=127.0.0.1", "-e", "TEMPORAL_ADDRESS=127.0.0.1:7233", "-e", "DB=postgres12",
+        "-e", "POSTGRES_SEEDS=127.0.0.1", "-e", "POSTGRES_USER=temporal", "-e", "POSTGRES_PWD=unused",
+    ]  # fmt: skip
     done = subprocess.run(
-        ["docker", "run", "--rm", "--entrypoint", "sh", TEMPORAL_SERVER_IMAGE, "-c", script],
+        [
+            "docker",
+            "run",
+            "--rm",
+            "--network",
+            "none",
+            *env,
+            "--entrypoint",
+            "sh",
+            TEMPORAL_SERVER_IMAGE,
+            "-c",
+            script,
+        ],
         capture_output=True,
         text=True,
         timeout=600,
     )
-    if done.returncode != 0:
-        return {}, done.stderr[-400:]
-    doc = yaml.safe_load(done.stdout) or {}
+    if done.returncode != 0 or START_MARK not in done.stdout:
+        return {}, "", done.stderr[-400:]
+    rendered, started = done.stdout.split(START_MARK, 1)
+    doc = yaml.safe_load(rendered) or {}
     archival = doc.get("archival") or {}
     defaults = (doc.get("namespaceDefaults") or {}).get("archival") or {}
-    return {
-        "history": (archival.get("history") or {}).get("state"),
-        "visibility": (archival.get("visibility") or {}).get("state"),
-        "namespace_history": (defaults.get("history") or {}).get("state"),
-        "namespace_visibility": (defaults.get("visibility") or {}).get("state"),
-    }, ""
+    return (
+        {
+            "history": (archival.get("history") or {}).get("state"),
+            "visibility": (archival.get("visibility") or {}).get("state"),
+            "history_read": (archival.get("history") or {}).get("enableRead"),
+            "visibility_read": (archival.get("visibility") or {}).get("enableRead"),
+            "providers": [
+                k for k in ("history", "visibility") if (archival.get(k) or {}).get("provider")
+            ],
+            "namespace_history": (defaults.get("history") or {}).get("state"),
+            "namespace_visibility": (defaults.get("visibility") or {}).get("state"),
+        },
+        started,
+        "",
+    )
 
 
 def main() -> None:
@@ -301,11 +336,26 @@ def main() -> None:
         b"history_node" in plain["temporal"]
         and b"executions_visibility" in plain["temporal_visibility"],
     )
-    states, error = archival_rendered()
+    states, started, error = archival_rendered()
     check(
         "B6",
-        f"the pinned Temporal server image, started through the shipped start.sh's archival-off block and its own template rendering, runs with archival disabled: cluster history and visibility and the namespace defaults ({states or error})",
-        bool(states) and set(states.values()) == {"disabled"},
+        f"the pinned Temporal server image, through the shipped start.sh's archival-off block and its own template rendering, has archival disabled: cluster history and visibility (read off, no provider) and the namespace defaults ({states or error})",
+        bool(states)
+        and {
+            states[k]
+            for k in ("history", "visibility", "namespace_history", "namespace_visibility")
+        }
+        == {"disabled"}
+        and states["history_read"] is False
+        and states["visibility_read"] is False
+        and states["providers"] == [],
+    )
+    check(
+        "B6",
+        f"...and the real temporal-server accepts that config: it passes config validation and stops only at the (absent) database ({started.strip().splitlines()[-1][:160] if started.strip() else error})",
+        bool(started)
+        and "config validation error" not in started
+        and ("dial tcp" in started or "connection refused" in started),
     )
     if FAILURES:
         print("\n".join(FAILURES))

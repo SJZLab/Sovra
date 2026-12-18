@@ -138,7 +138,7 @@ START_SCRIPTS = {
 DISABLE_HEADER = """# FTF-H027-F5 (Control-plane ruling 2026-12-18): no Temporal archival ships. The pinned image's
 # config template turns cluster archival (history and visibility, a filestore provider) on; only the
 # namespace defaults are off, so one namespace API call could archive histories to the container's
-# disk. Exactly those two state lines are set to "disabled" before the entrypoint renders the
+# disk. Cluster archival is turned off (the edit below) before the entrypoint renders the
 # template. A template that is not the pinned image's, or an edit that does not give the expected
 # result, stops the start (fails closed). tests/tasks/test_ftf_h027_f5.py pins this.
 """
@@ -146,10 +146,14 @@ DISABLE_HEADER = """# FTF-H027-F5 (Control-plane ruling 2026-12-18): no Temporal
 # with exactly its two cluster archival state lines set to "disabled" (namespace defaults unchanged:
 # already "disabled"), both read from the image.
 TEMPLATE_SHA256 = "80419b23c3f12a0b62c4b00e2b25644015d711e233481c19a140b7ba33846fe3"
-DISABLED_SHA256 = "01d5669803b743fdcf9d2456f5b01738358e11b8796abeafb2db3cfa339626de"
+DISABLED_SHA256 = "717887c36e7b618f171f045da6b0d46193fae8b338dc9e1c01a375f0cbcdb3ac"
 DISABLE_BLOCK = (ROOT / "infra/internal/temporal/start.sh").read_text(encoding="utf-8").split(
     DISABLE_HEADER, 1
 )[-1].split("\n}\n", 1)[0] + "\n}\n"
+# The edit: both cluster states disabled, both enableRead false, the two filestore provider blocks
+# and the two namespace-default URIs removed -- what Temporal's validator requires of a disabled
+# config (it refuses the server's start otherwise, CI run of #1455 at bdafb181).
+ARCHIVAL_OFF_PROGRAM = '# Temporal accepts a disabled archival config only with enableRead false, no provider, and no\n# namespace-default URI (its own validator refuses anything else at start), so the edit is exactly:\n# both cluster states disabled, both enableRead false, the two filestore provider blocks and the two\n# namespace-default URIs removed. Nothing outside the archival and namespaceDefaults blocks changes.\nTEMPORAL_ARCHIVAL_OFF=\'/^archival:$/,/^namespaceDefaults:$/ {\ns/^    state: "enabled"$/    state: "disabled"/\ns/^    enableRead: true$/    enableRead: false/\n/^    provider:$/d\n/^      filestore:$/d\n/^        fileMode: "0666"$/d\n/^        dirMode: "0766"$/d\n }\n/^namespaceDefaults:$/,/^$/ {\n/^      URI: "file:\\/\\/\\/tmp\\/temporal_archival\\/development"$/d\n/^      URI: "file:\\/\\/\\/tmp\\/temporal_vis_archival\\/development"$/d\n }\'\n'
 # Files a shipped placement is made of (scanned for settings).
 SHIPPED_GLOBS = (
     "infra/internal/compose.yaml",
@@ -281,45 +285,94 @@ def part_b() -> None:
     sys.modules[spec.name] = backup
     spec.loader.exec_module(backup)
 
-    def fake(has_alembic: bool) -> tuple[list[str], Any]:
+    def run(answers: dict[str, list[list[str]]]) -> tuple[dict[str, object], list[str]]:
+        """capture_metadata over a fake `psql`: each query answered by the first key it starts with
+        (the rows exactly as `_psql_rows` returns them, a trailing empty line included)."""
         asked: list[str] = []
 
         def rows(dsn: str, sql: str, *, separator: str = "|") -> list[list[str]]:
             asked.append(sql)
-            if sql.startswith("SELECT to_regclass('public.alembic_version')"):
-                return [["t" if has_alembic else "f"]]
-            if "FROM alembic_version" in sql:
-                if not has_alembic:
-                    raise backup.BackupError('relation "alembic_version" does not exist')
-                return [["0068_head"]]
-            if sql.startswith("SHOW server_version"):
-                return [["16.4"]]
-            if "FROM pg_tables" in sql:
-                return [["executions"], ["history_node"]]
-            return [[""]]
+            for prefix, answer in answers.items():
+                if sql.startswith(prefix):
+                    return answer
+            raise backup.BackupError(f"unexpected query: {sql}")
 
-        return asked, rows
-
-    for has_alembic, revision in ((False, None), (True, "0068_head")):
-        asked, rows = fake(has_alembic)
         real = backup._psql_rows
         backup._psql_rows = rows
         try:
-            metadata = backup.capture_metadata("postgresql://x@h/db", database_name="temporal")
+            return backup.capture_metadata("postgresql://x@h/db", database_name="db"), asked
         except Exception as error:  # noqa: BLE001
-            metadata = {"error": repr(error)}
+            return {"error": repr(error)}, asked
         finally:
             backup._psql_rows = real
-        version_asked = [s for s in asked if "FROM alembic_version" in s]
-        check(
-            "B1",
-            f"a database {'with' if has_alembic else 'without'} Alembic: revision {revision!r}, the version table read only when it exists ({metadata.get('migration_head_revision', metadata)}, {version_asked})",
-            metadata.get("migration_head_revision") == revision
-            and metadata.get("tables") == ["executions", "history_node"]
-            and asked[1].startswith("SELECT to_regclass('public.alembic_version') IS NOT NULL")
-            and version_asked
-            == ([] if not has_alembic else ["SELECT version_num FROM alembic_version;"]),
-        )
+
+    version, exists, revision = "SHOW server_version", "SELECT to_regclass(", "SELECT version_num"
+    tables, forced = "SELECT tablename FROM pg_tables", "SELECT relname FROM pg_class"
+    policies, roles = "SELECT tablename, policyname", "SELECT DISTINCT grantee"
+    # S1: an Alembic database with every kind of row, and the empty rows psql's output carries.
+    rich, asked = run(
+        {
+            version: [["16.4"]],
+            exists: [["t"]],
+            revision: [["0068_head"]],
+            tables: [["executions"], ["history_node"], [""], []],
+            forced: [["executions"], [""]],
+            policies: [["executions", "tenant_isolation"], ["", ""], ["solo"]],
+            roles: [["sovra_app"], [""]],
+        }
+    )
+    check(
+        "B1",
+        f"an Alembic database: every field read, empty and short rows skipped ({rich})",
+        rich
+        == {
+            "postgres_version": "16.4",
+            "migration_head_revision": "0068_head",
+            "tables": ["executions", "history_node"],
+            "rls_forced_tables": ["executions"],
+            "rls_policies": [{"table": "executions", "policy": "tenant_isolation"}],
+            "roles": ["sovra_app"],
+        }
+        and asked[1].startswith("SELECT to_regclass('public.alembic_version') IS NOT NULL")
+        and asked.count("SELECT version_num FROM alembic_version;") == 1,
+    )
+    # S2: a database without Alembic (Temporal's): the version table is never read; every empty
+    # answer gives the empty field, never an error.
+    bare, asked = run(
+        {version: [[]], exists: [["f"]], tables: [[""]], forced: [], policies: [[""]], roles: []}
+    )
+    check(
+        "B1",
+        f"a database without Alembic: no revision and the version table never read; empty answers give empty fields ({bare})",
+        bare
+        == {
+            "postgres_version": "unknown",
+            "migration_head_revision": None,
+            "tables": [],
+            "rls_forced_tables": [],
+            "rls_policies": [],
+            "roles": [],
+        }
+        and not [q for q in asked if "FROM alembic_version" in q],
+    )
+    # S3: an Alembic table that exists with no row: no revision, never an error.
+    empty, _ = run(
+        {
+            version: [],
+            exists: [["t"]],
+            revision: [],
+            tables: [],
+            forced: [],
+            policies: [],
+            roles: [],
+        }
+    )
+    check(
+        "B1",
+        f"an alembic_version table with no row: no revision, no error ({empty})",
+        empty.get("migration_head_revision", "missing") is None
+        and empty.get("postgres_version") == "unknown",
+    )
 
 
 def part_a() -> None:
@@ -329,18 +382,19 @@ def part_a() -> None:
     expected = (
         f"TEMPORAL_TEMPLATE_SHA256={TEMPLATE_SHA256}\n"
         f"TEMPORAL_TEMPLATE_DISABLED_SHA256={DISABLED_SHA256}\n"
-        "disable_archival() {\n"
+        + ARCHIVAL_OFF_PROGRAM
+        + "disable_archival() {\n"
     )
-    edit = """sed '/^archival:$/,/^namespaceDefaults:$/ s/^    state: "enabled"$/    state: "disabled"/' "$t" >"$t.sovra\""""
+    edit = '''sed "$TEMPORAL_ARCHIVAL_OFF" "$t" >"$t.sovra"'''
     check(
         "X6",
         f"the archival-off block is exactly the reviewed text (sha256 {hashlib.sha256(DISABLE_BLOCK.encode()).hexdigest()[:12]})",
         hashlib.sha256(DISABLE_BLOCK.encode()).hexdigest()
-        == "80287eb8d62b8d746a6cde746de76681e9788970afb08d0a3b95c00c2180767e",
+        == "460703d5e1f82fc3fb11657dc263bc195262fa8f00429da6de217922a6b3ba8d",
     )
     check(
         "X6",
-        "the archival-off block names the pinned image's template hash and the result's, and edits only the two cluster state lines (anchored to the archival block)",
+        "the archival-off block names the pinned image's template hash and the result's, and runs exactly the reviewed edit inside the archival and namespaceDefaults blocks",
         DISABLE_BLOCK.startswith(expected)
         and DISABLE_BLOCK.count(edit) == 1
         and DISABLE_BLOCK.count("exit 1") == 2,
