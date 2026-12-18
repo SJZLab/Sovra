@@ -256,6 +256,24 @@ def part_store_missing() -> None:
             "...while a stored None asked as None is the same run (replayed)",
             _find(w) is not None,
         )
+    # a stored value asked as None (a model-less retry of a routed run, say) is never the same run
+    for key in sorted(store.REPLAY_IDENTITY_KEYS):
+        with r5.sqlite_world() as w:
+            r5.record(w, run_input(w, compatibility_tuple=full_compat(**{key: "stored-value"})))
+            asked = {**IDENTITY, key: None}
+            got = r5.code_of(lambda asked=asked: _find(w, identity=asked))
+            check(
+                "MISSING",
+                f"a stored run with {key}='stored-value', the retry asking {key}=None -> evaluation_run_conflict ({got})",
+                got == "evaluation_run_conflict",
+            )
+    with r5.sqlite_world() as w:
+        bad = {**IDENTITY, "extra": "x"}
+        check(
+            "MISSING",
+            "a malformed identity is refused before any read: invalid_evaluation_run even with no run recorded",
+            r5.code_of(lambda: _find(w, identity=bad)) == "invalid_evaluation_run",
+        )
     with r5.sqlite_world() as w:
         r5.record(w, run_input(w, compatibility_tuple=tuple(sorted(IDENTITY.items()))))
         check(
