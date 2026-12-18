@@ -248,10 +248,22 @@ spec:
         - -c
         - >-
           ip addr add {METADATA_V4}/32 dev eth0 2>/dev/null;
-          ip -6 addr add {METADATA_V6}/128 dev eth0 nodad 2>/dev/null;
-          mkdir -p /www && echo ok > /www/index.html &&
-          httpd -p [{METADATA_V6}]:80 -h /www &&
+          ip -6 addr add {METADATA_V6}/128 dev eth0;
+          ip addr show dev eth0 | grep -q 'inet {METADATA_V4}/' &&
+          ip -6 addr show dev eth0 | grep -q 'inet6 {METADATA_V6}/' &&
+          mkdir -p /www && echo ok > /www/index.html && n=0 &&
+          until httpd -p [{METADATA_V6}]:80 -h /www; do
+          n=$((n+1)); [ $n -lt 30 ] || exit 1; sleep 1; done &&
           exec httpd -f -p {METADATA_V4}:80 -h /www
+      readinessProbe:
+        exec:
+          command:
+            - sh
+            - -c
+            - >-
+              wget -q -T 2 -O /dev/null http://{METADATA_V4}/ &&
+              wget -q -T 2 -O /dev/null http://[{METADATA_V6}]/
+        periodSeconds: 2
 """,
             f"""
 apiVersion: v1
@@ -482,16 +494,23 @@ def main() -> int:
         )
         # FTF-H027-F7: the metadata listener (hostNetwork + NET_ADMIN) must come up and be
         # reachable at baseline; one that is not FAILS the job (never BLOCKED_EXTERNAL).
-        kubectl(
-            "-n",
-            NAMESPACE,
-            "wait",
-            "--for=condition=Ready",
-            "pod/fake-metadata",
-            "--timeout=90s",
-            check_rc=False,
-            timeout=110,
+        metadata_ready = (
+            kubectl(
+                "-n",
+                NAMESPACE,
+                "wait",
+                "--for=condition=Ready",
+                "pod/fake-metadata",
+                "--timeout=90s",
+                check_rc=False,
+                timeout=110,
+            ).returncode
+            == 0
         )
+        if not metadata_ready:
+            logs = kubectl("-n", NAMESPACE, "logs", "pod/fake-metadata", check_rc=False)
+            print(logs.stdout[-2000:], logs.stderr[-2000:])
+        check("the metadata listener (v4 and v6 addresses bound) is Ready", metadata_ready)
         sa = f"system:serviceaccount:{NAMESPACE}:{accounts[0]['metadata']['name']}"
         rbac = {
             verb_resource: kubectl(
