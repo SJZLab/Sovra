@@ -26,6 +26,7 @@ import {
   datasetSourceConnectionsUrl,
 } from "../components/dataset-factory/dataset_source_selector_purpose_authorization_ui";
 import { vocabLabel } from "../components/dataset-factory/dataset_source_selector_purpose_authorization_ui";
+import { serverFailureText } from "../components/ui";
 
 // FTF-H012-P5: an S3 source is configured in the form; this fills its settings and credentials.
 function fillS3Settings(secret = "super-secret-token"): void {
@@ -154,7 +155,10 @@ test("FTF-UX02 r2 severity-2 (required): a list-fetch error is announced (role=a
   );
 
   const alertEl = await screen.findByRole("alert");
-  expect(alertEl.textContent).toBe("internal error");
+  // FTF-LOOP-2-T-W2: a 5xx shows the shared server text (what happened + wait and retry), never
+  // the backend's own detail.
+  expect(alertEl.textContent).toBe(serverFailureText(500, "internal error", "en"));
+  expect(alertEl.textContent).not.toContain("internal error");
 });
 
 test("FTF-UX02 r2: the new-connection chrome (heading, labels, buttons) is bilingual, not hardcoded English", async () => {
@@ -571,9 +575,13 @@ test("a real list-fetch failure surfaces the server error, not a silent empty li
     }),
   );
 
+  // FTF-LOOP-2-T-W2: the 5xx is surfaced as the shared server text, not the raw detail.
   await waitFor(() =>
-    expect(screen.getByTestId("dataset-source-list-error").textContent).toBe("internal error"),
+    expect(screen.getByTestId("dataset-source-list-error").textContent).toBe(
+      serverFailureText(500, "internal error", "en"),
+    ),
   );
+  expect(screen.queryByTestId("dataset-source-empty-state")).toBeNull();
 });
 
 // ---------------------------------------------------------------------------
@@ -1084,7 +1092,27 @@ test("FTF-UX02 r2 pre-review r2 finding 2: the selected connection's name in the
   });
 });
 
-test("FTF-UX02 r2 pre-review r2 finding 4 (F4e-UNPINNED): a 5xx with no server detail shows the bilingual retry message, not raw 'request failed (N)'", async () => {
+test("FTF-UX02 r2 pre-review r2 finding 4 (F4e-UNPINNED): a failure with no server detail shows the bilingual retry message (a 5xx: the shared server text), never raw 'request failed (N)'", async () => {
+  vi.stubGlobal(
+    "fetch",
+    mockFetch({
+      list: () => ({ ok: false, status: 404, json: async () => ({}) }),
+    }),
+  );
+  const view = render(
+    createElement(DatasetSourceSelectorPurposeAuthorizationUi, {
+      apiBaseUrl: API_BASE,
+      organizationId: ORG_ID,
+      projectId: PROJECT_ID,
+    }),
+  );
+  await waitFor(() =>
+    expect(screen.getByTestId("dataset-source-list-error").textContent).toBe(
+      "Something went wrong loading this. You can retry.",
+    ),
+  );
+  // FTF-LOOP-2-T-W2: a 5xx with no detail is the shared server text (never raw "request failed").
+  view.unmount();
   vi.stubGlobal(
     "fetch",
     mockFetch({
@@ -1100,7 +1128,7 @@ test("FTF-UX02 r2 pre-review r2 finding 4 (F4e-UNPINNED): a 5xx with no server d
   );
   await waitFor(() =>
     expect(screen.getByTestId("dataset-source-list-error").textContent).toBe(
-      "Something went wrong loading this. You can retry.",
+      serverFailureText(503, null, "en"),
     ),
   );
 });
@@ -1225,6 +1253,25 @@ test("FTF-UX02 r2 pre-review r2 finding 4 (SERVER-DETAIL-ENGLISH-IN-AR): an unre
 });
 
 test("FTF-UX02 r2 pre-review r2 finding 4 (SERVER-DETAIL-ENGLISH-IN-AR): English locale is unaffected -- the server's own detail still shows verbatim", async () => {
+  // FTF-LOOP-2-T-W2: a 5xx now shows the shared server text in both languages, so the verbatim
+  // English detail is pinned on a non-5xx answer (422), and the 5xx on the shared text.
+  vi.stubGlobal(
+    "fetch",
+    mockFetch({
+      list: () => ({ ok: false, status: 422, json: async () => ({ detail: "internal error" }) }),
+    }),
+  );
+  render(
+    createElement(DatasetSourceSelectorPurposeAuthorizationUi, {
+      apiBaseUrl: API_BASE,
+      organizationId: ORG_ID,
+      projectId: PROJECT_ID,
+    }),
+  );
+  await waitFor(() =>
+    expect(screen.getByTestId("dataset-source-list-error").textContent).toBe("internal error"),
+  );
+  cleanup();
   vi.stubGlobal(
     "fetch",
     mockFetch({
@@ -1239,7 +1286,9 @@ test("FTF-UX02 r2 pre-review r2 finding 4 (SERVER-DETAIL-ENGLISH-IN-AR): English
     }),
   );
   await waitFor(() =>
-    expect(screen.getByTestId("dataset-source-list-error").textContent).toBe("internal error"),
+    expect(screen.getByTestId("dataset-source-list-error").textContent).toBe(
+      serverFailureText(500, "internal error", "en"),
+    ),
   );
 });
 
@@ -1267,7 +1316,28 @@ test("FTF-UX02 r2 pre-review r3 (coverage): the Arabic network-error retry messa
   );
 });
 
-test("FTF-UX02 r2 pre-review r3 (coverage): the Arabic request-failed retry message is the exact catalogue translation when the server sends no detail", async () => {
+test("FTF-UX02 r2 pre-review r3 (coverage): the Arabic request-failed retry message is the exact catalogue translation when the server sends no detail (a 5xx: the shared Arabic server text)", async () => {
+  vi.stubGlobal(
+    "fetch",
+    mockFetch({
+      list: () => ({ ok: false, status: 404, json: async () => ({}) }),
+    }),
+  );
+  const view = render(
+    createElement(DatasetSourceSelectorPurposeAuthorizationUi, {
+      apiBaseUrl: API_BASE,
+      organizationId: ORG_ID,
+      projectId: PROJECT_ID,
+      locale: "ar",
+    }),
+  );
+  await waitFor(() =>
+    expect(screen.getByTestId("dataset-source-list-error").textContent).toBe(
+      "حدث خطأ أثناء التحميل. يمكنك إعادة المحاولة.",
+    ),
+  );
+  // FTF-LOOP-2-T-W2: a 5xx with no detail is the shared server text (never raw "request failed").
+  view.unmount();
   vi.stubGlobal(
     "fetch",
     mockFetch({
@@ -1284,7 +1354,7 @@ test("FTF-UX02 r2 pre-review r3 (coverage): the Arabic request-failed retry mess
   );
   await waitFor(() =>
     expect(screen.getByTestId("dataset-source-list-error").textContent).toBe(
-      "حدث خطأ أثناء التحميل. يمكنك إعادة المحاولة.",
+      serverFailureText(503, null, "ar"),
     ),
   );
 });

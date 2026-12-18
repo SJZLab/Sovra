@@ -4,7 +4,7 @@
  * sibling `strings_*.ts` file; this file owns only the mechanism.
  */
 import { rbacText } from "../ui/rbac";
-import { isDatabaseBusy, resolveLocale, serverFailureText, type Locale } from "../ui";
+import { isServerFailure, resolveLocale, serverFailureText, type Locale } from "../ui";
 
 export type CatalogueEntry = { readonly en: string; readonly ar: string };
 
@@ -76,10 +76,6 @@ const FAILURE_WORDS = {
     en: "The request failed ({status}). Try again; if it keeps happening, contact your administrator.",
     ar: "فشل الطلب ({status}). حاول مرة أخرى، وإذا استمرت المشكلة فتواصل مع المسؤول.",
   },
-  server: {
-    en: "The service had a problem ({status}). Wait a minute, then try again.",
-    ar: "واجهت الخدمة مشكلة ({status}). انتظر دقيقة ثم حاول مرة أخرى.",
-  },
 } as const satisfies Record<string, CatalogueEntry>;
 
 const failureWord = makeT(FAILURE_WORDS);
@@ -101,11 +97,11 @@ export function failureMessage(failure: Failure, locale: Locale | string = "en")
       // English developer sentence, neither of which a user can act on or read in Arabic.
       if (failure.status === 401) return failureWord("unauthenticated", locale);
       if (failure.status === 403) return failureWord("forbidden", locale);
-      // FTF-LOOP-2-T-W: a busy database says so (the shared text); any other 5xx is unchanged.
-      if (isDatabaseBusy(failure.status, failure.detail)) {
+      // FTF-LOOP-2-T-W2: every 5xx is the shared server text -- a busy or unreachable database says
+      // so, any other names the status -- and the detail only selects the text, never shown.
+      if (isServerFailure(failure.status)) {
         return serverFailureText(failure.status, failure.detail, resolveLocale(locale));
       }
-      if (failure.status >= 500) return failureWord("server", locale, { status: failure.status });
       return failureWord("other", locale, { status: failure.status });
     }
   }
@@ -151,8 +147,8 @@ export function safeFailureMessage(failure: Failure, locale: Locale | string = "
     case 502:
     case 503:
     case 504:
-      // FTF-LOOP-2-T-W: the detail is passed on only for a 5xx, where it selects shared text
-      // (`database_busy`) and is never shown itself.
+      // FTF-LOOP-2-T-W2: the detail is passed on only for a 5xx, where it selects the shared text
+      // (`database_busy`, `database_unavailable` or generic) and is never shown itself.
       return failureMessage(
         {
           kind: "http",

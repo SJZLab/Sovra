@@ -39,6 +39,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -57,6 +58,8 @@ def _load(name: str, rel: str) -> Any:
 
 k3 = _load("ftf1004p3i_for_1006p2b", "tests/integration/test_ftf_1004_p3_byoc_lora.py")
 local = _load("ftf1006p2bi_for_byoc", "tests/integration/test_ftf_1006_p2b_tool_serving.py")
+from workers.deploy import byoc_serving as bs  # noqa: E402
+
 p4i = k3.p4i
 
 FAILURES: list[str] = []
@@ -151,6 +154,7 @@ def served(owner: Any, env: dict[str, str], ids: dict[str, Any]) -> None:
         diagnose()
         return
     lease = row["provider_ref"]
+    p4i.report_timings("byoc-tools", lease)
     name = row["endpoint"].split(".")[0]
     seen = tool_request(f"http://{name}.{p4i.NS}.svc:8100")
     check(
@@ -273,16 +277,35 @@ def negative(owner: Any, env: dict[str, str], ids: dict[str, Any]) -> None:
             "n-mismatch: objects gone and the lease released",
             p4i.objects_for(lease) == [] and p4i.lease_released(owner, lease),
         )
-    # an engine whose parser does not parse the auto call: never Ready
-    short = {**env, "SOVRA_SERVING_STARTUP_TIMEOUT_S": "60"}
+    # an engine whose parser does not parse the auto call: never Ready.
+    # FTF-1006-P2b-A2-F1 (Law 15: 60 s before, the stand-in pod's own 30 s deadline ending first):
+    # every margin at its default (30 s buffer, a 55 s probe round, 30 s stop grace, one poll),
+    # only the controller's startup timeout shortened from 900 s to 240 s (the margin is absolute,
+    # so the two deadlines keep their default order). The pod's deadline is the absolute one in its
+    # plan, never the stand-in's own: the schedule and pull come out of its budget, it ends first,
+    # and the controller records the pod's own code well inside its 240 s.
+    short = {**env, "SOVRA_SERVING_STARTUP_TIMEOUT_S": "240"}
+    short.pop("SOVRA_SERVING_POD_DEADLINE_BUFFER_S", None)
+    derived = bs.settings_from_environment(short)
+    began = time.monotonic()
     rc, answer, lines = start(short, "n-text-auto", ids["tools"], mode="tool_text_auto")
+    took = time.monotonic() - began
     lease = (answer.get("deployment") or {}).get("provider_ref", "")
     check(
         "wrong-parser",
-        f"an engine that answers the auto call as text never reads Ready: FAILED startup_timeout ({rc} {answer.get('status')} {answer.get('code')})",
+        f"at the default buffer the pod's deadline is set ahead of the controller's close by "
+        f"its margin ({derived.pod_deadline_buffer_s} {derived.pod_deadline_margin_s})",
+        derived.pod_deadline_buffer_s == 30.0
+        and derived.pod_deadline_margin_s == 30.0 + 55.0 + 30.0 + derived.poll_interval_s,
+    )
+    check(
+        "wrong-parser",
+        # FTF-1006-P2b-A2 (Law 15: `startup_timeout` before): the round trip's own code
+        f"an engine that answers the auto call as text never reads Ready: FAILED tool_call_in_text, the pod's own ending read before the controller's 240 s ({rc} {answer.get('status')} {answer.get('code')} after {took:.0f} s)",
         rc != 0
-        and (answer.get("status"), answer.get("code")) == ("FAILED", "startup_timeout")
-        and not any(e.get("event") == "ready" for e in lines),
+        and (answer.get("status"), answer.get("code")) == ("FAILED", "tool_call_in_text")
+        and not any(e.get("event") == "ready" for e in lines)
+        and took < 240.0,
     )
     if lease:
         check(

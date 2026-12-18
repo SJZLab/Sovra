@@ -50,6 +50,8 @@ import json
 import logging
 import sys
 import uuid
+from collections.abc import Callable
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -247,8 +249,11 @@ def _store_credential_and_config(
     connection_id: uuid.UUID,
     credential: str | None,
     connection_config: dict[str, object] | None,
+    stored: list[str] | None = None,
 ) -> tuple[str | None, str | None]:
-    """The one place this task ever writes to the real secret backend.
+    """The one place this task ever writes to the real secret backend. Each field whose write
+    completed is appended to `stored` (FTF-H012-F5: a create that stored nothing has nothing to
+    remove).
     Returns `(credential_secret_ref, connection_config_encrypted_ref)`,
     each `None` if the caller supplied nothing for that field. Both fields
     share one real KV v2 path (`<organization_id>/<connection_id>`),
@@ -274,6 +279,8 @@ def _store_credential_and_config(
             field="credential",
             value=credential,
         )
+        if stored is not None:
+            stored.append("credential")
     if connection_config is not None:
         config_ref = store_secret_ref(
             config=secret_manager_config,
@@ -282,6 +289,8 @@ def _store_credential_and_config(
             field="config_json",
             value=json.dumps(connection_config, sort_keys=True),
         )
+        if stored is not None:
+            stored.append("config_json")
     return credential_ref, config_ref
 
 
@@ -305,6 +314,75 @@ def _discard_secrets(
             "could not remove the secrets of a failed dataset source create (%s): %s",
             connection_id,
             type(exc).__name__,
+        )
+
+
+@dataclass(frozen=True)
+class CreatedConnectionSecrets:
+    """FTF-H012-F6: what a create's cleanup needs, read from the new row while its session is
+    open (before the COMMIT). After a COMMIT that went through and then raised, the ORM row is
+    expired and detached: reading it then fails, so the cleanup never reads the row object."""
+
+    connection_id: uuid.UUID
+    organization_id: uuid.UUID
+    holds_secrets: bool
+
+
+def created_connection_secrets(connection: DatasetSourceConnection) -> CreatedConnectionSecrets:
+    return CreatedConnectionSecrets(
+        connection_id=connection.id,
+        organization_id=connection.organization_id,
+        holds_secrets=bool(
+            connection.credential_secret_ref or connection.connection_config_encrypted_ref
+        ),
+    )
+
+
+def _definitely_uncommitted(
+    fresh_session: Callable[[], AbstractContextManager[Session]],
+    context: TenantContext,
+    connection: CreatedConnectionSecrets,
+) -> bool:
+    """FTF-H012-F6: True only when a fresh session (the caller's own tenant scope) definitely reads
+    no row with this connection's id. A COMMIT that raised may still have committed (the server
+    committed, then the connection dropped): the row then exists and its secrets must stay. A
+    check that fails is not an answer, so it is False (keep: the backstop sweep owns what is
+    left) and logged by exception class only."""
+    try:
+        with fresh_session() as session:
+            statement = select(DatasetSourceConnection.id).where(
+                DatasetSourceConnection.id == connection.connection_id
+            )
+            found = execute_tenant_scoped(session, context.organization_id, statement).first()
+    except Exception as exc:  # noqa: BLE001 -- an unknown outcome keeps the secrets
+        _LOGGER.warning(
+            "could not tell whether dataset source %s was committed; its secrets are kept: %s",
+            connection.connection_id,
+            type(exc).__name__,
+        )
+        return False
+    return found is None
+
+
+def discard_connection_secrets(
+    secret_manager_config: OpenBaoConfig | None,
+    connection: CreatedConnectionSecrets,
+    *,
+    fresh_session: Callable[[], AbstractContextManager[Session]],
+    context: TenantContext,
+) -> None:
+    """FTF-H012-F5: best-effort removal of a created connection's secrets when its create was not
+    committed after all (the caller's COMMIT, or anything after the create, failed). Nothing to do
+    for a connection that holds no secret ref; a failure to remove is logged, never raised over
+    the caller's own error. FTF-H012-F6: removed only when a fresh session reads no such row (a
+    COMMIT error is ambiguous: the row may have been committed, and its secrets are then kept)."""
+    if (
+        connection.holds_secrets
+        and secret_manager_config is not None
+        and _definitely_uncommitted(fresh_session, context, connection)
+    ):
+        _discard_secrets(
+            secret_manager_config, connection.organization_id, connection.connection_id
         )
 
 
@@ -352,6 +430,7 @@ def create_dataset_source_connection(
     if connection_config is not None:
         validate_connection_config(source_type, connection_config)
     connection_id = uuid.uuid4()
+    stored: list[str] = []
     try:
         return _store_and_insert(
             session,
@@ -366,12 +445,14 @@ def create_dataset_source_connection(
             connection_config=connection_config,
             secret_manager_config=secret_manager_config,
             actor=actor,
+            stored=stored,
         )
     except BaseException:
-        # FTF-H012-F2: a write that failed (or timed out) may still have landed, so anything
-        # this create may have stored is removed; the caller's transaction drops the row.
-        wrote = credential is not None or connection_config is not None
-        if wrote and secret_manager_config is not None:
+        # FTF-H012-F2: what this create stored is removed; the caller's transaction drops the
+        # row. FTF-H012-F5: only once a field's write completed -- a backend that is down or
+        # refuses the first write leaves nothing to remove (no request, no warning). A write that
+        # landed but whose answer was lost is left to the reconciliation sweep (FTF-H012-F5 A2).
+        if stored and secret_manager_config is not None:
             _discard_secrets(secret_manager_config, context.organization_id, connection_id)
         raise
 
@@ -390,6 +471,7 @@ def _store_and_insert(
     connection_config: dict[str, object] | None,
     secret_manager_config: OpenBaoConfig | None,
     actor: ActorInfo,
+    stored: list[str],
 ) -> DatasetSourceConnection:
     credential_ref, config_ref = _store_credential_and_config(
         secret_manager_config=secret_manager_config,
@@ -397,6 +479,7 @@ def _store_and_insert(
         connection_id=connection_id,
         credential=credential,
         connection_config=connection_config,
+        stored=stored,
     )
     connection = DatasetSourceConnection(
         id=connection_id,

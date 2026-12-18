@@ -445,6 +445,10 @@ Each value was traced in the code (read-only research, FTF-H012-P4-F1).
 **Change.**
 - The API process's one engine (`apps/api/app/main.py`) connects with `options=-c lock_timeout=5000` (`app/db/database_busy.py`, `api_engine_connect_args`).
 - A lock wait that reaches the bound (SQLSTATE 55P03), or a pool with no free connection within its `pool_timeout` (SQLAlchemy defaults: pool_size 5, max_overflow 10, pool_timeout 30 s), answers 503 `database_busy` with `Retry-After: 5`, through app-level handlers.
+- Error codes a client may see for a database outage (the web shows each in the shared server-failure text, `apps/web/components/ui/errors.ts` `serverError`):
+  - `database_busy` (503, `Retry-After: 5`): a lock wait (55P03) or statement (57014, FTF-LOOP-2-T-F1) past its bound, or no free pooled connection.
+  - `database_unavailable` (503, `Retry-After: 5`; FTF-LOOP-0-F1): the database cannot be reached right now — a refused or lost connection (no SQLSTATE, class 08 or 53, 57P01-03, an invalidated connection). Answered by `require_role` and the my-role guard during the role lookup (`lookup_role_or_outage`) (FTF-LOOP-0-F1, PR #1496); app-wide, every other role lookup and the sign-in callback since FTF-LOOP0-F2 (see the FTF-LOOP0-F2 section below).
+  - No `packages/contracts/openapi/*-interface.yaml` lists either code yet: they are cross-cutting answers of the API process, not per-route contracts.
 - Any other database error is unchanged (a 500).
 - Not changed:
   - workers' engines and the shared `create_platform_engine`;
@@ -667,3 +671,35 @@ Everything else is per request: the session (`tenant_scoped_session_for`, a fres
 - Proofs (extending the existing LOOP-2-T proofs, with no new CI step):
   - `tests/tasks/test_ftf_loop2t.py`: A (the options and constants, `is_database_busy`), H (57014 answers 503), M (the claim re-raises 55P03 and 57014, and refuses P0001, 23514 and a driver error without SQLSTATE);
   - `tests/integration/test_ftf_loop2t_database_busy.py`: M (the real `create_app()` engine shows `statement_timeout` 30 s); S (with the bounds swapped, a PATCH on a held row is cancelled at 2 s into 503 `database_busy` with `Retry-After: 5`, and the row is unchanged).
+
+## FTF-LOOP-0-F1 and FTF-LOOP0-F2: a database the API cannot reach
+
+- `database_unavailable` (503, `Retry-After: 5`, `app/db/database_busy.py` `is_database_unavailable`): a refused or lost connection, meaning one of:
+  - no SQLSTATE;
+  - class 08 or 53;
+  - 57P01-03;
+  - an invalidated connection.
+- Answered by:
+  - `require_role` and the my-role guard (`lookup_role_or_outage`, FTF-LOOP-0-F1);
+  - FTF-LOOP0-F2: app-wide by `install_database_busy_handler`;
+  - FTF-LOOP0-F2: every other role lookup (the evaluation suite's member lookup and the reviewer sync; an AST walk in `tests/tasks/test_loop_0.py` part G finds no role lookup outside the helper);
+  - FTF-LOOP0-F2: the sign-in callback, with a 303 to `/?login=database_unavailable`, a closed front-door value.
+- Each is logged once as a warning carrying the driver error's type and SQLSTATE only, never its message (which can carry a host or role). So a permanent misconfiguration, such as a wrong password (also no SQLSTATE), stays visible even though it is answered as transient.
+- Proofs:
+  - `tests/tasks/test_ftf_loop2t.py` H (app-wide, with the log line) and F (the callback);
+  - `tests/tasks/test_loop_0.py` E and G;
+  - `tests/integration/test_ftf_loop2t_database_busy.py` C and R, live, against a port nothing listens on.
+- FTF-LOOP0-F2, control-plane additions (A2, A6):
+  - **A2:** "unavailable" means connection loss only. That is one of:
+    - an invalidated connection;
+    - class 08 or 53;
+    - 57P01-03;
+    - a no-SQLSTATE `OperationalError` raised while connecting (no statement).
+
+    A no-SQLSTATE `OperationalError` from a statement on a live connection (psycopg's "another command is already in progress") is a bug and stays a 500.
+  - **A6:** a connection lost during COMMIT answers 503 `database_outcome_unknown` with **no** `Retry-After`, because the write may have landed and a client following the hint could duplicate it.
+    - Detection: SQLAlchemy's `commit` connection event marks the connection, and the `handle_error` event tags a driver error raised on it with no statement of its own.
+    - A commit that failed with the connection still up (a deferred constraint) has a known outcome and is unchanged.
+    - Losses before COMMIT keep `database_unavailable` with `Retry-After`.
+    - The web says so in en/ar: "…cannot tell whether your change was saved. Check the current state before you try again." (verify-state).
+    - Live proof: `test_ftf_loop2t_database_busy.py` R, with a backend terminated while a deferred trigger holds its COMMIT, compared with the same termination on the INSERT.

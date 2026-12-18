@@ -166,7 +166,7 @@ import {
   useSingleFlight,
   type UiError,
   accessError,
-  isDatabaseBusy,
+  isServerFailure,
   serverError,
 } from "../ui";
 import { dirFor, phrase, resolveLocale, type Locale } from "../ui/phrases";
@@ -285,7 +285,7 @@ async function readErrorDetail(response: Response, locale: Locale): Promise<UiEr
       const access = accessError(body.detail, locale);
       if (access) return access;
       // FTF-LOOP-2-T-W: a busy database is the shared busy text, never the raw code.
-      if (isDatabaseBusy(response.status, body.detail)) {
+      if (isServerFailure(response.status)) {
         return serverError(response.status, body.detail, locale);
       }
       return uiError(body.detail, kind);
@@ -293,6 +293,9 @@ async function readErrorDetail(response: Response, locale: Locale): Promise<UiEr
   } catch {
     // fall through to the generic message below
   }
+  // FTF-LOOP-2-T-W2: a 5xx with no readable code (an HTML or empty 502/504) is the shared server
+  // text, never "request failed" with "check your connection".
+  if (isServerFailure(response.status)) return serverError(response.status, null, locale);
   return uiError(phrase("requestFailedTemplate", locale, { status: response.status }), kind);
 }
 

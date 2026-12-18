@@ -32,6 +32,12 @@ E  FTF-LOOP-0-F1: a database outage during the role lookup is a typed 503 from t
    programming or interface error with no SQLSTATE (the connection is fine) and a non-database
    error still surface as themselves.
 
+G  FTF-LOOP0-F2: every role lookup in apps/api goes through `lookup_role_or_outage` -- an AST
+   walk finds no other call to a `role_lookup` (the evaluation suite's member lookup and the
+   reviewer sync included); the evaluation suite's member lookup answers a busy or unreachable
+   database as the typed 503 and lets a programming error surface; and the walk is shown able
+   to fail on a demo module that calls the lookup directly.
+
 The live proof (real server process, PostgreSQL holding the lookup) is
 tests/integration/test_loop_0_role_lookup_off_loop.py; FTF-LOOP-0-F1's live outages (a refused
 connection, an exhausted pool, a statement and a lock past their bounds, a terminated backend)
@@ -567,6 +573,10 @@ def part_e() -> None:
     def op(sqlstate: str | None) -> OperationalError:
         return OperationalError("SELECT role FROM memberships", {}, _Driver(sqlstate))
 
+    def refused() -> OperationalError:
+        # A connection the pool could not open: SQLAlchemy raises it with no statement.
+        return OperationalError(None, None, _Driver(None))
+
     import app.db.database_busy as _busy
 
     busy: Any = _busy
@@ -597,7 +607,7 @@ def part_e() -> None:
         ("a lock wait past the bound (55P03)", op("55P03"), "database_busy"),
         ("a statement past the bound (57014)", op("57014"), "database_busy"),
         ("no free pooled connection", PoolTimeoutError("QueuePool limit"), "database_busy"),
-        ("a refused connection (no SQLSTATE)", op(None), "database_unavailable"),
+        ("a refused connection (no SQLSTATE, no statement)", refused(), "database_unavailable"),
         ("a lost connection (08006)", op("08006"), "database_unavailable"),
         ("a connection never made (08001)", op("08001"), "database_unavailable"),
         ("an administrator shutdown (57P01)", op("57P01"), "database_unavailable"),
@@ -610,6 +620,32 @@ def part_e() -> None:
             "database_unavailable",
         ),
     )
+    # FTF-LOOP0-F2: the guard path logs an unreachable database once, by type and SQLSTATE only.
+    import logging
+
+    records: list[logging.LogRecord] = []
+
+    class _Keep(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record)
+
+    keep = _Keep()
+    logging.getLogger("app.db.database_busy").addHandler(keep)
+    try:
+        state["raise"] = refused()
+        got = call(lenient, "get", f"/organizations/{ORG_A}/things", None)
+        logged = [r.getMessage() for r in records]
+        check(
+            "E",
+            f"the guard logs a refused connection once, without the driver message: {logged}",
+            got.status_code == 503
+            and len(records) == 1
+            and records[0].levelno == logging.WARNING
+            and "_Driver" in logged[0]
+            and "driver error text" not in logged[0],
+        )
+    finally:
+        logging.getLogger("app.db.database_busy").removeHandler(keep)
     for label, exc, code in outages:
         state["raise"] = exc
         for route, method, path, body in routes:
@@ -622,6 +658,20 @@ def part_e() -> None:
                 and got.json() == {"detail": code}
                 and got.headers.get("retry-after") == "5",
             )
+    # FTF-LOOP0-F2 (A6): a connection lost during the lookup's COMMIT is outcome-unknown: 503
+    # database_outcome_unknown with no Retry-After.
+    lost = OperationalError(None, None, _Driver("57P01"), connection_invalidated=True)
+    lost.sovra_commit_outcome_unknown = True  # type: ignore[attr-defined]
+    state["raise"] = lost
+    got = call(lenient, "get", f"/organizations/{ORG_A}/things", None)
+    check(
+        "E",
+        f"require_role: a connection lost during COMMIT answers {got.status_code} {got.text} "
+        f"Retry-After={got.headers.get('retry-after')}",
+        got.status_code == 503
+        and got.json() == {"detail": "database_outcome_unknown"}
+        and "retry-after" not in got.headers,
+    )
     surfaces: tuple[tuple[str, BaseException], ...] = (
         ("an undefined table (42P01)", ProgrammingError("SELECT", {}, _Driver("42P01"))),
         ("an undefined column (42703)", ProgrammingError("SELECT", {}, _Driver("42703"))),
@@ -638,6 +688,9 @@ def part_e() -> None:
             InterfaceError("SELECT", {}, _Driver(None)),
         ),
         ("another operational SQLSTATE (40001)", op("40001")),
+        # FTF-LOOP0-F2: no SQLSTATE on a live connection (a statement ran) is a bug, not an
+        # outage -- e.g. psycopg's "another command is already in progress".
+        ("a no-SQLSTATE error from a statement on a live connection", op(None)),
         ("a non-database error", RuntimeError("bug")),
     )
     for label, exc in surfaces:
@@ -657,11 +710,86 @@ def part_e() -> None:
             )
 
 
+# --------------------------------------------------------------------------------------- G
+def _direct_role_lookup_calls(source: str, name: str) -> list[str]:
+    """Calls to a `role_lookup` (any name ending in `role_lookup`) outside
+    `lookup_role_or_outage`, as `module:line`."""
+    import ast
+
+    tree = ast.parse(source)
+    allowed: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name == "lookup_role_or_outage":
+            allowed |= {id(n) for n in ast.walk(node)}
+    found = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or id(node) in allowed:
+            continue
+        func = node.func
+        called = func.id if isinstance(func, ast.Name) else getattr(func, "attr", "")
+        if called.endswith("role_lookup") and called not in {"build_role_lookup"}:
+            found.append(f"{name}:{node.lineno}")
+    return found
+
+
+def part_g() -> None:
+    from sqlalchemy.exc import OperationalError, ProgrammingError
+
+    from app.evaluation import evaluation_suite_routes as suites
+
+    api = ROOT / "apps" / "api" / "app"
+    direct = [
+        hit
+        for path in sorted(api.rglob("*.py"))
+        for hit in _direct_role_lookup_calls(
+            path.read_text(encoding="utf-8"), str(path.relative_to(api))
+        )
+    ]
+    check(
+        "G", f"no role lookup in apps/api bypasses lookup_role_or_outage ({direct})", direct == []
+    )
+    demo = "def f(role_lookup):\n    return role_lookup('i', 's', 'o')\n"
+    check(
+        "G",
+        "the walk refuses a demo module that calls a role lookup directly",
+        _direct_role_lookup_calls(demo, "demo.py") == ["demo.py:2"],
+    )
+
+    principal = AuthenticatedPrincipal(issuer="https://idp.example", subject="admin")
+    ctx = AuthorizedContext(
+        principal=principal, organization_id=ORG_A, role=Role.ORGANIZATION_ADMIN
+    )
+    for label, exc, want in (
+        ("a lock wait past the bound", OperationalError("SELECT", {}, _Driver("55P03")), 503),
+        ("a refused connection", OperationalError(None, None, _Driver(None)), 503),
+        ("a programming error", ProgrammingError("SELECT", {}, _Driver("42P01")), None),
+    ):
+
+        def lookup(_i: str, _s: str, _o: uuid.UUID, exc: BaseException = exc) -> Role | None:
+            raise exc
+
+        member = suites._member_lookup_for(ctx, lookup)
+        try:
+            member(ORG_A, "reviewer")
+            got: Any = "returned"
+        except HTTPException as caught:
+            got = (caught.status_code, caught.detail)
+        except BaseException as caught:  # noqa: BLE001
+            got = "itself" if caught is exc else type(caught).__name__
+        expected = (
+            (want, "database_busy" if "lock" in label else "database_unavailable")
+            if want
+            else "itself"
+        )
+        check("G", f"evaluation suite member lookup: {label} -> {got}", got == expected)
+
+
 def main() -> int:
     part_d()
     part_b()
     part_t()
     part_e()
+    part_g()
     if FAILURES:
         print(f"{CID} task proof: {len(FAILURES)} failed")
         return 1

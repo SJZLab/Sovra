@@ -2006,6 +2006,29 @@ def run_faults() -> None:
         )
 
 
+# FTF-H027-F10 (blocked-egress counters) is its own file, run from here so this gate step runs it,
+# and is selected for it: the step runs when its test file names a changed file. Its inputs:
+# apps/api/app/services/private_boundary_evidence.py,
+# packages/security/zero_egress_qualification_report.py,
+# tests/tasks/test_ftf_h027_p3c2.py (its helpers), tests/integration/boundary_evidence_probe.py.
+F10_SUITE = ROOT / "tests/tasks/test_ftf_h027_f10.py"
+
+
+def test_blocked_egress_counters() -> None:
+    """FTF-H027-F10 (tests/tasks/test_ftf_h027_f10.py) passes, in its own process (its counters
+    are process-wide)."""
+    proc = subprocess.run(
+        [sys.executable, str(F10_SUITE)], capture_output=True, text=True, timeout=900
+    )
+    tail = (proc.stdout + proc.stderr).strip().splitlines()[-12:]
+    check(
+        "FTF-H027-F10",
+        "the blocked-egress counter suite passes (tests/tasks/test_ftf_h027_f10.py): "
+        + " | ".join(tail),
+        proc.returncode == 0,
+    )
+
+
 def main() -> int:
     test_manifest()
     test_classification()
@@ -2014,6 +2037,8 @@ def main() -> int:
     test_telemetry()
     test_payload()
     test_failure_and_identity()
+    if os.environ.get("FTFH027_SUITE_FAULT") != "1":
+        test_blocked_egress_counters()
     if os.environ.get("FTFH027_SUITE_FAULT") != "1" and not FAILURES and not UNDER_MUTATION_GATE:
         run_faults()
     if FAILURES:

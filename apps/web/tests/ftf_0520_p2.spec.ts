@@ -21,6 +21,7 @@ import {
   RATIONALE_MAX,
 } from "../components/dataset-factory/dataset_review_ui";
 import { MR, REVIEW_ERRORS } from "../components/dataset-factory/strings_0520_review";
+import { serverError } from "../components/ui/errors";
 import { PHRASES } from "../components/ui/phrases";
 import {
   API,
@@ -644,8 +645,10 @@ test("P4-F3 one label, one meaning: a retry that writes says so; a dismiss says 
 });
 
 test("P4-F4 an unknown code reads as a localized unexpected answer; the code once, in its own <bdi>; a fitting recovery", async () => {
+  // FTF-LOOP-2-T-W2: the unknown-code wording is pinned on a non-5xx answer (422); a 5xx with an
+  // unknown code is the shared server text with its own next step, and the code is not shown.
   for (const locale of ["en", "ar"] as const) {
-    install({ ...readyRoutes(), [ITEMS(QUEUE)]: [500, { detail: "brand_new_failure" }] });
+    install({ ...readyRoutes(), [ITEMS(QUEUE)]: [422, { detail: "brand_new_failure" }] });
     mount(locale);
     await settled();
     await waitFor(() => expect(screen.getByTestId("items-refused")).toBeTruthy());
@@ -653,10 +656,27 @@ test("P4-F4 an unknown code reads as a localized unexpected answer; the code onc
     expect(all, locale).toContain(MR.unexpectedAnswer[locale]);
     expect(all.split("brand_new_failure").length - 1, locale).toBe(1);
     expect(all, locale).not.toContain(PHRASES.errorRecoveryStep[locale]);
-    expect(all, locale).toContain(PHRASES.recoveryVerifyState[locale]);
+    expect(all, locale).toContain(PHRASES.recoveryRejected[locale]);
     const next = screen.getByTestId("items-refused-next");
     expect(next.textContent, locale).toBe(`${MR.unexpectedNext[locale]} brand_new_failure`);
     expect(next.querySelector("bdi")?.textContent).toBe("brand_new_failure");
+    cleanup();
+
+    install({ ...readyRoutes(), [ITEMS(QUEUE)]: [500, { detail: "brand_new_failure" }] });
+    mount(locale);
+    await settled();
+    await waitFor(() => expect(screen.getByTestId("items-refused")).toBeTruthy());
+    const server = serverError(500, "brand_new_failure", locale);
+    const box = screen.getByTestId("items-refused");
+    expect(within(box).getByRole("alert").textContent, locale).toBe(
+      `${MR.failedItems[locale]} ${server.message}`,
+    );
+    const all5 = box.textContent ?? "";
+    expect(all5, locale).toContain(server.recoveryText);
+    expect(all5, locale).not.toContain("brand_new_failure");
+    expect(all5, locale).not.toContain(MR.unexpectedAnswer[locale]);
+    expect(all5, locale).not.toContain(PHRASES.errorRecoveryStep[locale]);
+    expect(screen.queryByTestId("items-refused-next")).toBeNull();
     cleanup();
   }
 });

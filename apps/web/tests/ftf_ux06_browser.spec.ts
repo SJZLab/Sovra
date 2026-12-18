@@ -525,7 +525,8 @@ describe("[UX06-BROWSER] round 2 fixes", () => {
     );
     try {
       const text = await page.getByTestId("list-error").innerText();
-      expect(text).toContain("Press Load cases again.");
+      // FTF-LOOP-2-T-W2: a 5xx list load is the shared server text, with its own next step.
+      expect(text).toBe("The service had a problem (503). Wait a minute, then try again.");
     } finally {
       await page.close();
     }

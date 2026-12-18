@@ -498,7 +498,11 @@ def live(owner: Any, ids: dict[str, Any], fx: Any, app_url: str) -> None:
         )
 
     # 4. only visible at the engine: never ready
-    for key, mode in (("n-text-auto", "tool_text_auto"), ("n-truncated", "tool_truncated")):
+    # FTF-1006-P2b-A2 (Law 15: `startup_timeout` before): closed with the round trip's own code
+    for key, mode, want in (
+        ("n-text-auto", "tool_text_auto", "tool_call_in_text"),
+        ("n-truncated", "tool_truncated", "tool_call_truncated"),
+    ):
         failing = start(key, ids["tools"], mode=mode, SOVRA_SERVING_STARTUP_TIMEOUT_S="3")
         output, _ = failing.communicate(timeout=180)
         final = row_of(key)
@@ -506,10 +510,10 @@ def live(owner: Any, ids: dict[str, Any], fx: Any, app_url: str) -> None:
             json.loads(line).get("event") for line in output.splitlines() if line.startswith("{")
         ]
         check(
-            f"negative {key}: the engine fails the tool-call round trip -> never ready, failed startup_timeout, closed ({failing.returncode} {final})",
+            f"negative {key}: the engine fails the tool-call round trip -> never ready, failed {want}, closed ({failing.returncode} {final})",
             failing.returncode != 0
             and final is not None
-            and (final[1], final[2]) == ("terminated", "startup_timeout")
+            and (final[1], final[2]) == ("terminated", want)
             and "ready" not in events
             and leases() == 0,
         )

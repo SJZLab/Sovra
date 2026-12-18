@@ -73,11 +73,14 @@ from app.auth.tenant_isolation_query_guards import TenantContextError  # noqa: E
 from app.db.tenant_context import TenantContext, tenant_scoped_session_for  # noqa: E402
 from app.target_connectors.target_application_connection_crud import (  # noqa: E402
     ActorInfo,
+    CreatedConnectionCredential,
     ProjectNotFoundError,
     TargetApplicationConnectionConfigurationError,
     TargetApplicationConnectionNotFoundError,
     TargetApplicationConnectionStateError,
     create_target_application_connection,
+    created_connection_credential,
+    discard_connection_credential,
     get_target_application_connection,
     list_target_application_connections,
     revoke_target_application_connection,
@@ -231,24 +234,44 @@ def build_target_application_connection_router(
         payload: dict[str, Any],
         tenant_context: TenantContext,
     ) -> JSONResponse:
+        secret_config = secret_manager_config_factory()
+        created: list[CreatedConnectionCredential] = []
         try:
-            with tenant_scoped_session_for(session_factory, tenant_context) as session:
-                connection = create_target_application_connection(
-                    session,
-                    tenant_context,
-                    project_id=project_id,
-                    connector_type=_require_str(payload, "connector_type"),
-                    display_name=_require_str(payload, "display_name"),
-                    repository_identity=_require_str(payload, "repository_identity"),
-                    repository_url_redacted=_optional_str(payload, "repository_url_redacted"),
-                    default_branch=_optional_str(payload, "default_branch"),
-                    selected_branch=_optional_str(payload, "selected_branch"),
-                    credential=_optional_str(payload, "credential"),
-                    secret_manager_config=secret_manager_config_factory(),
-                    actor=_actor_from(ctx, request),
-                    access_mode=_optional_str(payload, "access_mode") or "read_only",
-                )
-                body = _serialize(connection)
+            try:
+                with tenant_scoped_session_for(session_factory, tenant_context) as session:
+                    connection = create_target_application_connection(
+                        session,
+                        tenant_context,
+                        project_id=project_id,
+                        connector_type=_require_str(payload, "connector_type"),
+                        display_name=_require_str(payload, "display_name"),
+                        repository_identity=_require_str(payload, "repository_identity"),
+                        repository_url_redacted=_optional_str(payload, "repository_url_redacted"),
+                        default_branch=_optional_str(payload, "default_branch"),
+                        selected_branch=_optional_str(payload, "selected_branch"),
+                        credential=_optional_str(payload, "credential"),
+                        secret_manager_config=secret_config,
+                        actor=_actor_from(ctx, request),
+                        access_mode=_optional_str(payload, "access_mode") or "read_only",
+                    )
+                    created.append(created_connection_credential(connection))
+                    body = _serialize(connection)
+            except BaseException:
+                # FTF-H012-F5: the create returned but its transaction did not commit (the COMMIT,
+                # or anything after the create, failed): its credential is removed, best effort;
+                # the error stands. A create that raised already removed its own.
+                if created:
+                    # FTF-H012-F6: only once a fresh session reads no such row (a COMMIT error
+                    # is ambiguous: the row may have been committed)
+                    discard_connection_credential(
+                        secret_config,
+                        created[0],
+                        fresh_session=lambda: tenant_scoped_session_for(
+                            session_factory, tenant_context
+                        ),
+                        context=tenant_context,
+                    )
+                raise
         except (ProjectNotFoundError, TenantContextError) as exc:
             raise HTTPException(status_code=404, detail="project_not_found") from exc
         except TargetApplicationConnectionConfigurationError as exc:

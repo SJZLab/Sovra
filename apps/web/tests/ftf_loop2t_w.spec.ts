@@ -29,6 +29,7 @@ import {
 } from "../components/dataset-factory/dataset_mapping_wizard_ui";
 import { DatasetReport } from "../components/dataset-factory/dataset_report_ui";
 import { DatasetReview } from "../components/dataset-factory/dataset_review_ui";
+import { classifyFailure } from "../components/dataset-factory/resumable_dataset_upload_ui";
 import {
   DatasetSourceIngestionPanel,
   ingestionsUrl,
@@ -89,7 +90,10 @@ const AR_SERVER_NEXT = "انتظر دقيقة ثم حاول مرة أخرى.";
 // ---------------------------------------------------------------------------------------------
 // One route-table fetch stub for every screen (real `Response` objects, as the browser gives).
 // ---------------------------------------------------------------------------------------------
-type Rep = { status: number; body?: unknown; headers?: Record<string, string> } | "reject" | "hang";
+type Rep =
+  | { status: number; body?: unknown; headers?: Record<string, string>; raw?: string }
+  | "reject"
+  | "hang";
 interface Route {
   method: string;
   match: (url: string) => boolean;
@@ -140,6 +144,12 @@ function stub(routes: Route[], fallback: Rep = { status: 404, body: { detail: "n
       }
       if (rep === "reject") throw new TypeError("Failed to fetch");
       if (rep === "hang") return new Promise(() => undefined);
+      // A body that is not JSON at all (a proxy's HTML error page).
+      if (rep.raw !== undefined)
+        return new Response(rep.raw, {
+          status: rep.status,
+          headers: { "Content-Type": "text/html" },
+        });
       return new Response(JSON.stringify(rep.body ?? {}), {
         status: rep.status,
         headers: { "Content-Type": "application/json", ...(rep.headers ?? {}) },
@@ -157,6 +167,19 @@ afterEach(() => {
 /** The raw code is never in the rendered text (attributes are not text). */
 function expectNoRawCode() {
   expect(document.body.textContent ?? "").not.toContain("database_busy");
+}
+
+// FTF-LOOP-2-T-W2 sweep: the same flows answered by a 500 with a code no screen maps.
+const W2_CODE = "w2_unmapped_code";
+const W2_500: Rep = { status: 500, body: { detail: W2_CODE } };
+const EN_SERVER_FULL = `${EN_SERVER(500)} ${EN_SERVER_NEXT}`;
+const AR_SERVER_FULL = `${AR_SERVER(500)} ${AR_SERVER_NEXT}`;
+/** A W2 answer never shows its code, and is never the busy text (en or ar). */
+function expectW2NoCodeNotBusy() {
+  const text = document.body.textContent ?? "";
+  expect(text).not.toContain(W2_CODE);
+  expect(text).not.toContain(EN_BUSY);
+  expect(text).not.toContain(AR_BUSY);
 }
 
 // =============================================================================================
@@ -286,6 +309,27 @@ describe("(E) the changed screens show a busy database in the shared words", () 
     },
   );
 
+  // Revert evaluation_case_editor_import.tsx readFailure to the busy-only branch -> en shows the
+  // raw code, ar errGeneric: both red.
+  test.each([
+    ["en", EN_SERVER_FULL],
+    ["ar", AR_SERVER_FULL],
+  ] as const)(
+    "W2-E1 case editor: a 500 with an unmapped code is the shared server text (%s), not an empty list",
+    async (locale, want) => {
+      stub([{ method: "GET", match: starts(CASES_URL), reply: W2_500 }]);
+      renderCaseEditor(locale);
+      fireEvent.click(screen.getByTestId("load-cases-button"));
+      await waitFor(() => expect(screen.getByTestId("list-error")).toBeTruthy());
+      const alert = screen.getByTestId("list-error");
+      expect(alert.getAttribute("role")).toBe("alert");
+      expect(alert.textContent).toBe(want);
+      expect(screen.queryByTestId("case-list")).toBeNull();
+      expect(screen.queryByTestId("empty-state-import-action")).toBeNull();
+      expectW2NoCodeNotBusy();
+    },
+  );
+
   // ---------------------------------------------------------------------------------------- E2
   function renderCatalog(locale: Locale) {
     render(
@@ -317,10 +361,31 @@ describe("(E) the changed screens show a busy database in the shared words", () 
     },
   );
 
-  // Narrow scope (Control plane, option A): only database_busy gets the busy text; a 500 with any
-  // other code keeps this screen's certified wording (the raw code, as ftf_0214 pins). Widening the
-  // branch to every 5xx turns this red.
-  test("E2b model catalog: a 500 with another code keeps the screen's own wording, not the busy text", async () => {
+  // Revert model_catalog_ui.tsx readErrorDetail to the busy-only branch -> the raw code, red.
+  test.each([
+    ["en", EN_SERVER(500), EN_SERVER_NEXT],
+    ["ar", AR_SERVER(500), AR_SERVER_NEXT],
+  ] as const)(
+    "W2-E2 model catalog: a 500 project load with an unmapped code is the shared server text (%s), not 'No projects found'",
+    async (locale, message, next) => {
+      stub([{ method: "GET", match: pathEnds(PROJECTS_PATH), reply: W2_500 }]);
+      renderCatalog(locale);
+      fireEvent.click(screen.getByTestId("load-projects-button"));
+      await waitFor(() => expect(screen.getByTestId("projects-error")).toBeTruthy());
+      expect(screen.getByTestId("projects-error").getAttribute("role")).toBe("alert");
+      expect(screen.getByTestId("projects-error").textContent).toBe(message);
+      expect(screen.getByTestId("projects-error-recovery").textContent).toBe(next);
+      expect(screen.queryByTestId("projects-reload-button")).toBeNull();
+      expect(screen.queryByText("No projects found")).toBeNull();
+      expectW2NoCodeNotBusy();
+    },
+  );
+
+  // FTF-LOOP-2-T-W2 (Control plane, option A): a 500 with any other code is the shared server text
+  // (not the busy text, not the raw code); a non-5xx keeps this screen's certified wording (the raw
+  // code, as ftf_0214 pins). Narrowing the branch back to database_busy, or widening it past 5xx,
+  // turns this red.
+  test("E2b model catalog: a 500 with another code is the shared server text, not the busy text; a 4xx keeps the screen's own wording", async () => {
     stub([
       {
         method: "GET",
@@ -331,8 +396,23 @@ describe("(E) the changed screens show a busy database in the shared words", () 
     renderCatalog("en");
     fireEvent.click(screen.getByTestId("load-projects-button"));
     await waitFor(() => expect(screen.getByTestId("projects-error")).toBeTruthy());
-    expect(screen.getByTestId("projects-error").textContent).toBe("internal_error");
+    expect(screen.getByTestId("projects-error").textContent).toBe(EN_SERVER(500));
+    expect(screen.getByTestId("projects-error-recovery").textContent).toBe(EN_SERVER_NEXT);
+    expect(document.body.textContent).not.toContain("internal_error");
     expect(document.body.textContent).not.toContain(EN_BUSY);
+    cleanup();
+    stub([
+      {
+        method: "GET",
+        match: pathEnds(PROJECTS_PATH),
+        reply: ok({ detail: "internal_error" }, 400),
+      },
+    ]);
+    renderCatalog("en");
+    fireEvent.click(screen.getByTestId("load-projects-button"));
+    await waitFor(() => expect(screen.getByTestId("projects-error")).toBeTruthy());
+    expect(screen.getByTestId("projects-error").textContent).toBe("internal_error");
+    expect(document.body.textContent).not.toContain(EN_SERVER(400));
   });
 
   // ---------------------------------------------------------------------------------------- E3
@@ -354,6 +434,26 @@ describe("(E) the changed screens show a busy database in the shared words", () 
     expect(screen.getByRole("alert").textContent).toBe(EN_BUSY);
     expect(screen.getByTestId("compat-error-recovery").textContent).toBe(EN_BUSY_NEXT);
     expectNoRawCode();
+  });
+
+  // Revert capability_compatibility_ui.tsx readErrorDetail to the busy-only branch -> the raw code.
+  test("W2-E3 capability compatibility: a 500 with an unmapped code is the shared server text with its next step", async () => {
+    stub([{ method: "GET", match: pathEnds(CAP_PATH), reply: W2_500 }]);
+    render(
+      createElement(CapabilityCompatibilityUI, {
+        apiBaseUrl: API,
+        organizationId: ORG,
+        connectionId: CONN,
+        projectId: PROJECT,
+        modelName: ALIAS,
+        locale: "en",
+      }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Check compatibility" }));
+    await waitFor(() => expect(screen.getByRole("alert")).toBeTruthy());
+    expect(screen.getByRole("alert").textContent).toBe(EN_SERVER(500));
+    expect(screen.getByTestId("compat-error-recovery").textContent).toBe(EN_SERVER_NEXT);
+    expectW2NoCodeNotBusy();
   });
 
   // ---------------------------------------------------------------------------------------- E4
@@ -379,6 +479,28 @@ describe("(E) the changed screens show a busy database in the shared words", () 
     expectNoRawCode();
   });
 
+  // Revert model_to_artifact_mapping_ui.tsx readErrorDetail to the busy-only branch -> the raw code.
+  test("W2-E4 model-to-artifact mapping: a 500 artifact load with an unmapped code is the shared server text, not 'No trainable artifacts'", async () => {
+    stub([{ method: "GET", match: pathEnds(ARTIFACTS_PATH), reply: W2_500 }]);
+    render(
+      createElement(ModelToArtifactMappingUI, {
+        apiBaseUrl: API,
+        organizationId: ORG,
+        connectionId: CONN,
+        modelName: ALIAS,
+        locale: "en",
+      }),
+    );
+    fireEvent.click(screen.getByTestId("load-artifacts-button"));
+    await waitFor(() => expect(screen.getByTestId("artifacts-error")).toBeTruthy());
+    expect(screen.getByTestId("artifacts-error").getAttribute("role")).toBe("alert");
+    expect(screen.getByTestId("artifacts-error").textContent).toBe(EN_SERVER(500));
+    expect(screen.getByTestId("artifacts-error-recovery").textContent).toBe(EN_SERVER_NEXT);
+    expect(screen.queryByTestId("artifacts-reload-button")).toBeNull();
+    expect(screen.queryByText("No trainable artifacts")).toBeNull();
+    expectW2NoCodeNotBusy();
+  });
+
   // ---------------------------------------------------------------------------------------- E5
   // Revert costprofile_schema_ui.tsx readErrorDetail -> the raw code is the form error text.
   test("E5 cost profile search: a busy search is the shared busy text, not the empty result state", async () => {
@@ -397,6 +519,25 @@ describe("(E) the changed screens show a busy database in the shared words", () 
     expect(screen.getByTestId("cost-profile-form-error-recovery").textContent).toBe(EN_BUSY_NEXT);
     expect(screen.queryByTestId("cost-profile-reload-button")).toBeNull();
     expectNoRawCode();
+  });
+
+  // Revert costprofile_schema_ui.tsx readErrorDetail to the busy-only branch -> the raw code.
+  test("W2-E5 cost profile search: a 500 search with an unmapped code is the shared server text, not the empty result state", async () => {
+    stub([{ method: "GET", match: pathEnds(SEARCH_PATH), reply: W2_500 }]);
+    render(
+      createElement(CostProfileSearchPanel, {
+        apiBaseUrl: API,
+        organizationId: ORG,
+        projectId: PROJECT,
+        locale: "en",
+      }),
+    );
+    await waitFor(() => expect(screen.getByTestId("cost-profile-form-error")).toBeTruthy());
+    expect(screen.getByTestId("cost-profile-form-error").getAttribute("role")).toBe("alert");
+    expect(screen.getByTestId("cost-profile-form-error").textContent).toBe(EN_SERVER(500));
+    expect(screen.getByTestId("cost-profile-form-error-recovery").textContent).toBe(EN_SERVER_NEXT);
+    expect(screen.queryByTestId("cost-profile-reload-button")).toBeNull();
+    expectW2NoCodeNotBusy();
   });
 
   // ---------------------------------------------------------------------------------------- E6
@@ -430,16 +571,47 @@ describe("(E) the changed screens show a busy database in the shared words", () 
     },
   );
 
-  // Narrow scope: a 500 with another detail keeps the certified wording (ftf_0500a: the detail as
-  // given, in English). Widening to every 5xx turns this red.
-  test("E6b source selector: a 500 with another detail keeps the screen's own wording", async () => {
+  // Revert the selector's readErrorDetail to the busy-only branch -> en the raw code, ar its
+  // translateServerDetailToArabic fallback: both red.
+  test.each([
+    ["en", EN_SERVER_FULL],
+    ["ar", AR_SERVER_FULL],
+  ] as const)(
+    "W2-E6 source selector: a 500 list load with an unmapped code is the shared server text (%s), announced, not the empty state",
+    async (locale, want) => {
+      stub([{ method: "GET", match: eq(CONNECTIONS_URL), reply: W2_500 }]);
+      renderSelector(locale);
+      const alert = await screen.findByRole("alert");
+      expect(alert.textContent).toBe(want);
+      expect(screen.queryByTestId("dataset-source-empty-state")).toBeNull();
+      expectW2NoCodeNotBusy();
+    },
+  );
+
+  // FTF-LOOP-2-T-W2: a 500 with another detail is the shared server text (en and ar); a non-5xx
+  // keeps the certified wording (ftf_0500a: the detail as given, in English).
+  test("E6b source selector: a 500 with another detail is the shared server text; a 4xx keeps the screen's own wording", async () => {
+    for (const [locale, want] of [
+      ["en", `${EN_SERVER(500)} ${EN_SERVER_NEXT}`],
+      ["ar", `${AR_SERVER(500)} ${AR_SERVER_NEXT}`],
+    ] as const) {
+      stub([
+        { method: "GET", match: eq(CONNECTIONS_URL), reply: ok({ detail: "internal error" }, 500) },
+      ]);
+      renderSelector(locale);
+      const alert = await screen.findByRole("alert");
+      expect(alert.textContent).toBe(want);
+      expect(document.body.textContent).not.toContain("internal error");
+      expect(document.body.textContent).not.toContain(EN_BUSY);
+      expect(screen.queryByTestId("dataset-source-empty-state")).toBeNull();
+      cleanup();
+    }
     stub([
-      { method: "GET", match: eq(CONNECTIONS_URL), reply: ok({ detail: "internal error" }, 500) },
+      { method: "GET", match: eq(CONNECTIONS_URL), reply: ok({ detail: "internal error" }, 422) },
     ]);
     renderSelector("en");
     const alert = await screen.findByRole("alert");
     expect(alert.textContent).toBe("internal error");
-    expect(document.body.textContent).not.toContain(EN_BUSY);
   });
 
   // ---------------------------------------------------------------------------------------- E7
@@ -474,9 +646,45 @@ describe("(E) the changed screens show a busy database in the shared words", () 
     expectNoRawCode();
   });
 
-  // Narrow scope: a 500 with another code keeps the certified "does not recognise (code)" wording
-  // (ftf_0516_f2 F2-2). Widening to every 5xx turns this red.
-  test("E7b issue resolution: a 500 with another code keeps the screen's own wording", async () => {
+  // Revert dataset_issue_resolution_ui.tsx readErrorDetail to the busy-only status -> "The server
+  // gave an answer this screen does not recognise (w2_unmapped_code)."
+  test("W2-E7 issue resolution: a 500 report load with an unmapped code is the shared server text in the announced alert", async () => {
+    stub([
+      { method: "GET", match: starts(`${ISSUE_BASE}/quality-report`), reply: W2_500 },
+      { method: "GET", match: starts(`${ISSUE_BASE}/issues`), reply: W2_500 },
+      { method: "GET", match: starts(`${ISSUE_BASE}/issue-resolutions`), reply: W2_500 },
+    ]);
+    renderIssues();
+    await waitFor(() => expect(screen.getByTestId("issues-error")).toBeTruthy());
+    const alert = screen.getByTestId("issues-error");
+    expect(alert.getAttribute("role")).toBe("alert");
+    expect(alert.textContent).toContain(EN_SERVER_FULL);
+    expect(alert.textContent).not.toContain("does not recognise");
+    expect(screen.queryByTestId("report")).toBeNull();
+    expectW2NoCodeNotBusy();
+  });
+
+  // FTF-LOOP-2-T-W2: the screen's own codes are mapped first, even on a 5xx: a 500 carrying a code
+  // this screen knows (quality_report_not_found) keeps its own sentence, never the shared text.
+  // Moving the 5xx shortcut ahead of the known-code lookup turns this red.
+  test("W2-E7c issue resolution: a 5xx carrying a code the screen maps keeps the screen's own sentence", async () => {
+    stub([
+      {
+        method: "GET",
+        match: starts(`${ISSUE_BASE}/quality-report`),
+        reply: ok({ detail: "quality_report_not_found" }, 500),
+      },
+    ]);
+    renderIssues();
+    await waitFor(() => expect(screen.getByTestId("issues-error")).toBeTruthy());
+    const text = screen.getByTestId("issues-error").textContent ?? "";
+    expect(text).toContain("No quality report has been recorded for this dataset yet.");
+    expect(text).not.toContain(EN_SERVER(500));
+  });
+
+  // FTF-LOOP-2-T-W2: a 500 with another code is the shared server text (no code); a non-5xx keeps
+  // the certified "does not recognise (code)" wording (ftf_0516_f1 AR-4).
+  test("E7b issue resolution: a 500 with another code is the shared server text; a 4xx keeps the screen's own wording", async () => {
     stub([
       {
         method: "GET",
@@ -487,8 +695,21 @@ describe("(E) the changed screens show a busy database in the shared words", () 
     renderIssues();
     await waitFor(() => expect(screen.getByTestId("issues-error")).toBeTruthy());
     const text = screen.getByTestId("issues-error").textContent ?? "";
-    expect(text).toContain("(down)");
+    expect(screen.getByTestId("issues-error").getAttribute("role")).toBe("alert");
+    expect(text).toBe(`${EN_SERVER(500)} ${EN_SERVER_NEXT}`);
+    expect(text).not.toContain("(down)");
     expect(text).not.toContain(EN_BUSY);
+    cleanup();
+    stub([
+      {
+        method: "GET",
+        match: starts(`${ISSUE_BASE}/quality-report`),
+        reply: ok({ detail: "down" }, 409),
+      },
+    ]);
+    renderIssues();
+    await waitFor(() => expect(screen.getByTestId("issues-error")).toBeTruthy());
+    expect(screen.getByTestId("issues-error").textContent).toContain("(down)");
   });
 
   // ---------------------------------------------------------------------------------------- E8
@@ -531,6 +752,20 @@ describe("(E) the changed screens show a busy database in the shared words", () 
     expectNoRawCode();
   });
 
+  // Revert dataset_review_ui.tsx blockedOrError to the busy-only branch -> "... unexpected answer"
+  // with the code on the reference line.
+  test("W2-E8 review: a 500 record load with an unmapped code is an announced error with the shared server text, never 'No records'", async () => {
+    stub(table({ ...QUEUES, [ITEMS(QUEUE)]: [500, { detail: W2_CODE }] }));
+    mountReview();
+    await waitFor(() => expect(screen.getByTestId("items-refused")).toBeTruthy());
+    const box = screen.getByTestId("items-refused");
+    expect(box.getAttribute("data-kind")).toBe("error");
+    expect(within(box).getByRole("alert").textContent).toContain(EN_SERVER(500));
+    expect(box.textContent).toContain(EN_SERVER_NEXT);
+    expect(screen.queryByTestId("items-none")).toBeNull();
+    expectW2NoCodeNotBusy();
+  });
+
   // Revert the respond-alert branch in dataset_review_ui.tsx -> "... (database_busy)" in the alert.
   test("E8b review: a busy decision is announced with the busy text and its next step, no code", async () => {
     stub([
@@ -550,6 +785,29 @@ describe("(E) the changed screens show a busy database in the shared words", () 
     expect(box.textContent).toContain(EN_BUSY_NEXT);
     expect(within(box).getAllByRole("alert").length).toBeGreaterThan(0);
     expectNoRawCode();
+  });
+
+  // Revert the respond-alert branch in dataset_review_ui.tsx to busy-only -> "... unexpected
+  // answer" and the code reference, red.
+  test("W2-E8b review: a 500 decision with an unmapped code is announced with the shared server text and its next step, no code", async () => {
+    stub([
+      ...table({
+        ...QUEUES,
+        [ITEMS(QUEUE)]: [200, { items: [item(ITEM_A, 0)], next_after_position: null }],
+      }),
+      { method: "POST", match: eq(at(RESPONSES(QUEUE))), reply: W2_500 },
+    ]);
+    mountReview();
+    await waitFor(() => expect(screen.getByTestId(`item-accept-${ITEM_A}`)).toBeTruthy());
+    fireEvent.click(screen.getByTestId(`item-accept-${ITEM_A}`));
+    fireEvent.click(screen.getByTestId(`item-submit-${ITEM_A}`));
+    await waitFor(() => expect(screen.getByTestId(`item-alert-${ITEM_A}`)).toBeTruthy());
+    const box = screen.getByTestId(`item-alert-${ITEM_A}`);
+    expect(box.textContent).toContain(EN_SERVER(500));
+    expect(box.textContent).toContain(EN_SERVER_NEXT);
+    expect(within(box).getAllByRole("alert").length).toBeGreaterThan(0);
+    expect(screen.queryByTestId(`item-ref-${ITEM_A}`)).toBeNull();
+    expectW2NoCodeNotBusy();
   });
 
   // ---------------------------------------------------------------------------------------- E9
@@ -573,6 +831,28 @@ describe("(E) the changed screens show a busy database in the shared words", () 
     expectNoRawCode();
   });
 
+  // Revert dataset_report_ui.tsx replyError to the busy-only branch -> "... not recognised" with
+  // the code as a reference.
+  test("W2-E9 report: a 500 quality read with an unmapped code is an announced alert with the shared server text", async () => {
+    stub(table({ ...fullRoutes(), [URLS.quality]: [500, { detail: W2_CODE }] }));
+    render(
+      createElement(DatasetReport, {
+        apiBaseUrl: API_0520,
+        organizationId: ORG_0520,
+        projectId: PROJECT_0520,
+        datasetId: DATASET_0520,
+        locale: "en",
+      }),
+    );
+    await waitFor(() => expect(screen.getByTestId("quality-error")).toBeTruthy());
+    const alert = screen.getByTestId("quality-error");
+    expect(alert.getAttribute("role")).toBe("alert");
+    expect(alert.textContent).toContain(EN_SERVER(500));
+    expect(screen.getByTestId("quality-error-recovery").textContent).toBe(EN_SERVER_NEXT);
+    expect(screen.queryByTestId("quality-error-ref")).toBeNull();
+    expectW2NoCodeNotBusy();
+  });
+
   // --------------------------------------------------------------------------------------- E10
   // Revert model_version_panel_ui.tsx replyError -> "... not recognised (database_busy)".
   test("E10 model version panel: a busy roles read is announced with the busy text, never 'No roles yet'", async () => {
@@ -591,6 +871,23 @@ describe("(E) the changed screens show a busy database in the shared words", () 
     expectNoRawCode();
   });
 
+  // Revert model_version_panel_ui.tsx replyError to the busy-only branch -> "... not recognised"
+  // with the raw code.
+  test("W2-E10 model version panel: a 500 roles read with an unmapped code is announced with the shared server text, never 'No roles yet'", async () => {
+    stub([
+      { method: "GET", match: eq(MV_ITEM), reply: ok(weightsItem()) },
+      { method: "GET", match: eq(MV_ROLES), reply: W2_500 },
+      { method: "GET", match: eq(MV_ACTIONS), reply: ok(decisions()) },
+    ]);
+    mountPanel();
+    await waitFor(() => expect(screen.getByTestId("roles-error")).toBeTruthy());
+    expect(screen.getByTestId("roles-error").getAttribute("role")).toBe("alert");
+    expect(screen.getByTestId("roles-error").textContent).toContain(EN_SERVER(500));
+    expect(screen.getByTestId("roles-error-recovery").textContent).toBe(EN_SERVER_NEXT);
+    expect(screen.queryByText("No roles yet")).toBeNull();
+    expectW2NoCodeNotBusy();
+  });
+
   // --------------------------------------------------------------------------------------- E11
   const W_API = "http://api.h011.test:8011";
   const W_ORG = "aaaaaaaa-0000-4000-8000-0000000000a1";
@@ -605,11 +902,14 @@ describe("(E) the changed screens show a busy database in the shared words", () 
     );
     expect(r.error).toEqual({ message: EN_BUSY, kind: "retry", recoveryText: EN_BUSY_NEXT });
     expect(r.code).toBe("database_busy");
-    // Narrow scope: a 500 with no code keeps the wizard's own wording, not the busy text.
+    // FTF-LOOP-2-T-W2: a 500 with no code is the generic shared server text, not the busy text.
     expect(
       wizardReplyError({ status: 500, ok: false, body: {}, unreadable: false }, "ar", true).error
         .message,
     ).not.toBe(AR_BUSY);
+    expect(
+      wizardReplyError({ status: 500, ok: false, body: {}, unreadable: false }, "ar", true).error,
+    ).toEqual({ message: AR_SERVER(500), kind: "retry", recoveryText: AR_SERVER_NEXT });
 
     stub([{ method: "GET", match: (u) => new URL(u).pathname.endsWith("/mappings"), reply: BUSY }]);
     render(
@@ -627,6 +927,40 @@ describe("(E) the changed screens show a busy database in the shared words", () 
     expect(screen.getByTestId("mapping-versions-alert-recovery").textContent).toBe(EN_BUSY_NEXT);
     expect(screen.queryByTestId("mapping-versions-empty")).toBeNull();
     expectNoRawCode();
+  });
+
+  // Revert the wizard's replyError to the busy-only branch -> "request failed (500) (code: ...)".
+  test("W2-E11 mapping wizard: replyError of a 500 with an unmapped code is the shared server error; the version list shows it, not 'no mapping yet'", async () => {
+    const r = wizardReplyError(
+      { status: 500, ok: false, body: { detail: W2_CODE }, unreadable: false },
+      "en",
+      false,
+    );
+    expect(r.error).toEqual({
+      message: EN_SERVER(500),
+      kind: "retry",
+      recoveryText: EN_SERVER_NEXT,
+    });
+    expect(r.code).toBe(W2_CODE);
+
+    stub([
+      { method: "GET", match: (u) => new URL(u).pathname.endsWith("/mappings"), reply: W2_500 },
+    ]);
+    render(
+      createElement(DatasetMappingWizard, {
+        apiBaseUrl: W_API,
+        organizationId: W_ORG,
+        projectId: W_PRJ,
+        datasetId: W_DS,
+        locale: "en",
+      }),
+    );
+    await waitFor(() => expect(screen.getByTestId("mapping-versions-alert")).toBeTruthy());
+    expect(screen.getByTestId("mapping-versions-alert").getAttribute("role")).toBe("alert");
+    expect(screen.getByTestId("mapping-versions-alert").textContent).toBe(EN_SERVER(500));
+    expect(screen.getByTestId("mapping-versions-alert-recovery").textContent).toBe(EN_SERVER_NEXT);
+    expect(screen.queryByTestId("mapping-versions-empty")).toBeNull();
+    expectW2NoCodeNotBusy();
   });
 
   // --------------------------------------------------------------------------------------- E12
@@ -650,6 +984,29 @@ describe("(E) the changed screens show a busy database in the shared words", () 
     expect(screen.getByTestId("suite-lock-error-recovery").textContent).toBe(EN_BUSY_NEXT);
     expect(screen.queryByTestId("suite-lock-summary")).toBeNull();
     expectNoRawCode();
+  });
+
+  // Revert suite_validation_locking.tsx readFailure to the busy-only branch -> errGeneric with
+  // "check your connection".
+  test("W2-E12 suite locking: a 500 suite read with an unmapped code is the shared server text in the focusable alert", async () => {
+    const SUITE_URL = `${API}/api/v1/organizations/${ORG}/projects/${PROJECT}/evaluation-suites/${SUITE}`;
+    stub([{ method: "GET", match: starts(SUITE_URL), reply: W2_500 }]);
+    render(
+      createElement(SuiteValidationLocking, {
+        apiBaseUrl: API,
+        organizationId: ORG,
+        projectId: PROJECT,
+        suiteId: SUITE,
+        locale: "en",
+      }),
+    );
+    fireEvent.click(screen.getByTestId("suite-lock-load-button"));
+    await waitFor(() => expect(screen.getByTestId("suite-lock-error")).toBeTruthy());
+    expect(screen.getByTestId("suite-lock-error").getAttribute("role")).toBe("alert");
+    expect(screen.getByTestId("suite-lock-error").textContent).toBe(EN_SERVER(500));
+    expect(screen.getByTestId("suite-lock-error-recovery").textContent).toBe(EN_SERVER_NEXT);
+    expect(screen.queryByTestId("suite-lock-summary")).toBeNull();
+    expectW2NoCodeNotBusy();
   });
 
   // --------------------------------------------------------------------------------------- E13
@@ -679,6 +1036,53 @@ describe("(E) the changed screens show a busy database in the shared words", () 
   test("E13c review export list: the recovery line is the busy next step", async () => {
     const box = await busyExportList();
     expect(box.textContent).toContain(EN_BUSY_NEXT);
+  });
+
+  // Revert dataset_review_export_ui.tsx reasonOf to the busy-only branch -> "... unexpected
+  // answer" with the code on a reference line and "check your connection": red.
+  test("W2-E13 review export: a 500 export list with an unmapped code is an announced error with the shared server text, never 'No exports'", async () => {
+    stub(table({ ...exportBase(), [EXPORTS_URL]: [500, { detail: W2_CODE }] }));
+    mountReview();
+    await waitFor(() => expect(screen.getByTestId("exports-error")).toBeTruthy());
+    const box = screen.getByTestId("exports-error");
+    expect(within(box).getByRole("alert").textContent).toContain(EN_SERVER(500));
+    expect(box.textContent).toContain(EN_SERVER_NEXT);
+    expect(box.textContent).not.toContain("unexpected");
+    expect(box.textContent).not.toContain("Check your connection");
+    expect(screen.queryByTestId("exports-error-ref")).toBeNull();
+    expect(screen.queryByTestId("exports-none")).toBeNull();
+    expectW2NoCodeNotBusy();
+  });
+
+  // Revert the refused render's server branch (dataset_review_export_ui.tsx) -> the alert appends
+  // "(w2_unmapped_code)" and adds "Check your connection ...": red.
+  test("W2-E14 review export: a 500 create refusal with an unmapped code is the shared server text with one next step, no code, never a started export", async () => {
+    stub([
+      ...Object.entries(exportBase()).map(([path, [status, body]]) => ({
+        method: "GET",
+        match: eq(`${API_0520}${path}`),
+        reply: ok(body, status),
+      })),
+      { method: "POST", match: eq(`${API_0520}${CREATE}`), reply: W2_500 },
+    ]);
+    mountReview();
+    await waitFor(() => expect(screen.getByTestId("export-form")).toBeTruthy());
+    fireEvent.change(screen.getByTestId("export-purpose"), { target: { value: "training" } });
+    fireEvent.change(screen.getByTestId("export-name"), { target: { value: "support-reviewed" } });
+    fireEvent.click(screen.getByTestId("export-open"));
+    await waitFor(() => expect(screen.getByTestId("export-confirm")).toBeTruthy());
+    fireEvent.click(screen.getByTestId("export-confirm"));
+    await waitFor(() => expect(screen.getByTestId("export-refused")).toBeTruthy());
+    const box = screen.getByTestId("export-refused");
+    expect(within(box).getByRole("alert").textContent).toBe(
+      `The export was not started. ${EN_SERVER(500)}`,
+    );
+    expect(box.textContent?.split(EN_SERVER_NEXT).length).toBe(2);
+    expect(box.textContent).not.toContain("Check your connection");
+    expect(screen.queryByTestId("export-refused-next")).toBeNull();
+    expect(screen.queryByTestId("export-done")).toBeNull();
+    expect(screen.queryByTestId("export-resumable")).toBeNull();
+    expectW2NoCodeNotBusy();
   });
 });
 
@@ -1043,5 +1447,302 @@ describe("(B) a busy database keeps the work going", () => {
     await waitFor(() => screen.getByTestId("role-notice"));
     expect(screen.getByTestId("role-notice").textContent).toBe("Role revoked: Candidate");
     expect(calls.filter((c) => c.method === "POST")).toHaveLength(2);
+  });
+});
+
+// =============================================================================================
+// (W2) the follow-up screens: a 5xx with no readable code, the ingestion panel, the shared
+// target-application texts and the upload screen
+// =============================================================================================
+const EN_UNAVAILABLE = "The service cannot reach its database right now.";
+const AR_UNAVAILABLE = "لا تستطيع الخدمة الوصول إلى قاعدة بياناتها الآن.";
+const HTML_502: Rep = { status: 502, raw: "<html><body>Bad Gateway</body></html>" };
+const CHECK_CONNECTION = "Check your connection";
+
+describe("(W2) a 5xx with no readable code, and the follow-up screens", () => {
+  /** Never the old fallthrough: "request failed (N)" with "Check your connection ...". */
+  function expectNoRequestFailed() {
+    const text = document.body.textContent ?? "";
+    expect(text).not.toContain("request failed");
+    expect(text).not.toContain(CHECK_CONNECTION);
+    expect(text).not.toContain("Bad Gateway");
+  }
+
+  // Revert the no-code 5xx branch of model_catalog_ui.tsx readErrorDetail -> "request failed (502)".
+  test("W2-E15a model catalog: a 502 with an HTML body is the shared server text", async () => {
+    stub([{ method: "GET", match: pathEnds(PROJECTS_PATH), reply: HTML_502 }]);
+    render(
+      createElement(ModelCatalogUI, {
+        apiBaseUrl: API,
+        organizationId: ORG,
+        connectionId: CONN,
+        locale: "en",
+      }),
+    );
+    fireEvent.click(screen.getByTestId("load-projects-button"));
+    await waitFor(() => expect(screen.getByTestId("projects-error")).toBeTruthy());
+    expect(screen.getByTestId("projects-error").getAttribute("role")).toBe("alert");
+    expect(screen.getByTestId("projects-error").textContent).toBe(EN_SERVER(502));
+    expect(screen.getByTestId("projects-error-recovery").textContent).toBe(EN_SERVER_NEXT);
+    expect(screen.queryByText("No projects found")).toBeNull();
+    expectNoRequestFailed();
+  });
+
+  // Revert the no-code 5xx branch of costprofile_schema_ui.tsx readErrorDetail.
+  test("W2-E15b cost profile search: a 502 with an HTML body is the shared server text", async () => {
+    stub([{ method: "GET", match: pathEnds(SEARCH_PATH), reply: HTML_502 }]);
+    render(
+      createElement(CostProfileSearchPanel, {
+        apiBaseUrl: API,
+        organizationId: ORG,
+        projectId: PROJECT,
+        locale: "en",
+      }),
+    );
+    await waitFor(() => expect(screen.getByTestId("cost-profile-form-error")).toBeTruthy());
+    expect(screen.getByTestId("cost-profile-form-error").getAttribute("role")).toBe("alert");
+    expect(screen.getByTestId("cost-profile-form-error").textContent).toBe(EN_SERVER(502));
+    expect(screen.getByTestId("cost-profile-form-error-recovery").textContent).toBe(EN_SERVER_NEXT);
+    expectNoRequestFailed();
+  });
+
+  // Revert the no-code 5xx branch of model_to_artifact_mapping_ui.tsx readErrorDetail.
+  test("W2-E15c model-to-artifact mapping: a 502 with an HTML body is the shared server text", async () => {
+    stub([{ method: "GET", match: pathEnds(ARTIFACTS_PATH), reply: HTML_502 }]);
+    render(
+      createElement(ModelToArtifactMappingUI, {
+        apiBaseUrl: API,
+        organizationId: ORG,
+        connectionId: CONN,
+        modelName: ALIAS,
+        locale: "en",
+      }),
+    );
+    fireEvent.click(screen.getByTestId("load-artifacts-button"));
+    await waitFor(() => expect(screen.getByTestId("artifacts-error")).toBeTruthy());
+    expect(screen.getByTestId("artifacts-error").getAttribute("role")).toBe("alert");
+    expect(screen.getByTestId("artifacts-error").textContent).toBe(EN_SERVER(502));
+    expect(screen.getByTestId("artifacts-error-recovery").textContent).toBe(EN_SERVER_NEXT);
+    expect(screen.queryByText("No trainable artifacts")).toBeNull();
+    expectNoRequestFailed();
+  });
+
+  // Revert the no-code 5xx branch of capability_compatibility_ui.tsx readErrorDetail -> red; move
+  // it before the 503 gateway mapping -> the 503 half is red.
+  test("W2-E15d capability compatibility: a 502 with an HTML body is the shared server text; a 503 one keeps the gateway text", async () => {
+    stub([{ method: "GET", match: pathEnds(CAP_PATH), reply: HTML_502 }]);
+    const mountCompat = () =>
+      render(
+        createElement(CapabilityCompatibilityUI, {
+          apiBaseUrl: API,
+          organizationId: ORG,
+          connectionId: CONN,
+          projectId: PROJECT,
+          modelName: ALIAS,
+          locale: "en",
+        }),
+      );
+    mountCompat();
+    fireEvent.click(screen.getByRole("button", { name: "Check compatibility" }));
+    await waitFor(() => expect(screen.getByRole("alert")).toBeTruthy());
+    expect(screen.getByRole("alert").textContent).toBe(EN_SERVER(502));
+    expect(screen.getByTestId("compat-error-recovery").textContent).toBe(EN_SERVER_NEXT);
+    expectNoRequestFailed();
+    cleanup();
+    stub([
+      {
+        method: "GET",
+        match: pathEnds(CAP_PATH),
+        reply: { status: 503, raw: "<html>Service Unavailable</html>" },
+      },
+    ]);
+    mountCompat();
+    fireEvent.click(screen.getByRole("button", { name: "Check compatibility" }));
+    await waitFor(() => expect(screen.getByRole("alert")).toBeTruthy());
+    expect(screen.getByRole("alert").textContent).toBe(
+      "The gateway could not be reached, so compatibility could not be determined. No recommendation is made.",
+    );
+    expect(document.body.textContent).not.toContain(EN_SERVER(503));
+  });
+
+  // ------------------------------------------------------------------------- ingestion panel
+  const IORG = "11111111-1111-1111-1111-111111111111";
+  const IPROJ = "22222222-2222-2222-2222-222222222222";
+  const ICONN = "33333333-3333-3333-3333-333333333333";
+  const ING = "44444444-4444-4444-4444-444444444444";
+  const IAPI = "https://api.example";
+  const IBASE = ingestionsUrl(IAPI, IORG, IPROJ, ICONN);
+  const iview = () => ({
+    id: ING,
+    dataset_source_connection_id: ICONN,
+    source_type: "s3",
+    purpose: "training",
+    dataset_name: "tickets",
+    status: "capturing",
+    failure_code: null,
+    last_error: null,
+    snapshot_object_count: 3,
+    snapshot_source_bytes: 1200,
+    parts_stored: 0,
+    extract_bytes_written: 0,
+    stalled_steps: 0,
+    not_before: null,
+    cancel_requested: false,
+    duplicates_dropped: 0,
+    dataset_id: null,
+    dataset_version: null,
+    created_at: "2026-12-09T10:00:00+00:00",
+    completed_at: null,
+  });
+  function mountIngestion(locale: Locale) {
+    render(
+      createElement(DatasetSourceIngestionPanel, {
+        apiBaseUrl: IAPI,
+        organizationId: IORG,
+        projectId: IPROJ,
+        connectionId: ICONN,
+        allowedPurposes: ["training"],
+        locale,
+        stepGapMs: 300,
+        pollMs: 20,
+      }),
+    );
+  }
+
+  // Revert detailText in dataset_source_ingestion_panel_ui.tsx refusalText -> the raw code.
+  test.each([
+    ["en", `${EN_UNAVAILABLE} ${EN_SERVER_NEXT}`],
+    ["ar", `${AR_UNAVAILABLE} ${AR_SERVER_NEXT}`],
+  ] as const)(
+    "W2-E16a ingestion panel: a 503 database_unavailable list load is the shared unavailable text (%s), never the code or an empty list",
+    async (locale, want) => {
+      stub([
+        {
+          method: "GET",
+          match: eq(`${IBASE}?limit=50`),
+          reply: { status: 503, body: { detail: "database_unavailable" } },
+        },
+      ]);
+      mountIngestion(locale);
+      await waitFor(() => expect(screen.getByTestId("ingestion-list-error")).toBeTruthy());
+      expect(screen.getByTestId("ingestion-list-error").getAttribute("role")).toBe("alert");
+      expect(screen.getByTestId("ingestion-list-error").textContent).toBe(want);
+      expect(screen.queryByTestId("ingestion-list-empty")).toBeNull();
+      expect(document.body.textContent).not.toContain("database_unavailable");
+    },
+  );
+
+  // Same revert -> the raw code is the list error.
+  test("W2-E16b ingestion panel: a 500 list load with an unmapped code is the generic shared server text", async () => {
+    stub([{ method: "GET", match: eq(`${IBASE}?limit=50`), reply: W2_500 }]);
+    mountIngestion("en");
+    await waitFor(() => expect(screen.getByTestId("ingestion-list-error")).toBeTruthy());
+    expect(screen.getByTestId("ingestion-list-error").textContent).toBe(EN_SERVER_FULL);
+    expect(screen.queryByTestId("ingestion-list-empty")).toBeNull();
+    expectW2NoCodeNotBusy();
+  });
+
+  // Revert detailText in the step path -> the raw code is the step message.
+  test("W2-E16c ingestion panel: a 500 step with an unmapped code is the generic shared server text, never Completed", async () => {
+    stub([
+      { method: "GET", match: eq(`${IBASE}?limit=50`), reply: ok({ items: [] }) },
+      { method: "POST", match: eq(IBASE), reply: ok(iview(), 201) },
+      { method: "GET", match: eq(`${IBASE}/${ING}`), reply: ok(iview()) },
+      { method: "POST", match: eq(`${IBASE}/${ING}/run`), reply: W2_500 },
+    ]);
+    mountIngestion("en");
+    await waitFor(() => expect(screen.getByTestId("ingestion-list-empty")).toBeTruthy());
+    fireEvent.change(screen.getByTestId("ingestion-dataset-name"), {
+      target: { value: "tickets" },
+    });
+    fireEvent.click(screen.getByTestId("ingestion-start"));
+    await waitFor(
+      () => expect(screen.getByTestId("ingestion-message").textContent).toBe(EN_SERVER_FULL),
+      { timeout: 3000 },
+    );
+    expect(screen.getByTestId("ingestion-message").getAttribute("role")).toBe("alert");
+    expect(screen.getByTestId("ingestion-state").textContent).not.toBe("Completed");
+    expectW2NoCodeNotBusy();
+  });
+
+  // Revert the panel's no-detail branch (noDetailText) -> "Something went wrong loading this. You
+  // can retry." for an HTML 502, on the list and on a step: red.
+  test("W2-E16d ingestion panel: an HTML 502 list load is the shared server text, not the panel's own retry sentence", async () => {
+    stub([{ method: "GET", match: eq(`${IBASE}?limit=50`), reply: HTML_502 }]);
+    mountIngestion("en");
+    await waitFor(() => expect(screen.getByTestId("ingestion-list-error")).toBeTruthy());
+    expect(screen.getByTestId("ingestion-list-error").textContent).toBe(
+      `${EN_SERVER(502)} ${EN_SERVER_NEXT}`,
+    );
+    expect(document.body.textContent).not.toContain("Something went wrong loading this");
+  });
+
+  test("W2-E16e ingestion panel: an HTML 502 step is the shared server text, never Completed", async () => {
+    stub([
+      { method: "GET", match: eq(`${IBASE}?limit=50`), reply: ok({ items: [] }) },
+      { method: "POST", match: eq(IBASE), reply: ok(iview(), 201) },
+      { method: "GET", match: eq(`${IBASE}/${ING}`), reply: ok(iview()) },
+      { method: "POST", match: eq(`${IBASE}/${ING}/run`), reply: HTML_502 },
+    ]);
+    mountIngestion("en");
+    await waitFor(() => expect(screen.getByTestId("ingestion-list-empty")).toBeTruthy());
+    fireEvent.change(screen.getByTestId("ingestion-dataset-name"), {
+      target: { value: "tickets" },
+    });
+    fireEvent.click(screen.getByTestId("ingestion-start"));
+    await waitFor(
+      () =>
+        expect(screen.getByTestId("ingestion-message").textContent).toBe(
+          `${EN_SERVER(502)} ${EN_SERVER_NEXT}`,
+        ),
+      { timeout: 3000 },
+    );
+    expect(screen.getByTestId("ingestion-state").textContent).not.toBe("Completed");
+    expect(document.body.textContent).not.toContain("Something went wrong loading this");
+  });
+
+  // ------------------------------------------------------------- target-application/common.ts
+  // Revert failureMessage to the busy-only branch (or safeFailureMessage to `detail: null`) ->
+  // "The service had a problem (503)." instead of the unavailable text, red.
+  test.each([
+    ["en", `${EN_UNAVAILABLE} ${EN_SERVER_NEXT}`],
+    ["ar", `${AR_UNAVAILABLE} ${AR_SERVER_NEXT}`],
+  ] as const)(
+    "W2-S4 failureMessage / safeFailureMessage: 503 database_unavailable is the shared unavailable text (%s)",
+    (locale, want) => {
+      const down = { kind: "http", status: 503, detail: "database_unavailable" } as const;
+      expect(failureMessage(down, locale)).toBe(want);
+      expect(safeFailureMessage(down, locale)).toBe(want);
+      expect(failureMessage(down, locale)).not.toContain("database_unavailable");
+    },
+  );
+
+  // ------------------------------------------------------------------------- upload screen
+  // Revert the 5xx branch of resumable_dataset_upload_ui.tsx describeText -> en "request failed
+  // (503) ...", ar the unexpected-answer sentence with the raw code: red. The kind is unchanged.
+  test("W2-E17a upload screen: a 503 database_unavailable is the shared unavailable text in en and ar, still retryable", () => {
+    const f = classifyFailure(503, "database_unavailable");
+    expect(f.kind).toBe("retryable");
+    expect(f.text.en).toBe(`${EN_UNAVAILABLE} ${EN_SERVER_NEXT}`);
+    expect(f.text.ar).toBe(`${AR_UNAVAILABLE} ${AR_SERVER_NEXT}`);
+  });
+  test("W2-E17b upload screen: a 500 with an unmapped code is the generic shared server text, no code, still retryable", () => {
+    const f = classifyFailure(500, W2_CODE);
+    expect(f.kind).toBe("retryable");
+    expect(f.text.en).toBe(EN_SERVER_FULL);
+    expect(f.text.ar).toBe(AR_SERVER_FULL);
+    // A code the screen maps keeps its own words, and its kind (storage_unavailable, 503).
+    const storage = classifyFailure(503, "storage_unavailable");
+    expect(storage.kind).toBe("storage_unavailable");
+    expect(storage.text.en).not.toBe(`${EN_SERVER(503)} ${EN_SERVER_NEXT}`);
+  });
+
+  test("W2-E17c upload screen: a 5xx with no code is the generic shared server text, still retryable; a 4xx with none keeps 'request failed'", () => {
+    const f = classifyFailure(502, null);
+    expect(f.kind).toBe("retryable");
+    expect(f.text.en).toBe(`${EN_SERVER(502)} ${EN_SERVER_NEXT}`);
+    expect(f.text.ar).toBe(`${AR_SERVER(502)} ${AR_SERVER_NEXT}`);
+    expect(String(classifyFailure(400, null).text.en)).toContain("(400)");
+    expect(String(classifyFailure(400, null).text.en)).not.toContain(EN_SERVER_NEXT);
   });
 });

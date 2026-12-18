@@ -82,7 +82,7 @@ import {
   useRequestAnnouncer,
   type UiError,
   accessError,
-  isDatabaseBusy,
+  isServerFailure,
   serverError,
 } from "../ui";
 import { dirFor, phrase, PHRASES, resolveLocale, type Locale } from "../ui/phrases";
@@ -171,7 +171,7 @@ async function readErrorDetail(response: Response, locale: Locale): Promise<UiEr
         return uiError(phrase("compatGatewayUnavailableMessage", locale), kind);
       }
       // FTF-LOOP-2-T-W: a busy database is the shared busy text, never the raw code.
-      if (isDatabaseBusy(response.status, body.detail)) {
+      if (isServerFailure(response.status)) {
         return serverError(response.status, body.detail, locale);
       }
       // An unrecognized code is raw backend data (its language is the backend's choice, not this
@@ -185,6 +185,9 @@ async function readErrorDetail(response: Response, locale: Locale): Promise<UiEr
     return uiError(phrase("compatGatewayUnavailableMessage", locale), kind);
   }
   if (response.status === 404) return uiError(phrase("compatNotFoundMessage", locale), kind);
+  // FTF-LOOP-2-T-W2: any other 5xx with no readable code (an HTML or empty 502/504) is the shared
+  // server text, never "request failed" with "check your connection". A 503 keeps the gateway text.
+  if (isServerFailure(response.status)) return serverError(response.status, null, locale);
   return uiError(phrase("requestFailedTemplate", locale, { status: response.status }), kind);
 }
 

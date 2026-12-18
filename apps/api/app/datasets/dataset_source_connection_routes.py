@@ -64,6 +64,7 @@ from app.auth.rbac_middleware import (  # noqa: E402
 from app.auth.tenant_isolation_query_guards import TenantContextError  # noqa: E402
 from app.datasets.dataset_source_connection_crud import (  # noqa: E402
     ActorInfo,
+    CreatedConnectionSecrets,
     DatasetSourceAuthorizationError,
     DatasetSourceConnectionConfigInvalidError,
     DatasetSourceConnectionConfigurationError,
@@ -72,6 +73,8 @@ from app.datasets.dataset_source_connection_crud import (  # noqa: E402
     ProjectNotFoundError,
     authorize_dataset_source_purpose,
     create_dataset_source_connection,
+    created_connection_secrets,
+    discard_connection_secrets,
     get_dataset_source_connection,
     list_dataset_source_connections,
     revoke_dataset_source_connection,
@@ -252,22 +255,41 @@ def build_dataset_source_connection_router(
         request: Request,
     ) -> JSONResponse:
         tenant_context = TenantContext.from_authorized_context(ctx)
+        secret_config = secret_manager_config_factory()
+        created: list[CreatedConnectionSecrets] = []
         try:
-            with tenant_scoped_session_for(session_factory, tenant_context) as session:
-                connection = create_dataset_source_connection(
-                    session,
-                    tenant_context,
-                    project_id=project_id,
-                    source_type=_require_str(payload, "source_type"),
-                    display_name=_require_str(payload, "display_name"),
-                    allowed_purposes=_require_str_list(payload, "allowed_purposes"),
-                    security_classification=_require_str(payload, "security_classification"),
-                    credential=_optional_str(payload, "credential"),
-                    connection_config=_optional_dict(payload, "connection_config"),
-                    secret_manager_config=secret_manager_config_factory(),
-                    actor=_actor_from(ctx, request),
-                )
-                body = _serialize(connection)
+            try:
+                with tenant_scoped_session_for(session_factory, tenant_context) as session:
+                    connection = create_dataset_source_connection(
+                        session,
+                        tenant_context,
+                        project_id=project_id,
+                        source_type=_require_str(payload, "source_type"),
+                        display_name=_require_str(payload, "display_name"),
+                        allowed_purposes=_require_str_list(payload, "allowed_purposes"),
+                        security_classification=_require_str(payload, "security_classification"),
+                        credential=_optional_str(payload, "credential"),
+                        connection_config=_optional_dict(payload, "connection_config"),
+                        secret_manager_config=secret_config,
+                        actor=_actor_from(ctx, request),
+                    )
+                    created.append(created_connection_secrets(connection))
+                    body = _serialize(connection)
+            except BaseException:
+                # FTF-H012-F5: the create returned but its transaction did not commit (the COMMIT,
+                # or anything after the create, failed): its secrets are removed, best effort;
+                # the error stands. A create that raised already removed its own. FTF-H012-F6:
+                # only once a fresh session reads no such row (a COMMIT error is ambiguous).
+                if created:
+                    discard_connection_secrets(
+                        secret_config,
+                        created[0],
+                        fresh_session=lambda: tenant_scoped_session_for(
+                            session_factory, tenant_context
+                        ),
+                        context=tenant_context,
+                    )
+                raise
         except (ProjectNotFoundError, TenantContextError) as exc:
             raise HTTPException(status_code=404, detail="project_not_found") from exc
         except DatasetSourceConnectionConfigurationError as exc:

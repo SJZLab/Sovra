@@ -47,6 +47,8 @@ from __future__ import annotations
 import logging
 import sys
 import uuid
+from collections.abc import Callable
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -296,6 +298,72 @@ def _discard_credential(secret_manager_config: OpenBaoConfig, ref: str) -> None:
             ref,
             type(exc).__name__,
         )
+
+
+@dataclass(frozen=True)
+class CreatedConnectionCredential:
+    """FTF-H012-F6: what a create's cleanup needs, read from the new row while its session is
+    open (before the COMMIT). After a COMMIT that went through and then raised, the ORM row is
+    expired and detached: reading it then fails, so the cleanup never reads the row object."""
+
+    connection_id: uuid.UUID
+    credential_secret_ref: str | None
+
+
+def created_connection_credential(
+    connection: TargetApplicationConnection,
+) -> CreatedConnectionCredential:
+    return CreatedConnectionCredential(
+        connection_id=connection.id, credential_secret_ref=connection.credential_secret_ref
+    )
+
+
+def _definitely_uncommitted(
+    fresh_session: Callable[[], AbstractContextManager[Session]],
+    context: TenantContext,
+    connection: CreatedConnectionCredential,
+) -> bool:
+    """FTF-H012-F6: True only when a fresh session (the caller's own tenant scope) definitely reads
+    no row with this connection's id. A COMMIT that raised may still have committed (the server
+    committed, then the connection dropped): the row then exists and its secrets must stay. A
+    check that fails is not an answer, so it is False (keep: the backstop sweep owns what is
+    left) and logged by exception class only."""
+    try:
+        with fresh_session() as session:
+            statement = select(TargetApplicationConnection.id).where(
+                TargetApplicationConnection.id == connection.connection_id
+            )
+            found = execute_tenant_scoped(session, context.organization_id, statement).first()
+    except Exception as exc:  # noqa: BLE001 -- an unknown outcome keeps the credential
+        _LOGGER.warning(
+            "could not tell whether target connection %s was committed; its credential is "
+            "kept: %s",
+            connection.connection_id,
+            type(exc).__name__,
+        )
+        return False
+    return found is None
+
+
+def discard_connection_credential(
+    secret_manager_config: OpenBaoConfig | None,
+    connection: CreatedConnectionCredential,
+    *,
+    fresh_session: Callable[[], AbstractContextManager[Session]],
+    context: TenantContext,
+) -> None:
+    """FTF-H012-F5: best-effort removal of a created connection's credential when its create was
+    not committed after all (the caller's COMMIT, or anything after the create, failed). Nothing
+    to do for a connection that holds no credential ref; a failure to remove is logged, never
+    raised over the caller's own error. FTF-H012-F6: removed only when a fresh session reads no
+    such row (a COMMIT error is ambiguous: the row may have been committed, and its credential is
+    then kept)."""
+    if (
+        connection.credential_secret_ref
+        and secret_manager_config is not None
+        and _definitely_uncommitted(fresh_session, context, connection)
+    ):
+        _discard_credential(secret_manager_config, connection.credential_secret_ref)
 
 
 def create_target_application_connection(
