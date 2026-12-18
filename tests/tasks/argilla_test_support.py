@@ -117,6 +117,11 @@ class FakeArgillaServer:
                     ]
                     self._reply(200, {"items": members})
                     return
+                if self.path == f"{_API}/users":
+                    # the owner's user listing, as argilla-server answers it (FTF-LOOP2N-1-F4:
+                    # find_user adopts the user a failed identity write left behind)
+                    self._reply(200, {"items": list(server.users.values())})
+                    return
                 if self.path.startswith(f"{_API}/users/"):
                     user_id = self.path.rsplit("/", 1)[-1]
                     user = server.users.get(user_id)
