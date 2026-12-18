@@ -641,6 +641,31 @@ def probe_suite() -> None:
     ):
         got = vc.startup_failure_code(probe_obj)  # type: ignore[arg-type]
         check(f"A2: startup_failure_code, {label} -> {want} ({got})", got == want)
+
+    class _PosingCode(str):
+        """Text that claims to equal every closed-set code while carrying other text."""
+
+        def __eq__(self, _other: object) -> bool:
+            return True
+
+        def __hash__(self) -> int:
+            return hash("tool_call_in_text")
+
+    for label, posing in (
+        ("a str subclass equal to a member", type("S", (str,), {})("tool_call_in_text")),
+        ("a str subclass posing as every member", _PosingCode("rm -rf; <script>")),
+    ):
+        got = vc.startup_failure_code(type("P", (), {"last_code": posing})())  # type: ignore[arg-type]
+        check(
+            f"A2: startup_failure_code, {label} -> startup_timeout ({got!r})",
+            got == "startup_timeout" and type(got) is str,
+        )
+    echoed = "".join(["tool_call", "_in_text"])
+    got = vc.startup_failure_code(type("P", (), {"last_code": echoed})())  # type: ignore[arg-type]
+    check(
+        "A2: startup_failure_code returns the closed set's own member, never the probe's object",
+        got == echoed and got is not echoed and any(got is m for m in tcv.READINESS_CODES),
+    )
     # the BYOC controller reads a pod's ending only from its closed set (anything else is
     # engine_exited): every round-trip code is in it, so a BYOC record keeps the cause too
     from types import SimpleNamespace
