@@ -162,13 +162,14 @@ class SqlServingStore:
         ):
             return _row(get_deployment(session, self._context, project_id, deployment_id))
 
-    def tool_calls(self, project_id: uuid.UUID, model_version_id: uuid.UUID) -> str:
-        """FTF-1006-P2: `served` | `not_served` | `unknown` for a deployment's model version."""
+    def tool_calls(self, project_id: uuid.UUID, deployment_id: uuid.UUID) -> str:
+        """FTF-1006-P2: `served` | `not_served` | `unknown` for a deployment (FTF-1006-P2b-A1:
+        from the parser it was compiled with, never its model version's record)."""
         with (
             self._reachable(),
             tenant_scoped_session_for(self._session_factory, self._context) as session,
         ):
-            return tool_calls_of(session, self._context, project_id, model_version_id)
+            return tool_calls_of(session, self._context, project_id, deployment_id)
 
     def transition(
         self,

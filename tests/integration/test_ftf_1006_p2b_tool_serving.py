@@ -247,10 +247,14 @@ def gate(factory: Any, ids: dict[str, Any]) -> None:
         and org1.approve(ids["p1"], ids["unrecorded"]).tool_call_parser is None
         and org1.approve(ids["p1"], ids["approved"]).tool_call_parser is None,
     )
+    # FTF-1006-P2b-A1 (Law 15: served / not_served read from the version's record before): status
+    # reads a DEPLOYMENT's compiled parser (0077), asked by its id; a model version id is no
+    # deployment and reads `unknown`, whatever the version records (the live `tools-live` and
+    # `unrecorded` cases below read served / not_served from real deployments)
     check(
-        "gate: status wording follows the record (served / not_served)",
-        org1.tool_calls(ids["p1"], ids["tools"]) == "served"
-        and org1.tool_calls(ids["p1"], ids["unrecorded"]) == "not_served",
+        "gate: tool_calls is asked by deployment id; a version id reads unknown, never the record",
+        org1.tool_calls(ids["p1"], ids["tools"]) == "unknown"
+        and org1.tool_calls(ids["p1"], ids["unrecorded"]) == "unknown",
     )
     code = p2i.code_of(lambda: org2.approve(ids["p2"], ids["tools"]))
     other = p2i.code_of(lambda: org1.approve(ids["p1"], ids["org2_tools"]))

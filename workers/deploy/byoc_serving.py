@@ -685,6 +685,8 @@ class ByocServingController:
                 endpoint=address,
                 health_endpoint=f"{address}/health",
                 provider_ref=lease.lease_id,
+                # FTF-1006-P2b-A1: the parser this configuration was compiled with
+                tool_call_parser=planned.tool_call_parser,
             )
         except ServingDeploymentError as exc:
             self._provider.terminate_now(lease.lease_id)

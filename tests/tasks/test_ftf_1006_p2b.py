@@ -45,6 +45,7 @@ import threading
 import uuid
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT))
@@ -289,6 +290,81 @@ def compile_suite(fx: Any) -> None:
         "compile: the refusal code is a declared serving code, and one a pod may end with",
         "tool_parser_mismatch" in sc.VLLM_SERVING_ERROR_CODES
         and "tool_parser_mismatch" in sp.POD_OUTCOME_CODES,
+    )
+    # FTF-1006-P2b-A3: a tool-capable deployment's output cap must hold the tool-call round trip
+    # its readiness probe makes (`tcv.MAX_TOKENS`, the one constant compile and probe both read)
+    hermes = model(fx, "c-hermes", HERMES, "hermes")
+    floor = tcv.MAX_TOKENS
+
+    def capped(variant: Any, cap: int) -> Any:
+        return sc.compile_serving_inputs(
+            variant.request(max_output_tokens=cap),
+            declaration=variant.declaration,
+            artifact=variant.artifact,
+        )
+
+    def plan_capped(variant: Any, cap: int) -> Any:
+        return sc.plan_serving_inputs(
+            variant.request(max_output_tokens=cap),
+            declaration=variant.declaration,
+            artifact=variant.artifact,
+        )
+
+    plan_below = refusal(lambda: plan_capped(hermes, floor - 1))
+    check(
+        f"plan: the file-free plan (BYOC's) refuses a tool-capable cap one below too ({plan_below})",
+        plan_below == ("tool_call_output_cap_too_small", "output_cap_below_tool_call_round_trip"),
+    )
+    check(
+        "plan: ... and plans one exactly at the probe's tokens, with the parser",
+        plan_capped(hermes, floor).tool_call_parser == "hermes",
+    )
+    below = refusal(lambda: capped(hermes, floor - 1))
+    check(
+        f"compile: a tool-capable cap one below the probe's {floor} tokens is refused (got {below})",
+        below == ("tool_call_output_cap_too_small", "output_cap_below_tool_call_round_trip"),
+    )
+    at_floor = capped(hermes, floor)
+    check(
+        "compile: a tool-capable cap exactly at the probe's tokens compiles, with the parser",
+        at_floor.tool_call_parser == "hermes"
+        and at_floor.front_limits["max_output_tokens"] == floor,
+    )
+    check(
+        "compile: a cap below the probe's tokens without a recorded parser still compiles",
+        capped(fx, floor - 1).tool_call_parser is None,
+    )
+    sent: list[Any] = []
+
+    class _Recording(tcv.ToolCallCompatibility):
+        def _target(self, *args: Any, **kwargs: Any) -> Any:
+            sent.append(kwargs.get("max_tokens"))
+            raise StopIteration
+
+    try:
+        _Recording().check_serving(
+            serving_endpoint="127.0.0.1:1",
+            served_model_name="m",
+            serving_api_key="k",
+            max_tokens=at_floor.front_limits["max_output_tokens"],
+        )
+    except StopIteration:
+        pass
+    check(
+        f"probe: at the compiled minimum cap the round trip asks for exactly its own tokens ({sent})",
+        sent == [floor],
+    )
+    with mock.patch.object(tcv, "MAX_TOKENS", floor + 1):
+        moved = refusal(lambda: capped(hermes, floor))
+    check(
+        "compile: the minimum IS the probe's constant (the probe asking for one more token refuses "
+        f"the old minimum) ({moved})",
+        moved == ("tool_call_output_cap_too_small", "output_cap_below_tool_call_round_trip"),
+    )
+    check(
+        "compile: the cap refusal is a declared serving code, and one a pod may end with",
+        "tool_call_output_cap_too_small" in sc.VLLM_SERVING_ERROR_CODES
+        and "tool_call_output_cap_too_small" in sp.POD_OUTCOME_CODES,
     )
     for bad in ("pythonic", "", "HERMES", " hermes"):
         # the file-free plan can only see that the name is not pinned; the verified compile sees
@@ -851,6 +927,13 @@ FAILING_CODES = {
 }
 
 
+def recorded_parser(factory: Any, deployment_id: str) -> str | None:
+    """FTF-1006-P2b-A1: the deployment record's own compiled parser, read from the store."""
+    with factory() as session:
+        row = session.get(deployment_store.ServingDeployment, uuid.UUID(str(deployment_id)))
+        return None if row is None else row.tool_call_parser
+
+
 def controller_suite(fx: Any, gate: Any, factory: Any) -> None:
     hermes = model(fx, "s-hermes", HERMES, "hermes")
     serving = case(hermes, gate, factory)
@@ -873,6 +956,10 @@ def controller_suite(fx: Any, gate: Any, factory: Any) -> None:
         built is not None
         and built.tool_call_parser == "hermes"
         and first.get("serving_config_sha256") == built.serving_config_sha256,
+    )
+    check(
+        "serve: the record keeps the parser the configuration was COMPILED with (FTF-1006-P2b-A1)",
+        recorded_parser(factory, deployment_id) == "hermes",
     )
     round_trip("serve", tool_requests(seen), KEY)
     status, call = client_tool_call(serving.port, KEY)
@@ -1147,6 +1234,14 @@ def byoc_suite(fx: Any, gate: Any, factory: Any) -> None:
     )
     plan, spec = job_plan(world)
     check(
+        "byoc: the record keeps the parser the plan was compiled with, and none without one "
+        "(FTF-1006-P2b-A1)",
+        result.deployment is not None
+        and plain.deployment is not None
+        and recorded_parser(factory, result.deployment.id) == "hermes"
+        and recorded_parser(factory, plain.deployment.id) is None,
+    )
+    check(
         "byoc: the Job's plan carries the version's recorded parser (and none when there is no record)",
         plan.artifact.tool_call_parser == "hermes" and plain_plan.artifact.tool_call_parser is None,
     )
@@ -1189,6 +1284,22 @@ def byoc_suite(fx: Any, gate: Any, factory: Any) -> None:
             and refused_world.k.dry_runs == []
             and not refused_world.active_leases(),
         )
+    # FTF-1006-P2b-A3: a tool-capable cap below the probe's tokens is refused by the controller's
+    # own plan, before anything is dry-run, leased, recorded or applied
+    small = pb.World(factory)
+    outcome = small.start(
+        key="small-cap", serving={**p2.SERVING, "max_output_tokens": tcv.MAX_TOKENS - 1}
+    )
+    check(
+        f"byoc: a tool-capable cap below the probe's tokens: REFUSED, nothing leased, recorded or "
+        f"applied ({outcome.status} {outcome.code})",
+        (outcome.status, outcome.code) == ("REFUSED", "tool_call_output_cap_too_small")
+        and not small.k.jobs
+        and not small.k.objects
+        and small.k.dry_runs == []
+        and not small.active_leases()
+        and outcome.deployment is None,
+    )
     gate.version.tool_call_parser = "pythonic"
     unpinned = pb.World(factory)
     outcome = unpinned.start(key="unpinned", serving=dict(p2.SERVING))
@@ -1212,31 +1323,60 @@ def status_suite(gate: Any, factory: Any) -> None:
         "status: the binding under test is the real one",
         isinstance(binding, store_binding.SqlServingStore),
     )
-    answers = {}
-    for recorded in (None, "hermes", "mistral"):
-        gate.version.tool_call_parser = recorded
-        answers[recorded] = binding.tool_calls(p2.PROJECT, p2.VERSION)
-    check(
-        f"status: the store reads served / not_served from the version's record ({answers})",
-        answers == {None: "not_served", "hermes": "served", "mistral": "served"},
-    )
-    gate.version.tool_call_parser = "hermes"
-    # the store function itself, in a session of the tenant
+    # FTF-1006-P2b-A1 (Law 15: read from the version's record before): a deployment's tool_calls
+    # come from the parser it was COMPILED with (its own `tool_call_parser`, migration 0077)
     from app.db.tenant_context import TenantContext
 
+    made_ports: list[int] = []
+
+    def deployment(parser: str | None) -> uuid.UUID:
+        made_ports.append(len(made_ports))
+        made = deployment_store.ServingDeployment(
+            id=uuid.uuid4(),
+            organization_id=p2.ORG,
+            project_id=p2.PROJECT,
+            model_version_id=p2.VERSION,
+            deployment_key=f"a1-{uuid.uuid4().hex[:8]}",
+            serving_provider="local_nvidia",
+            serving_config_sha256="0" * 64,
+            weights_digest="sha256:" + "0" * 64,
+            vllm_version="0.34.0",
+            endpoint=f"10.0.0.1:{len(made_ports) + 2000}",
+            health_endpoint=f"10.0.0.1:{len(made_ports) + 3000}",
+            provider_ref=f"lease-{uuid.uuid4().hex[:8]}",
+            state="ready",
+            created_by="a1",
+            tool_call_parser=parser,
+        )
+        with factory() as session:
+            session.add(made)
+            session.commit()
+        return made.id
+
+    compiled_with = {parser: deployment(parser) for parser in (None, "hermes", "mistral")}
+    for record in (None, "hermes", "llama3_json"):
+        # the version's record rewritten (a re-validation) with every compiled parser unchanged
+        gate.version.tool_call_parser = record
+        answers = {p: binding.tool_calls(p2.PROJECT, d) for p, d in compiled_with.items()}
+        check(
+            f"status: tool_calls follow the deployment's compiled parser whatever the version's "
+            f"record says ({record!r}: {answers})",
+            answers == {None: "not_served", "hermes": "served", "mistral": "served"},
+        )
+    # the store function itself, in a session of the tenant
     direct: dict[str | None, str] = {}
     with factory() as session:
-        for recorded in (None, "llama3_json"):
-            gate.version.tool_call_parser = recorded
-            direct[recorded] = deployment_store.tool_calls_of(
-                session, TenantContext(p2.ORG), p2.PROJECT, p2.VERSION
+        gate.version.tool_call_parser = "hermes"
+        for parser in (None, "mistral"):
+            direct[parser] = deployment_store.tool_calls_of(
+                session, TenantContext(p2.ORG), p2.PROJECT, compiled_with[parser]
             )
     check(
-        f"status: tool_calls_of answers from the version's record ({direct})",
+        f"status: tool_calls_of answers from the deployment's own parser ({direct})",
         direct
         == {
             None: deployment_store.TOOL_CALLS_NOT_SERVED,
-            "llama3_json": deployment_store.TOOL_CALLS_SERVED,
+            "mistral": deployment_store.TOOL_CALLS_SERVED,
         }
         and (
             deployment_store.TOOL_CALLS_SERVED,
@@ -1245,12 +1385,46 @@ def status_suite(gate: Any, factory: Any) -> None:
         )
         == ("served", "not_served", "unknown"),
     )
-    gate.version.tool_call_parser = "hermes"
     check(
-        "status: a version of another project, or one that does not exist, reads unknown (never the record)",
-        binding.tool_calls(uuid.uuid4(), p2.VERSION) == "unknown"
-        and binding.tool_calls(p2.PROJECT, uuid.uuid4()) == "unknown",
+        "status: a deployment written before 0077 (no parser) whose version records one says "
+        "not_served (never backfilled from the record)",
+        binding.tool_calls(p2.PROJECT, compiled_with[None]) == "not_served",
     )
+    check(
+        "status: a deployment of another project, or one that does not exist, reads unknown",
+        binding.tool_calls(uuid.uuid4(), compiled_with["hermes"]) == "unknown"
+        and binding.tool_calls(p2.PROJECT, uuid.uuid4()) == "unknown"
+        and binding.tool_calls(p2.PROJECT, p2.VERSION) == "unknown",
+    )
+    refusals: dict[str, str | None] = {}
+    for unpinned in ("pythonic", "HERMES", " hermes", "hermes "):
+        with factory() as session:
+            refused = None
+            try:
+                deployment_store.create_deployment(
+                    session,
+                    TenantContext(p2.ORG),
+                    deployment_store.ServingDeploymentActor("user", "a1", "r"),
+                    project_id=p2.PROJECT,
+                    model_version_id=p2.VERSION,
+                    deployment_key="a1-unpinned",
+                    serving_provider="local_nvidia",
+                    serving_config_sha256="0" * 64,
+                    weights_digest="sha256:" + "0" * 64,
+                    vllm_version="0.34.0",
+                    endpoint="127.0.0.1:1",
+                    health_endpoint="127.0.0.1:2",
+                    provider_ref="lease-unpinned",
+                    tool_call_parser=unpinned,
+                )
+            except deployment_store.ServingDeploymentError as exc:
+                refused = exc.code
+            refusals[unpinned] = refused
+    check(
+        f"store: a compiled parser that is not exactly a pinned name is refused at create ({refusals})",
+        set(refusals.values()) == {"invalid_request"},
+    )
+    gate.version.tool_call_parser = "hermes"
     row = vc.DeploymentRow(
         id=str(uuid.uuid4()),
         project_id=str(p2.PROJECT),
@@ -1270,21 +1444,27 @@ def status_suite(gate: Any, factory: Any) -> None:
     asked: list[tuple[Any, Any]] = []
 
     class Recording:
-        def tool_calls(self, project_id: Any, model_version_id: Any) -> str:
-            asked.append((project_id, model_version_id))
-            return binding.tool_calls(project_id, model_version_id)
+        def tool_calls(self, project_id: Any, deployment_id: Any) -> str:
+            asked.append((project_id, deployment_id))
+            return binding.tool_calls(project_id, deployment_id)
 
+    row = dataclasses.replace(row, id=str(compiled_with["hermes"]))
+    status = vc.ServingStatus(row, "ready", "controller_ready")
+    gate.version.tool_call_parser = None
     body = entry._answer(status, Recording(), p2.PROJECT)
     check(
-        f"status: the command's answer is the status document plus tool_calls, read for this deployment's own version ({body.get('tool_calls')} {asked})",
+        f"status: the command's answer is the status document plus tool_calls, read for this deployment itself ({body.get('tool_calls')} {asked})",
         body == {**status.to_dict(), "tool_calls": "served"}
         and "tool_calls" not in status.to_dict()
-        and asked == [(p2.PROJECT, p2.VERSION)],
+        and asked == [(p2.PROJECT, compiled_with["hermes"])],
     )
-    gate.version.tool_call_parser = None
+    plain = vc.ServingStatus(
+        dataclasses.replace(row, id=str(compiled_with[None])), "ready", "controller_ready"
+    )
+    gate.version.tool_call_parser = "hermes"
     check(
-        "status: a version with no recorded parser says not_served",
-        entry._answer(status, binding, p2.PROJECT)["tool_calls"] == "not_served",
+        "status: a deployment compiled without a parser says not_served, whatever its version records",
+        entry._answer(plain, binding, p2.PROJECT)["tool_calls"] == "not_served",
     )
     check(
         "status: a store that cannot say reads unknown",
@@ -1294,6 +1474,103 @@ def status_suite(gate: Any, factory: Any) -> None:
     check(
         "status: start and stop answers are unchanged (no tool_calls key)",
         entry._answer(outcome, binding, p2.PROJECT) == outcome.to_dict(),
+    )
+
+
+# -- FTF-1006-P2b-A1: migration 0077, pinned as the exact SQL alembic renders offline ---------
+
+
+def alembic_sql(action: str, revisions: str) -> str:
+    result = subprocess.run(
+        [sys.executable, "-m", "alembic", action, revisions, "--sql"],
+        cwd=str(ROOT / "apps" / "api"),
+        capture_output=True,
+        text=True,
+        env={**os.environ, "SOVRA_DATABASE_URL": "postgresql+psycopg://x:y@localhost/z"},
+    )
+    check(f"0077: alembic {action} --sql exits 0 ({result.stderr[-300:]})", result.returncode == 0)
+    return result.stdout
+
+
+def _statements(sql: str, marker: str) -> list[str]:
+    body = sql[sql.find(marker) + len(marker) :] if marker in sql else ""
+    return [
+        line.strip()
+        for line in body.splitlines()
+        if line.strip() and not line.startswith("--") and "alembic_version" not in line
+    ]
+
+
+_LIFECYCLE_HEAD = (
+    "CREATE OR REPLACE FUNCTION serving_deployments_lifecycle() RETURNS trigger AS $$ BEGIN "
+    "IF NEW.id <> OLD.id OR NEW.organization_id <> OLD.organization_id "
+    "OR NEW.project_id <> OLD.project_id OR NEW.model_version_id <> OLD.model_version_id "
+    "OR NEW.deployment_key <> OLD.deployment_key OR NEW.serving_provider <> OLD.serving_provider "
+    "OR NEW.serving_config_sha256 <> OLD.serving_config_sha256 "
+    "OR NEW.weights_digest <> OLD.weights_digest OR NEW.vllm_version <> OLD.vllm_version "
+    "OR NEW.endpoint <> OLD.endpoint OR NEW.health_endpoint <> OLD.health_endpoint "
+    "OR NEW.provider_ref <> OLD.provider_ref OR NEW.created_by <> OLD.created_by "
+    "OR NEW.created_at <> OLD.created_at "
+    "OR NEW.engine_key_ref IS DISTINCT FROM OLD.engine_key_ref "
+)
+_LIFECYCLE_TAIL = (
+    "OR NOT ((OLD.state = NEW.state AND OLD.state IN ('ready', 'unknown', 'starting')) "
+    "OR (OLD.state = 'starting' AND NEW.state IN ('ready', 'failed', 'unknown', 'terminated')) "
+    "OR (OLD.state = 'ready' AND NEW.state IN ('failed', 'unknown', 'terminated')) "
+    "OR (OLD.state = 'unknown' AND NEW.state IN ('ready', 'failed', 'terminated')) "
+    "OR (OLD.state = 'failed' AND NEW.state = 'terminated')) "
+    "OR (OLD.failure_code IS NOT NULL AND NEW.failure_code IS DISTINCT FROM OLD.failure_code) "
+    "THEN RAISE EXCEPTION 'serving_deployment_transition_refused' USING ERRCODE = '23514'; "
+    "END IF; RETURN NEW; END; $$ LANGUAGE plpgsql;"
+)
+
+
+def migration_suite() -> None:
+    head = "0072_checkpoint_publications"
+    mine = "0077_deployment_tool_call_parser"
+    up = _statements(
+        alembic_sql("upgrade", f"{head}:{mine}"), f"-- Running upgrade {head} -> {mine}"
+    )
+    down = _statements(
+        alembic_sql("downgrade", f"{mine}:{head}"), f"-- Running downgrade {mine} -> {head}"
+    )
+    check(
+        f"0077: the upgrade adds the nullable pinned-name column and makes it immutable, nothing "
+        f"else (RLS, policy and grants untouched) ({up})",
+        up
+        == [
+            "ALTER TABLE serving_deployments ADD COLUMN tool_call_parser VARCHAR(32);",
+            "ALTER TABLE serving_deployments ADD CONSTRAINT "
+            "ck_serving_deployments_tool_call_parser CHECK (tool_call_parser IS NULL OR "
+            "tool_call_parser IN ('hermes', 'llama3_json', 'mistral'));",
+            _LIFECYCLE_HEAD
+            + "OR NEW.tool_call_parser IS DISTINCT FROM OLD.tool_call_parser "
+            + _LIFECYCLE_TAIL,
+            "COMMIT;",
+        ],
+    )
+    check(
+        f"0077: the downgrade refuses while a deployment records a parser, restores 0068's "
+        f"lifecycle and drops what the upgrade added ({down})",
+        down
+        == [
+            "ALTER TABLE serving_deployments NO FORCE ROW LEVEL SECURITY;",
+            "DO $$ BEGIN IF EXISTS (SELECT 1 FROM serving_deployments WHERE tool_call_parser "
+            "IS NOT NULL) THEN RAISE EXCEPTION 'serving_deployments_tool_call_parser_present'; "
+            "END IF; END $$;",
+            "ALTER TABLE serving_deployments FORCE ROW LEVEL SECURITY;",
+            _LIFECYCLE_HEAD + _LIFECYCLE_TAIL,
+            "ALTER TABLE serving_deployments DROP CONSTRAINT "
+            "ck_serving_deployments_tool_call_parser;",
+            "ALTER TABLE serving_deployments DROP COLUMN tool_call_parser;",
+            "COMMIT;",
+        ],
+    )
+    from app.model_versions.tool_call_parser import TOOL_CALL_PARSERS
+
+    check(
+        "0077: the migration's frozen parser names are today's pinned names",
+        set(TOOL_CALL_PARSERS) == {"hermes", "llama3_json", "mistral"},
     )
 
 
@@ -1311,6 +1588,7 @@ def main() -> None:
             controller_suite(fx, gate, factory)
             byoc_suite(fx, gate, factory)
             status_suite(gate, factory)
+            migration_suite()
     finally:
         fx.close()
     failures = FAILURES + p2.FAILURES + l2.FAILURES + p4.FAILURES + pb.FAILURES

@@ -93,6 +93,8 @@ TOOL_ARGUMENTS_SCHEMA: Final[Mapping[str, object]] = {
     "required": ["order_id", "include_history"],
     "additionalProperties": False,
 }
+# the output tokens each request of the check asks for; FTF-1006-P2b-A3: also the least output cap
+# a tool-capable deployment compiles with (serving_config_compiler reads this constant)
 MAX_TOKENS: Final = 256
 PROBE_STEPS: Final = ("tool_call", "tool_result")
 AUTO_STEP: Final = "tool_call_auto"

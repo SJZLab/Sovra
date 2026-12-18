@@ -211,16 +211,14 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def _answer(result: Any, store: Any, project_id: uuid.UUID) -> dict[str, object]:
-    """The command's JSON answer. FTF-1006-P2: a `status` also says whether the deployment's
-    model version serves tool calls (`served` | `not_served` | `unknown`), read from the parser
-    recorded on that version -- a version with no recorded parser is served without them."""
+    """The command's JSON answer. FTF-1006-P2: a `status` also says whether the deployment
+    serves tool calls (`served` | `not_served` | `unknown`). FTF-1006-P2b-A1: read from the
+    parser the deployment was compiled with, never from its model version's record."""
     body: dict[str, object] = result.to_dict()
     if isinstance(result, ServingStatus):
         lookup = getattr(store, "tool_calls", None)
         body["tool_calls"] = (
-            lookup(project_id, uuid.UUID(result.deployment.model_version_id))
-            if callable(lookup)
-            else "unknown"
+            lookup(project_id, uuid.UUID(result.deployment.id)) if callable(lookup) else "unknown"
         )
     return body
 

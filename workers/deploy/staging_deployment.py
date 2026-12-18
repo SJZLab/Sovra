@@ -155,7 +155,7 @@ class StagingStore(Protocol):
 
     def gate(self, project_id: uuid.UUID, model_version_id: uuid.UUID) -> None: ...
 
-    def tool_calls(self, project_id: uuid.UUID, model_version_id: uuid.UUID) -> str: ...
+    def tool_calls(self, project_id: uuid.UUID, deployment_id: uuid.UUID) -> str: ...
 
     def create(self, deployment_id: uuid.UUID, binding_id: uuid.UUID) -> uuid.UUID: ...
 
@@ -474,7 +474,8 @@ def stage_candidate(
     if late():
         del management_key
         return blocked(GATEWAY_UNAVAILABLE, DEADLINE_EXCEEDED)
-    tool_calls = store.tool_calls(project_id, version_id)
+    # FTF-1006-P2b-A1: the deployment's own compiled parser, never its version's record
+    tool_calls = store.tool_calls(project_id, deployment_id)
     staging = store.create(deployment_id, binding_id)
     store.transition(staging, observed="created", state="staging")
 
