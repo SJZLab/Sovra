@@ -46,6 +46,8 @@ if str(_REPO_ROOT) not in sys.path:
 
 from packages.litellm_client.secret_manager_integration import (  # noqa: E402
     OpenBaoConfig,
+    SecretAccessDeniedError,
+    SecretBackendError,
     SecretManagerConfigurationError,
 )
 
@@ -259,6 +261,12 @@ def build_dataset_source_connection_router(
             raise HTTPException(status_code=404, detail="project_not_found") from exc
         except DatasetSourceConnectionConfigurationError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except (SecretAccessDeniedError, SecretBackendError) as exc:
+            # FTF-H012-F2: the secret manager failed (down, refused, malformed answer) or refused
+            # the Factory's own token (403): a typed outage, never an untyped 500 (Law 17). The
+            # same pair ingestion start answers `secret_manager_unavailable`
+            # (dataset_source_ingestion_service.py `_resolve`). No row was written.
+            raise HTTPException(status_code=503, detail="secret_manager_unavailable") from exc
         except DatasetSourceConnectionConfigInvalidError as exc:
             # FTF-H012-P5-F1: the validator's own code (source_config_invalid or
             # trace_time_range_invalid), exactly what the ingestion start answers for the same
