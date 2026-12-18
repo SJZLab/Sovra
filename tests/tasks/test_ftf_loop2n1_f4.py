@@ -121,6 +121,18 @@ def part_c() -> None:
     listing["value"] = {"items": "nope"}
     got = _outcome(lambda: api.find_user(name))
     check("C", f"a listing that is not a list is refused: {got}", got == "ArgillaRejectedError")
+    mixed = "Sovra-" + "A" * 24
+    listing["value"] = {"items": [{"id": uid, "username": mixed.lower()}]}
+    got = _outcome(lambda: api.find_user(mixed))
+    check("C", f"a name is never case-folded to match: {got} (reads {reads})", got is None)
+    listed: list[str] = []
+    api._call = lambda method, path, **_k: listed.append(path) or {"items": []}
+    got = _outcome(lambda: api.find_user("not a name!"))
+    check(
+        "C",
+        f"a name that is not identifier-shaped is refused before any call: {got} ({listed})",
+        got == "ArgillaRejectedError" and listed == [],
+    )
 
 
 def part_a() -> None:
@@ -237,6 +249,12 @@ def part_a() -> None:
             got == "ReviewerIdentityOrphanedError"
             and state["stored"] == []
             and "inserted" not in state,
+        )
+        got = run(["conflict"], [user(6, role=" Annotator")])
+        check(
+            "A",
+            f"a role is compared exactly, never normalized: {got}",
+            got == "ReviewerIdentityOrphanedError" and state["stored"] == [],
         )
         got = run(["conflict", user(5)], [None])
         check(
