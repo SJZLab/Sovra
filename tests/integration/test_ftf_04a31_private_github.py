@@ -113,6 +113,12 @@ class Refused(Exception):
 
 def blocked(reason: str) -> None:
     print(f"BLOCKED_EXTERNAL: {reason}")
+    # FTF-04A31-F2: in CI the job summary says the run did not happen, so a green job is never
+    # read as a qualified repository.
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        with open(summary, "a", encoding="utf-8") as out:
+            out.write(f"**BLOCKED_EXTERNAL** FTF-04A31-P1: did not run -- {reason}\n")
     sys.exit(2)
 
 
@@ -708,13 +714,21 @@ def _walk(
 
 
 def main() -> int:
+    """Exit 2 BLOCKED_EXTERNAL when none of the four inputs is set; exit 1 MISCONFIGURED when
+    some but not all are (FTF-04A31-F2: a partial configuration is a failure, never BLOCKED)."""
     env = dict(os.environ)
     missing = missing_github_inputs(env)
-    if missing:
+    if len(missing) == len(GITHUB_INPUTS):
         blocked(
             "the private-repository qualification needs a GitHub App installed read-only on a "
             f"private repository; missing: {', '.join(missing)}"
         )
+    if missing:
+        print(
+            "MISCONFIGURED: some of the four GitHub App inputs are set but not all; "
+            f"missing: {', '.join(missing)}"
+        )
+        return 1
     code = run(env)
     if FAILURES:
         print(f"FTF-04A31-P1: {len(FAILURES)} failure(s)")

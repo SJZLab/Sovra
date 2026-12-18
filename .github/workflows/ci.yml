@@ -3355,6 +3355,21 @@ jobs:
       SOVRA_04A31_GITHUB_PRIVATE_KEY: ${{ secrets.SOVRA_04A31_GITHUB_PRIVATE_KEY }}
       SOVRA_04A31_GITHUB_REPOSITORY: ${{ secrets.SOVRA_04A31_GITHUB_REPOSITORY }}
     steps:
+      - name: Check the owner's GitHub App secrets (none = BLOCKED_EXTERNAL, some = failure)
+        id: github-app-secrets
+        # FTF-04A31-F2: none of the four secrets -> BLOCKED_EXTERNAL in the job summary (the
+        # later steps' own gates skip them); some but not all -> this step fails the job.
+        run: |
+          set=0
+          for value in "$SOVRA_04A31_GITHUB_APP_ID" "$SOVRA_04A31_GITHUB_INSTALLATION_ID" "$SOVRA_04A31_GITHUB_PRIVATE_KEY" "$SOVRA_04A31_GITHUB_REPOSITORY"; do
+            if [ -n "$value" ]; then set=$((set + 1)); fi
+          done
+          if [ "$set" -eq 0 ]; then
+            echo "**BLOCKED_EXTERNAL** FTF-04A31-P1: did not run -- none of the four SOVRA_04A31_GITHUB_* secrets is configured (QUEUE.md Owner actions)." >> "$GITHUB_STEP_SUMMARY"
+          elif [ "$set" -ne 4 ]; then
+            echo "::error::MISCONFIGURED FTF-04A31-P1 -- $set of the four SOVRA_04A31_GITHUB_* secrets are set; set all four or none."
+            exit 1
+          fi
       - name: Without the owner's GitHub App secrets the real run is BLOCKED_EXTERNAL
         if: env.SOVRA_04A31_GITHUB_APP_ID == '' || env.SOVRA_04A31_GITHUB_INSTALLATION_ID == '' || env.SOVRA_04A31_GITHUB_PRIVATE_KEY == '' || env.SOVRA_04A31_GITHUB_REPOSITORY == ''
         run: echo "::notice::BLOCKED_EXTERNAL FTF-04A31-P1 -- the owner's GitHub App secrets are not configured; the real private-repository run did not run (QUEUE.md Owner actions)."
