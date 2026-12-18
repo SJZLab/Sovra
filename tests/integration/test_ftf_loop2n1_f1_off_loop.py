@@ -260,6 +260,8 @@ def _run(migration_url: str, app_url: str) -> None:
     other_read = f"/api/v1/organizations/{b['org']}/projects/{b['project']}/reviews"
     other_create = f"/api/v1/organizations/{b['org']}/projects"
 
+    port = 0  # set once the server is up; the helpers below read it at call time
+
     def respond(n: int, subject: str | None = None) -> tuple[Any, Any, dict[str, str], float]:
         return call(
             port,
