@@ -363,7 +363,7 @@ def build_dataset_source_connection_router(
             raise
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return JSONResponse(body, status_code=200)
+        return JSONResponse(body)  # 200, JSONResponse's default
 
     @router.delete(_ITEM_PATH)
     async def revoke(
