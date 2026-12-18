@@ -1530,7 +1530,8 @@ class World:
         # (content, record_sha256, normalized_sha256). The SourceRecords above carry no content;
         # the store reads it from here through the stand-in reader.
         self.stored: dict[uuid.UUID, dict[int, tuple[dict[str, Any], str, str]]] = {}
-        self.unapproved: set[uuid.UUID] = set()  # no approved mapping (mapping_not_found)
+        # the mapping store's refusal code for a dataset (no approved mapping, and the others)
+        self.mapping_refusal: dict[uuid.UUID, str] = {}
         self.unreadable: dict[uuid.UUID, BaseException] = {}  # the reader's own refusal
         self.reads: list[uuid.UUID] = []  # every version the store opened, in order
         self.storage = DatasetObjectStorage(client=None, bucket="bucket")  # type: ignore[arg-type]
@@ -1633,8 +1634,9 @@ class World:
 
     # -- the store's reader and mapping resolver, served from `stored` --
     def resolve(self, _session: Any, _context: Any, **kw: Any) -> Any:
-        if kw["dataset_id"] in self.unapproved:
-            raise MappingStoreError("mapping_not_found")
+        refusal = self.mapping_refusal.get(kw["dataset_id"])
+        if refusal is not None:
+            raise MappingStoreError(refusal)
         check_reader_args(
             kw, ("project_id", "dataset_id", "purpose", "storage", "include_held_out")
         )
@@ -2038,15 +2040,17 @@ def s_verified_content(world: World) -> None:
     unseen = world.propose("v-stored-off", [a, b, d, h])
     near_methods = {"embedding", "token_jaccard", "char_ngram"}
 
-    def near(m: Any) -> list[str]:
+    def near_found(m: Any) -> list[str]:
         return sorted({f["method"] for f in m.leakage_report["findings"]} & near_methods)
 
     check(
         "F1B-READ",
         "the scan reads the stored content: a near copy present only in storage is found "
-        f"({seen.leakage_status}, {near(seen)}), and not once storage holds the original "
-        f"({unseen.leakage_status}, {near(unseen)})",
-        seen.leakage_status == "leakage_found" and near(seen) != [] and near(unseen) == [],
+        f"({seen.leakage_status}, {near_found(seen)}), and not once storage holds the "
+        f"original ({unseen.leakage_status}, {near_found(unseen)})",
+        seen.leakage_status == "leakage_found"
+        and near_found(seen) != []
+        and near_found(unseen) == [],
     )
 
     other = sha("another record")
@@ -2165,18 +2169,26 @@ def s_verified_content(world: World) -> None:
         placed == set(range(8)) - {2},
     )
 
-    # No approved mapping; a version that cannot be opened or does not verify.
-    world.unapproved.add(h.id)
-    world.reads.clear()
-    refuses(
-        world,
-        "a source with no approved mapping",
-        "mapping_not_approved",
-        lambda: world.propose("v-unmapped", [a, b, d, h]),
-        "F1B-READ",
-    )
-    check("F1B-READ", "no version was read before that refusal", world.reads == [])
-    world.unapproved.clear()
+    # No approved mapping (and the mapping store's other refusals); a version that cannot be
+    # opened or does not verify.
+    for refusal, code in (
+        ("mapping_not_found", "mapping_not_approved"),
+        ("mapping_reapproval_required", "mapping_not_approved"),
+        ("mapping_tampered", "mapping_not_approved"),
+        ("dataset_not_found", "dataset_not_found"),
+        ("purpose_not_authorized", "purpose_not_authorized"),
+    ):
+        world.mapping_refusal[h.id] = refusal
+        world.reads.clear()
+        refuses(
+            world,
+            f"the mapping store refuses the source's mapping ({refusal})",
+            code,
+            lambda: world.propose("v-unmapped", [a, b, d, h]),
+            "F1B-READ",
+        )
+        check("F1B-READ", f"no version was read before that refusal ({refusal})", world.reads == [])
+    world.mapping_refusal.clear()
     world.unreadable[d.id] = DatasetRecordReadError("source_unreadable")
     refuses(
         world,
@@ -2212,6 +2224,46 @@ def s_verified_content(world: World) -> None:
             "F1B-SCAN",
             early=True,
         )
+    for label, over in (
+        ("scan_processes 0", {"scan_processes": 0}),
+        ("a work_dir that is a string", {"work_dir": str(world.work_dir)}),
+    ):
+        refuses(
+            world,
+            f"legacy migration: {label}",
+            "invalid_request",
+            lambda over=over: store.migrate_legacy_split_manifest(
+                world.session,
+                _CTX,
+                project_id=_PROJECT,
+                name="v-legacy-scan",
+                legacy=ism.LegacyThreeSplitManifest(
+                    "l",
+                    ((f"{a.id}:0", "train", "g0"),),
+                    ism.compute_legacy_sha256("l", ((f"{a.id}:0", "train", "g0"),)),
+                ),
+                sources=[world.source(a)],
+                development_dataset_id=None,
+                prior_sources=(),
+                route=ROUTE,
+                normalization_version="text-normalization-v1",
+                tokenizer_identity=None,
+                actor=ADMIN,
+                storage=over.get("storage", world.storage),
+                work_dir=over.get("work_dir", world.work_dir),
+                scan_processes=over.get("scan_processes", 1),
+                now=_NOW,
+            ),
+            "F1B-SCAN",
+            early=True,
+        )
+    for bound, accepted in ((1, True), (64, True), (65, False), (0, False)):
+        try:
+            store._validate_scan(world.storage, world.work_dir, bound)
+            took = True
+        except store.SplitManifestError:
+            took = False
+        check("F1B-SCAN", f"scan_processes {bound} accepted: {took}", took is accepted)
     refuses(
         world,
         "the shared system temp directory as work_dir",

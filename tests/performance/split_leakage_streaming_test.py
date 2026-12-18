@@ -128,9 +128,9 @@ def equivalence(work: Path) -> dict[str, Any]:
 
     from app.datasets import dataset_split_manifest_store as store  # noqa: PLC0415
 
-    comparator = StoreComparator(work)
+    store_comparator = StoreComparator(work)
     streaming = store.detect_split_leakage_streaming
-    store.detect_split_leakage_streaming = comparator  # type: ignore[assignment]
+    store.detect_split_leakage_streaming = store_comparator
     try:
         try:
             t19.main()
@@ -139,7 +139,7 @@ def equivalence(work: Path) -> dict[str, Any]:
             passed = exc.code in (0, None)
     finally:
         store.detect_split_leakage_streaming = streaming
-    calls, differences = comparator.calls, comparator.differences
+    calls, differences = store_comparator.calls, store_comparator.differences
     check("EQUAL-0519", "the FTF-0519-P1 proof passes under comparison", passed)
     check(
         "EQUAL-0519",

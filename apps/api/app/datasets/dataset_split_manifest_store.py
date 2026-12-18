@@ -218,6 +218,12 @@ _MAX_PAGE_SIZE = 200
 _MAX_KEY = 400
 _CHUNK = 5000
 _SHA256 = re.compile(r"[0-9a-f]{64}")
+# The mapping store's refusals that keep their own meaning here; any other (no approved mapping,
+# one that needs re-approval or was tampered with) is `mapping_not_approved`.
+_MAPPING_REFUSALS: Mapping[str, str] = {
+    "dataset_not_found": "dataset_not_found",
+    "purpose_not_authorized": "purpose_not_authorized",
+}
 
 _INT_ARRAY = ARRAY(Integer).with_variant(JSON(), "sqlite")
 _TEXT_ARRAY = ARRAY(String).with_variant(JSON(), "sqlite")
@@ -800,9 +806,9 @@ def _prepare_source(
             include_held_out=True,
         )
     except MappingStoreError as refused:
-        if refused.code in ("dataset_not_found", "purpose_not_authorized"):
-            raise SplitManifestError(refused.code) from None
-        raise SplitManifestError("mapping_not_approved") from None
+        raise SplitManifestError(
+            _MAPPING_REFUSALS.get(refused.code, "mapping_not_approved")
+        ) from None
     return _PreparedSource(
         dataset=dataset,
         pinned_role=pinned,

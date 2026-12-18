@@ -212,7 +212,7 @@ class Env:
         self.stored_rows: dict[uuid.UUID, list[dict[str, Any]]] = {}
         self.contents: dict[uuid.UUID, dict[int, Any]] = {}  # the reader's canonical content
         self.memory = MemoryStorage()
-        self.storage = DatasetObjectStorage(self.memory, "bucket")  # type: ignore[arg-type]
+        self.storage = DatasetObjectStorage(self.memory, "bucket")
         self.work_dir = Path(tempfile.mkdtemp(prefix="ftf-0519-p1-int-"))
         self.upload_actor = ustore.UploadActor("user", "seed-user", "req-upload")
         self.ml_quality = qstore.QualityActor("user", "user-ml", "ml_engineer", "req-ml")
