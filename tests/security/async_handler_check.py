@@ -20,8 +20,13 @@ Classes (`classify`, from the handler's own body; a nested function's body is no
 * `no_await_db` -- awaits nothing; synchronous database work on the loop.
 * `no_await_net` -- awaits nothing; also a synchronous network, secret-manager or object-store
   call (a call named in `NET_CALLS`) on the loop.
-* `awaits_then_blocks` -- awaits (typically the request body), and also makes a blocking call
-  (database or `NET_CALLS`) that is not awaited.
+* `awaits_then_net` -- awaits (typically the request body), and also makes a `NET_CALLS` call
+  (network, secret manager, object store, Argilla, DNS) that is not awaited (FTF-LOOP2N-1: a
+  network peer on the loop is never filed with the database-only rows).
+* `awaits_then_blocks` -- awaits, and also makes a blocking database call that is not awaited,
+  and no `NET_CALLS` call. (For a DEPENDENCY, `classify_dependency` still files any awaited
+  blocking call here: a dependency may only be `truly_async` or `inert`, so its label never
+  decides anything.)
 * `truly_async` -- awaits, and every blocking step it makes is awaited (e.g. handed to
   `run_in_threadpool`).
 
@@ -58,7 +63,9 @@ API_ROOT = ROOT / "apps" / "api"
 # Routes create_app() registers. A change is a reviewed edit here, never a silent loss.
 EXPECTED_ROUTES = 151
 
-CLASSES = frozenset({"no_await_db", "no_await_net", "awaits_then_blocks", "truly_async"})
+CLASSES = frozenset(
+    {"no_await_db", "no_await_net", "awaits_then_net", "awaits_then_blocks", "truly_async"}
+)
 
 # Synchronous calls that open a database session: the app's session entry points, and the
 # upload routes' `load` closure (which opens one).
@@ -96,6 +103,17 @@ NET_CALLS = frozenset(
         "_owner_client",
         "run_ingestion_step",
         "start_ingestion",
+        # FTF-LOOP2N-1: helpers that reach a peer behind their own name (review respond's DNS,
+        # OpenBao and Argilla calls; the outbound guard's resolver).
+        "submit_review_response",
+        "resolve_scope_endpoint",
+        "resolve_org_endpoint",
+        "ensure_reviewer_identity",
+        "resolve_secret_ref",
+        "store_secret_ref",
+        "resolve_and_validate",
+        "getaddrinfo",
+        "socket.getaddrinfo",
     }
 )
 
@@ -103,6 +121,7 @@ NET_CALLS = frozenset(
 NO_BLOCKING_MODULES = frozenset({"app/datasets/dataset_source_ingestion_routes.py"})
 
 _DB, _NET, _AWB, _OK = "no_await_db", "no_await_net", "awaits_then_blocks", "truly_async"
+_AWN = "awaits_then_net"
 
 # Every async handler on main when this check landed (707b6f471) except the four ingestion
 # handlers FTF-H012-P4-F1 made `def`. (module, handler) -> class.
@@ -177,7 +196,7 @@ ASYNC_HANDLERS: dict[tuple[str, str], str] = {
             "create_export": _OK, "get_export": _DB, "list_exports": _DB,
         },
         "app/reviews/review_queue_routes.py": {
-            "create_queue": _OK, "get_queue": _DB, "list_queues": _DB, "respond": _AWB,
+            "create_queue": _OK, "get_queue": _DB, "list_queues": _DB, "respond": _OK,
         },
         "app/target_connectors/agent_manifest_routes.py": {
             "create": _AWB, "get_one": _DB, "list_all": _DB, "lock_endpoint": _AWB,
@@ -342,6 +361,8 @@ def classify(fn: Callable[..., Any]) -> str | None:
     blocking = net or bool(called & DB_CALLS)
     if not awaits:
         return _NET if net else (_DB if blocking else "unknown")
+    if net:
+        return _AWN
     return _AWB if blocking else _OK
 
 

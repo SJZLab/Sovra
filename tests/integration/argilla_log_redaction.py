@@ -27,6 +27,7 @@ This module holds the checks both placement proofs and the task proof share:
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import re
@@ -245,11 +246,16 @@ def _run_supervisor(
     bin_dir: Path,
     send: int | None = None,
     pending: int | None = None,
+    timings: dict[str, object] | None = None,
 ) -> tuple[int | None, str, str, float | None]:
     """Run the supervisor (role `worker`: the stand-in `python` on PATH) and return its exit
     status, stdout, stderr and, for `partial`, the seconds until the first byte of each stream.
     `send` is a signal sent once the child says ready; `pending` a signal already pending (and
-    blocked) when the supervisor starts, as one that arrives before its child exists."""
+    blocked) when the supervisor starts, as one that arrives before its child exists. `timings`,
+    when given, is filled with the seconds since the start at which the child said ready, the
+    signal was sent and the run ended, whether the read bound was reached, and what the streams
+    carried after it (read until the supervisor ends or is killed): a later "got SIG..." means a
+    slow run, none means the signal was lost (FTF-R008-P3a-F1)."""
 
     def hold_pending() -> None:
         if pending is not None:
@@ -276,6 +282,8 @@ def _run_supervisor(
     streams = {proc.stdout.fileno(): "out", proc.stderr.fileno(): "err"}
     seen = set()
     signalled = False
+    ready_at: float | None = None
+    sent_at: float | None = None
     bound = 15 if mode == "splits" else 8
     while streams and time.monotonic() - began < bound:
         ready, _, _ = select.select(list(streams), [], [], 0.1)
@@ -292,15 +300,35 @@ def _run_supervisor(
                 seen.add(streams[fd])
                 if seen == {"out", "err"} and first is None:
                     first = time.monotonic() - began
+        if ready_at is None and b"ready" in out:
+            ready_at = time.monotonic() - began
         if send is not None and not signalled and b"ready" in out:
             proc.send_signal(send)
+            sent_at = time.monotonic() - began
             signalled = True
+    bound_reached = bool(streams)
     try:
         code: int | None = proc.wait(timeout=3)
     except subprocess.TimeoutExpired:
         proc.kill()
         code = None
     elapsed = time.monotonic() - began
+    if timings is not None:
+        late = b""
+        for fd in list(streams):
+            try:
+                os.set_blocking(fd, False)
+                late += os.read(fd, 65536)
+            except (BlockingIOError, OSError):
+                pass
+        timings.update(
+            ready_at=None if ready_at is None else round(ready_at, 2),
+            sent_at=None if sent_at is None else round(sent_at, 2),
+            ended_at=round(elapsed, 2),
+            bound_reached=bound_reached,
+            killed=code is None,
+            after_bound=late.decode(errors="replace")[-200:],
+        )
     if mode == "replay":
         first = elapsed
     return code, out.decode(errors="replace"), err.decode(errors="replace"), first
@@ -331,6 +359,32 @@ def _password() -> str:
     return "Aa1-" + secrets.token_urlsafe(6) + "/+:@ %\\\"'é"
 
 
+def blocking_wait_findings(program: str, tag: str) -> list[str]:
+    """FTF-R008-P3a-F1: every waitpid in the supervisor polls (os.WNOHANG). A blocking waitpid
+    loses a signal that lands between the interpreter's last signal check and the system call:
+    the C handler only sets a flag, the call does not return, and the child is never told. The
+    window is too narrow to hit on demand, so it is pinned here on the program itself."""
+    try:
+        tree = ast.parse(program)
+    except SyntaxError:
+        return []
+    found = []
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "waitpid"
+        ):
+            flags = node.args[1] if len(node.args) > 1 else None
+            if not (isinstance(flags, ast.Attribute) and flags.attr == "WNOHANG"):
+                found.append(
+                    f"{tag}: the supervisor blocks in waitpid (line {node.lineno}), where a "
+                    "signal that lands just before the call is not forwarded until the child "
+                    "exits"
+                )
+    return found
+
+
 def behaviour_findings(program: str | None, tag: str, first_only: bool = False) -> list[str]:
     """The supervisor program against the stand-in child: every form of every store password and
     the session key, whole and split at every offset, on both streams; an unterminated line and a
@@ -338,7 +392,7 @@ def behaviour_findings(program: str | None, tag: str, first_only: bool = False) 
     statuses."""
     if not program:
         return [f"{tag}: no supervisor program to run"]
-    found: list[str] = []
+    found: list[str] = blocking_wait_findings(program, tag)
     redis_pw, db_pw, search_pw = _password(), _password(), _password()
     key = secrets.token_urlsafe(24)
     # The Redis URL writes its password in a form none of the encoders produce (its first letter
@@ -456,9 +510,18 @@ def behaviour_findings(program: str | None, tag: str, first_only: bool = False) 
             return found
         for signum, status in ((signal.SIGTERM, 42), (signal.SIGINT, 43), (signal.SIGHUP, 44)):
             name = signal.Signals(signum).name
-            code, out, err, _ = _run_supervisor(program, "signal", base, bin_dir, send=signum)
+            timings: dict[str, object] = {}
+            code, out, err, _ = _run_supervisor(
+                program, "signal", base, bin_dir, send=signum, timings=timings
+            )
             if f"got {name}" not in out or code != status:
-                found.append(f"{tag}: {name} is not forwarded to the child ({code}, {out!r})")
+                # FTF-R008-P3a-F1: the phases (ready, sent, ended; whether the bound was reached
+                # and the run killed), what came after the bound, and the supervisor's stderr, so
+                # a slow run and a lost signal read differently.
+                found.append(
+                    f"{tag}: {name} is not forwarded to the child ({code}, {out!r}; phases "
+                    f"{timings}; stderr tail {err[-300:]!r})"
+                )
                 if first_only:
                     return found
         if first_only and found:
@@ -544,6 +607,11 @@ PROGRAM_FAULTS: tuple[tuple[str, str, str], ...] = (
     ("the session key not redacted", "    if key:\n", "    if False:\n"),
     ("no signal forwarded", "            os.kill(child.pid, signum)\n", "            pass\n"),
     ("SIGHUP not forwarded", ", signal.SIGHUP}", "}"),
+    (
+        "a blocking waitpid in the main loop (P3a-F1)",
+        "        pid, raw_status = os.waitpid(-1, os.WNOHANG)\n",
+        "        pid, raw_status = os.waitpid(-1, 0)\n",
+    ),
     (
         "a signal before the child not replayed",
         "        os.kill(child.pid, signum)\nstatus = 1\n",
