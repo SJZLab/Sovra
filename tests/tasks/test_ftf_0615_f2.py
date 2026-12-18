@@ -318,11 +318,223 @@ def part_loop_state() -> None:
     )
 
 
+class _SweepS3:
+    """A scripted evaluation bucket for the sweep: ListObjectsV2 pages of `page` keys under the
+    asked prefix only (as S3 does), deletes recorded; `fail` makes listing or deleting raise."""
+
+    def __init__(self, objects: dict[str, str], page: int = 2) -> None:
+        self.objects, self.page, self.fail = dict(objects), page, ""
+        self.prefixes: list[str] = []
+        self.deleted: list[str] = []
+
+    def list_objects_page(self, bucket: str, *, prefix: str, token: str = "") -> Any:
+        from app.services.storage_semantics_client import S3Error
+
+        if self.fail == "list":
+            raise S3Error(503, "SlowDown", "down", "")
+        self.prefixes.append(prefix)
+        keys = sorted(k for k in self.objects if k.startswith(prefix))
+        start = int(token or 0)
+        chunk = keys[start : start + self.page]
+        more = start + self.page < len(keys)
+        return [{"Key": k, "LastModified": self.objects[k]} for k in chunk], (
+            str(start + self.page) if more else None
+        )
+
+    def delete_object(self, bucket: str, key: str) -> None:
+        from app.services.storage_semantics_client import S3Error
+
+        if self.fail == "delete":
+            raise S3Error(503, "SlowDown", "down", "")
+        self.deleted.append(key)
+        del self.objects[key]
+
+
+def part_sweep() -> None:
+    """FTF-0615-F2-D: the sweep of case artifacts no recorded run references."""
+    import contextlib
+    from datetime import UTC, datetime, timedelta
+
+    from workers.evaluation import artifact_sweep as sw
+    from workers.evaluation.case_artifact_writer import CaseArtifactStorage
+
+    org, other = uuid.uuid4(), uuid.uuid4()
+    now = datetime(2026, 12, 18, 12, 0, tzinfo=UTC)
+    old = (now - timedelta(days=3)).isoformat().replace("+00:00", "Z")
+    fresh = (now - timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+    edge = (now - timedelta(seconds=sw.GRACE_FLOOR_SECONDS - 1)).isoformat()
+
+    def key(o: uuid.UUID, kind: str = "raw_output", run: str = "a" * 32) -> str:
+        return f"organizations/{o}/evaluation-case-artifacts/{uuid.uuid4()}/{run}.{kind}.json"
+
+    orphan, young, recorded, near = key(org), key(org, "tool_trace"), key(org), key(org)
+    stray = f"organizations/{org}/evaluation-case-artifacts/{uuid.uuid4()}/notes.txt"
+    foreign = key(other)
+    objects = {orphan: old, young: fresh, recorded: old, near: edge, stray: old, foreign: old}
+    storage = CaseArtifactStorage.__new__(CaseArtifactStorage)
+    object.__setattr__(storage, "bucket", "sovra-evaluation")
+
+    def session(rows: Any) -> Any:
+        @contextlib.contextmanager
+        def open_session() -> Any:
+            if isinstance(rows, BaseException):
+                raise rows
+            yield type(
+                "S", (), {"execute": lambda self, q: type("R", (), {"all": lambda s: rows})()}
+            )()
+
+        return open_session
+
+    rows = [(f"s3://sovra-evaluation/{recorded}", None)]
+    s3 = _SweepS3(objects)
+    got = sw.sweep_orphan_artifacts(storage, session(rows), org, now=now, client=s3)
+    check("SWEEP", f"a full sweep: swept ({got.document()})", got.status == "swept")
+    check(
+        "SWEEP", "(a) an unrecorded artifact past the grace period is deleted", orphan in s3.deleted
+    )
+    check(
+        "SWEEP", "(b) an unrecorded artifact inside the grace period is kept", young in s3.objects
+    )
+    check("SWEEP", "(b) ... one second inside the grace period is kept too", near in s3.objects)
+    check("SWEEP", "(c) an artifact a recorded case row references is kept", recorded in s3.objects)
+    check(
+        "SWEEP",
+        "(d) another organization's prefix is never listed nor touched",
+        foreign in s3.objects and set(s3.prefixes) == {sw.artifact_prefix(org)},
+    )
+    check(
+        "SWEEP", "a key under the prefix that is not a case artifact is kept", stray in s3.objects
+    )
+    check(
+        "SWEEP",
+        f"the counts: 5 listed over 3 pages, 1 referenced, 2 within grace, 1 other, 1 deleted ({got.document()})",
+        (got.listed, got.referenced, got.within_grace, got.not_an_artifact, got.deleted)
+        == (5, 1, 2, 1, 1)
+        and len(s3.prefixes) == 3,
+    )
+    for label, fail, rows_now, code in (
+        ("the store's listing fails", "list", rows, sw.CODE_STORAGE_UNAVAILABLE),
+        (
+            "the database is unreachable",
+            "",
+            OperationalError("x", {}, Exception()),
+            sw.CODE_STORE_UNAVAILABLE,
+        ),
+    ):
+        s3 = _SweepS3(objects)
+        s3.fail = fail
+        got = sw.sweep_orphan_artifacts(storage, session(rows_now), org, now=now, client=s3)
+        check(
+            "SWEEP",
+            f"(e) {label}: blocked {code}, nothing deleted ({got.document()})",
+            got.status == "blocked" and got.code == code and not s3.deleted and got.deleted == 0,
+        )
+    s3 = _SweepS3(objects)
+    s3.fail = "delete"
+    got = sw.sweep_orphan_artifacts(storage, session(rows), org, now=now, client=s3)
+    check(
+        "SWEEP",
+        f"(e) a delete that fails stops the sweep, blocked, visible ({got.document()})",
+        got.status == "blocked"
+        and got.code == sw.CODE_STORAGE_UNAVAILABLE
+        and orphan in s3.objects,
+    )
+    for grace in (sw.GRACE_FLOOR_SECONDS - 1, 3600, 0):
+        s3 = _SweepS3(objects)
+        got = sw.sweep_orphan_artifacts(
+            storage, session(rows), org, grace_seconds=grace, now=now, client=s3
+        )
+        check(
+            "SWEEP",
+            f"a grace of {grace}s below the {sw.GRACE_FLOOR_SECONDS}s floor is refused, nothing listed",
+            got.code == sw.CODE_GRACE_BELOW_FLOOR and not s3.prefixes and not s3.deleted,
+        )
+    s3 = _SweepS3({k: v for k, v in objects.items() if k != recorded} | {recorded: "garbled"})
+    got = sw.sweep_orphan_artifacts(storage, session([]), org, now=now, client=s3)
+    check("SWEEP", "an unreadable LastModified is never old enough", recorded in s3.objects)
+
+
+def part_list_page() -> None:
+    """FTF-0615-F2-D: the client's ListObjectsV2 page (the sweep's only listing)."""
+    from app.services.storage_semantics_client import S3Client, S3Credentials, S3Endpoint, S3Error
+
+    def client(body: str) -> Any:
+        c = S3Client(S3Endpoint("http", "127.0.0.1", 9, "us-east-1"), S3Credentials("a", "b"))
+        sent: list[Any] = []
+
+        def request(method: str, bucket: str, key: str = "", **kw: Any) -> Any:
+            sent.append((method, bucket, key, kw.get("query")))
+            return 200, {}, body.encode()
+
+        c._request = request
+        return c, sent
+
+    ns = 'xmlns="http://s3.amazonaws.com/doc/2006-03-01/"'
+    two = f"<ListBucketResult {ns}><IsTruncated>true</IsTruncated><NextContinuationToken>t2</NextContinuationToken><Contents><Key>p/a</Key><LastModified>2026-12-01T00:00:00.000Z</LastModified></Contents><Contents><Key>p/b</Key><LastModified>2026-12-02T00:00:00.000Z</LastModified></Contents></ListBucketResult>"
+    c, sent = client(two)
+    page, token = c.list_objects_page("bkt", prefix="p/", token="t1", max_keys=2)
+    check(
+        "LIST",
+        f"a truncated page: its objects and the next token ({page}, {token})",
+        [o.get("Key") for o in page] == ["p/a", "p/b"]
+        and page[0].get("LastModified") == "2026-12-01T00:00:00.000Z"
+        and token == "t2",
+    )
+    check(
+        "LIST",
+        f"the request: GET the bucket, ListObjectsV2 by prefix, the token carried ({sent})",
+        sent
+        == [
+            (
+                "GET",
+                "bkt",
+                "",
+                {"list-type": "2", "prefix": "p/", "max-keys": "2", "continuation-token": "t1"},
+            )
+        ],
+    )
+    c, sent = client(two)
+    c.list_objects_page("bkt", prefix="p/")
+    check("LIST", "the first page sends no token", "continuation-token" not in sent[0][3])
+    one = f"<ListBucketResult {ns}><IsTruncated>false</IsTruncated><Contents><Key>p/z</Key></Contents></ListBucketResult>"
+    page, token = client(one)[0].list_objects_page("bkt", prefix="p/")
+    check(
+        "LIST",
+        "the last page (one object): no next token",
+        token is None and [o["Key"] for o in page] == ["p/z"],
+    )
+    empty = f"<ListBucketResult {ns}><IsTruncated>false</IsTruncated></ListBucketResult>"
+    check(
+        "LIST",
+        "an empty listing",
+        client(empty)[0].list_objects_page("bkt", prefix="p/") == ([], None),
+    )
+    for label, body in (
+        (
+            "truncated with no token",
+            f"<ListBucketResult {ns}><IsTruncated>true</IsTruncated></ListBucketResult>",
+        ),
+        ("truncated with the same token", two.replace("t2", "t1")),
+    ):
+        try:
+            client(body)[0].list_objects_page("bkt", prefix="p/", token="t1")
+            outcome = "no error"
+        except S3Error as exc:
+            outcome = exc.code
+        check(
+            "LIST",
+            f"{label}: refused, never paged forever ({outcome})",
+            outcome == "MalformedResponse",
+        )
+
+
 def main() -> None:
     part_gateway_blocked()
     part_gateway_logic()
     part_store()
     part_loop_state()
+    part_sweep()
+    part_list_page()
     if FAILURES:
         for failure in FAILURES[:80]:
             print(failure, file=sys.stderr)

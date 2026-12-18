@@ -70,7 +70,48 @@ def _parser() -> argparse.ArgumentParser:
     # FTF-0614-P3: the organization's LiteLLM model route (alias) on its gateway connection
     run.add_argument("--model-route")
     run.add_argument("--gateway-connection-id", type=_canonical_id)
+    # FTF-0615-F2-D: delete one organization's case artifacts no recorded run references
+    sweep = commands.add_parser(
+        "sweep-artifacts", help="delete unrecorded evaluation case artifacts past the grace period"
+    )
+    sweep.add_argument("--organization-id", type=_canonical_id, required=True)
+    sweep.add_argument("--grace-seconds", type=int)
     return parser
+
+
+def sweep_artifacts_command(
+    args: argparse.Namespace, environ: Mapping[str, str]
+) -> tuple[int, dict[str, object]]:
+    _api_on_path()
+    from packages.security.boundary_database import create_platform_engine
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import NullPool
+
+    from app.auth.tenant_isolation_query_guards import install_tenant_pool_reset_guard
+    from app.db.tenant_context import TenantContext, tenant_scoped_session_for
+    from workers.evaluation.artifact_sweep import GRACE_FLOOR_SECONDS, sweep_orphan_artifacts
+    from workers.evaluation.case_artifact_writer import CaseArtifactStorage
+
+    url = environ.get(DATABASE_URL_ENV, "")
+    if not url:
+        raise ValueError(f"{DATABASE_URL_ENV} must be set")
+    storage = CaseArtifactStorage.from_env(environ)
+    if storage is None:
+        return EXIT_BLOCKED, {"status": "blocked", "code": "case_artifact_storage_not_configured"}
+    engine = create_platform_engine(url, poolclass=NullPool)
+    install_tenant_pool_reset_guard(engine)
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    context = TenantContext(args.organization_id)
+    try:
+        result = sweep_orphan_artifacts(
+            storage,
+            lambda: tenant_scoped_session_for(factory, context),
+            args.organization_id,
+            grace_seconds=GRACE_FLOOR_SECONDS if args.grace_seconds is None else args.grace_seconds,
+        )
+    finally:
+        engine.dispose()
+    return (EXIT_RECORDED if result.status == "swept" else EXIT_BLOCKED), result.document()
 
 
 def run_development_suite_command(
@@ -139,9 +180,12 @@ def main(argv: Sequence[str] | None = None, environ: Mapping[str, str] | None = 
     except SystemExit:
         return EXIT_USAGE
     try:
-        code, document = run_development_suite_command(
-            args, os.environ if environ is None else environ
+        command = (
+            sweep_artifacts_command
+            if args.command == "sweep-artifacts"
+            else run_development_suite_command
         )
+        code, document = command(args, os.environ if environ is None else environ)
     except ValueError as exc:
         print(json.dumps({"status": "usage_error", "detail": str(exc)}), file=sys.stderr)
         return EXIT_USAGE

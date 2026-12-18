@@ -1,0 +1,182 @@
+"""FTF-0615-F2-D -- the sweep of encrypted evaluation case artifacts whose run was never recorded.
+
+`job_runner` writes a run's case artifacts (two encrypted objects a case, FTF-0614-P1) and only then
+records the run (`record_bridge_run`); a worker that dies between the two, or a record that fails,
+leaves objects no case row references. This sweep, for one organization:
+
+1. lists every object under that organization's `evaluation-case-artifacts/` prefix in the
+   evaluation bucket (ListObjectsV2, paged);
+2. then reads, as that tenant (row-level security), every artifact URI its recorded case rows hold;
+3. deletes an object only when its key is exactly an evaluation case artifact of this organization,
+   no case row references its URI, and it was last written more than the grace period ago.
+
+The rows are read AFTER the listing, so a run recorded while the sweep runs is seen. The grace
+period covers the write-to-record window of `job_runner`: the artifacts are written once the bridge
+run has ended, each case's two objects one PUT and one read-back GET each (`S3Client`'s 30 s
+timeout: at most 120 s a case), then the run is recorded in one transaction. No code caps the cases
+of a run, so the floor is set well past any run that could be in flight: `GRACE_FLOOR_SECONDS`
+(48 h) exceeds the longest run a worker accepts (`run_seconds` at most 24 h) plus 1,400 cases at
+120 s each, and a shorter grace is refused.
+
+Law 17: a listing or database failure deletes nothing and is `blocked` with a typed code; a delete
+that fails stops the sweep, `blocked`, with what was deleted before it. The result and the log
+carry counts only, never a key.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+import uuid
+from collections.abc import Callable
+from contextlib import AbstractContextManager
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from typing import Any, Final
+
+from workers.evaluation.case_artifact_writer import CaseArtifactStorage
+
+GRACE_FLOOR_SECONDS: Final = 48 * 3600
+CODE_STORAGE_UNAVAILABLE: Final = "case_artifact_storage_unavailable"
+CODE_STORE_UNAVAILABLE: Final = "evaluation_store_unavailable"
+CODE_GRACE_BELOW_FLOOR: Final = "sweep_grace_below_floor"
+
+_log = logging.getLogger("sovra.evaluation.artifact_sweep")
+_UUID: Final = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+
+
+@dataclass(frozen=True)
+class SweepResult:
+    status: str  # "swept" | "blocked"
+    code: str | None
+    listed: int = 0
+    referenced: int = 0
+    within_grace: int = 0
+    not_an_artifact: int = 0
+    deleted: int = 0
+
+    def document(self) -> dict[str, Any]:
+        return {
+            "status": self.status,
+            "code": self.code,
+            "listed": self.listed,
+            "referenced": self.referenced,
+            "within_grace": self.within_grace,
+            "not_an_artifact": self.not_an_artifact,
+            "deleted": self.deleted,
+        }
+
+
+def artifact_prefix(organization_id: uuid.UUID) -> str:
+    from app.evaluation.evaluation_run_store import ARTIFACT_RESOURCE_TYPE
+
+    return f"organizations/{organization_id}/{ARTIFACT_RESOURCE_TYPE}/"
+
+
+def _artifact_key(organization_id: uuid.UUID) -> re.Pattern[str]:
+    """Exactly the keys `write_case_artifact` builds for this organization: its prefix, a case id,
+    then `<32-hex run key>.<kind>.json` for one of the artifact kinds."""
+    from app.evaluation.evaluation_run_store import ARTIFACT_KINDS
+
+    kinds = "|".join(re.escape(k) for k in ARTIFACT_KINDS)
+    return re.compile(
+        rf"{re.escape(artifact_prefix(organization_id))}{_UUID}/[0-9a-f]{{32}}\.(?:{kinds})\.json"
+    )
+
+
+def _last_modified(entry: dict[str, Any]) -> datetime | None:
+    text = entry.get("LastModified")
+    if not isinstance(text, str) or not text:
+        return None
+    try:
+        when = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return when if when.tzinfo else when.replace(tzinfo=UTC)
+
+
+def _referenced_uris(
+    open_session: Callable[[], AbstractContextManager[Any]], org: uuid.UUID
+) -> set[str]:
+    from sqlalchemy import or_, select
+
+    from app.evaluation.evaluation_run_store import EvaluationCaseResult
+
+    with open_session() as session:
+        rows = session.execute(
+            select(EvaluationCaseResult.raw_output_uri, EvaluationCaseResult.tool_trace_uri).where(
+                EvaluationCaseResult.organization_id == org,
+                or_(
+                    EvaluationCaseResult.raw_output_uri.is_not(None),
+                    EvaluationCaseResult.tool_trace_uri.is_not(None),
+                ),
+            )
+        ).all()
+    return {uri for row in rows for uri in row if uri}
+
+
+def sweep_orphan_artifacts(
+    storage: CaseArtifactStorage,
+    open_session: Callable[[], AbstractContextManager[Any]],
+    organization_id: uuid.UUID,
+    *,
+    grace_seconds: int = GRACE_FLOOR_SECONDS,
+    now: datetime | None = None,
+    client: Any = None,
+) -> SweepResult:
+    """One sweep of one organization's unrecorded case artifacts (see the module docstring)."""
+    if type(grace_seconds) is not int or grace_seconds < GRACE_FLOOR_SECONDS:
+        return SweepResult("blocked", CODE_GRACE_BELOW_FLOOR)
+    from app.services.storage_semantics_client import S3Error
+
+    s3 = client if client is not None else storage.client()
+    prefix = artifact_prefix(organization_id)
+    listed: list[dict[str, Any]] = []
+    token = ""
+    try:
+        while True:
+            page, following = s3.list_objects_page(storage.bucket, prefix=prefix, token=token)
+            listed.extend(page)
+            if following is None:
+                break
+            token = following
+    except (S3Error, OSError):
+        _log.warning("evaluation artifact sweep: listing failed; nothing deleted")
+        return SweepResult("blocked", CODE_STORAGE_UNAVAILABLE)
+    try:
+        referenced = _referenced_uris(open_session, organization_id)
+    except Exception:  # noqa: BLE001 -- any store failure deletes nothing (Law 17)
+        _log.warning("evaluation artifact sweep: case rows unreadable; nothing deleted")
+        return SweepResult("blocked", CODE_STORE_UNAVAILABLE, listed=len(listed))
+    cutoff = (now or datetime.now(UTC)) - timedelta(seconds=grace_seconds)
+    pattern = _artifact_key(organization_id)
+    counts = {"referenced": 0, "within_grace": 0, "not_an_artifact": 0, "deleted": 0}
+    for entry in listed:
+        key = entry.get("Key")
+        if not isinstance(key, str) or not pattern.fullmatch(key):
+            counts["not_an_artifact"] += 1
+            continue
+        if f"s3://{storage.bucket}/{key}" in referenced:
+            counts["referenced"] += 1
+            continue
+        written = _last_modified(entry)
+        if written is None or written > cutoff:
+            counts["within_grace"] += 1  # an unreadable time is never old enough
+            continue
+        try:
+            s3.delete_object(storage.bucket, key)
+        except (S3Error, OSError):
+            _log.warning(
+                "evaluation artifact sweep: a delete failed after %d deletions", counts["deleted"]
+            )
+            return SweepResult("blocked", CODE_STORAGE_UNAVAILABLE, listed=len(listed), **counts)
+        counts["deleted"] += 1
+    _log.info(
+        "evaluation artifact sweep: listed %d referenced %d within-grace %d other %d deleted %d",
+        len(listed),
+        counts["referenced"],
+        counts["within_grace"],
+        counts["not_an_artifact"],
+        counts["deleted"],
+    )
+    return SweepResult("swept", None, listed=len(listed), **counts)
