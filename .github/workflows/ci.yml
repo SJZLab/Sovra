@@ -292,7 +292,7 @@ jobs:
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_0104.py
       - name: FTF-1601 negative-test proof (postgres backup catches real defects, no DB required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" python3 tests/tasks/test_ftf_1601.py
-      - name: FTF-H027-F5 proof (no Temporal DLQ, UI or archival ships, enumerated; the backup tool reads Temporal's databases)
+      - name: FTF-H027-F5 proof
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" uv run python3 tests/tasks/test_ftf_h027_f5.py
       - name: FTF-1602 negative-test proof (object storage backup catches real defects, no network required)
         run: python3 "$RUNNER_TEMP/ci_gate_step.py" python3 tests/tasks/test_ftf_1602.py
@@ -6978,9 +6978,9 @@ jobs:
         run: uv sync --all-packages
       - name: Prove metadata-only workflow histories against a real Temporal server
         run: uv run python3 tests/integration/test_ftf_h027_p2_temporal_history.py
-      - name: Install Postgres client (pg_dump/pg_restore/psql matching the service's major version, FTF-H027-F5)
+      - name: Postgres client 16 (FTF-H027-F5)
         run: sudo apt-get update && sudo apt-get install --no-install-recommends -y postgresql-client-16
-      - name: Back up both Temporal databases through the FTF-1601 tool, inspect the dumps for canaries and restore them (FTF-H027-F5)
+      - name: Temporal backups inspected (FTF-H027-F5)
         run: uv run python3 tests/integration/test_ftf_h027_f5_temporal_backup.py
 
 
