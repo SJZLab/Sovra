@@ -2554,11 +2554,136 @@ def run_static() -> int:
     missed += gate_verdict_faults()
     missed += envelope_selftest()
     missed += argilla_supervisor_selftest(texts["script:argilla/start.sh"])
+    missed += argv_control_selftest()
     if missed:
         print(f"FTF-R008 placement static: {missed} fault(s) not detected")
         return 1
     print(f"ok   static: {len(FAULTS)} faults RED")
     return 0
+
+
+def run_argv_sampler(
+    step: str, secret_value: str, sampler: str | None = None
+) -> tuple[int | None, int | None, str]:
+    """The P13 sampler and `step` in a PID, mount and /proc namespace of their own (as root, or
+    through `sudo -n` on a CI runner), with one mounted secret on a private /run: (samples, hits,
+    the output)."""
+    with tempfile.TemporaryDirectory(prefix="sovra-argv-") as tmp:
+        secrets_dir = Path(tmp) / "secrets"
+        secrets_dir.mkdir()
+        (secrets_dir / "sovra_db_temporal").write_text(secret_value, encoding="utf-8")
+        wrapper = (
+            'mount -t tmpfs tmpfs /run && mkdir /run/secrets && cp "$1"/* /run/secrets/ '
+            '&& mount -t tmpfs tmpfs /tmp && exec sh -c "$2"'
+        )
+        launch = [] if os.geteuid() == 0 else ["sudo", "-n"]
+        script = (sampler or ARGV_SAMPLER).replace("STEP", step + " || true")
+        try:
+            run = subprocess.run(
+                [*launch, "unshare", "--pid", "--fork", "--mount", "--mount-proc", "sh", "-c"]
+                + [wrapper, "wrapper", str(secrets_dir), script],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return None, None, f"could not run the sampler: {exc}"
+        out = (run.stdout + run.stderr).strip()[-300:]
+        m = re.search(r"argv_samples=(\d+) argv_hits=(\d+)", run.stdout)
+        return (int(m[1]), int(m[2]), out) if m else (None, None, out)
+
+
+def argv_control_selftest(rounds: int = 3) -> int:
+    """S24 (FTF-R008-P2a2b-F3): P13's control is deterministic. Run with the real sampler, the
+    control with a secret on its command line is counted every time (it lives until two sampler
+    passes have run, not a fixed 30 ms), and the same control without the secret is never counted."""
+    missed = 0
+    value = secrets.token_urlsafe(18)
+    for n in range(rounds):
+        samples, hits, out = run_argv_sampler(argv_control(ARGV_CONTROL_SECRET), value)
+        ok = bool(samples) and bool(hits)
+        print(
+            f"{'ok  ' if ok else 'FAIL'} S24 the sampler counts the control's secret (run {n + 1}: {samples} samples, {hits} hits) {'' if ok else out}"
+        )
+        missed += 0 if ok else 1
+    samples, hits, out = run_argv_sampler(argv_control(ARGV_CONTROL_PLAIN), value)
+    ok = bool(samples) and hits == 0
+    print(
+        f"{'ok  ' if ok else 'FAIL'} S24 fault 'the control without the secret' -> RED: {samples} samples, {hits} hits {'' if ok else out}"
+    )
+    missed += 0 if ok else 1
+    return missed + argv_wait_selftest(value) + argv_copies_selftest()
+
+
+# FTF-R008-P2a2b-F4 (U1): the P13 sampler slowed so that each pass lists /proc and reads the
+# command lines 50 ms later. Only a process alive across that whole gap is counted, so a control
+# that does not wait for full passes cannot be counted at all, whatever the timing.
+ARGV_PASS = """    for p in /proc/[0-9]*; do { tr '\\000' '\\n' < "$p/cmdline"; } 2>/dev/null; echo; done\n"""
+ARGV_SLOW_PASS = (
+    '    set -- /proc/[0-9]*; sleep 0.05; for p in "$@"; do '
+    """{ tr '\\000' '\\n' < "$p/cmdline"; } 2>/dev/null; echo; done\n"""
+)
+
+
+def argv_wait_selftest(value: str) -> int:
+    """S24 (FTF-R008-P2a2b-F4, U1): the control's two-pass wait carries the result. Against a
+    sampler slowed to about 50 ms between listing /proc and reading it, the real control is still
+    counted, while the same control with no wait (0 passes) is not -- so a control whose wait is
+    removed turns RED here deterministically. (The old fixed 30 ms control is not asserted here:
+    python's start-up plus 30 ms sits at the 50 ms gap, so under heavy load it is sometimes
+    counted, which would fail a correct tree.)"""
+    missed = 0
+    if ARGV_SAMPLER.count(ARGV_PASS) != 1:
+        print("FAIL S24 the sampler's pass loop is not where the slowed copy expects it")
+        return 1
+    slow = ARGV_SAMPLER.replace(ARGV_PASS, ARGV_SLOW_PASS)
+    for label, step, want_hit in (
+        ("the control (two passes)", argv_control(ARGV_CONTROL_SECRET), True),
+        ("the control with no wait (0 passes)", argv_control(ARGV_CONTROL_SECRET, passes=0), False),
+    ):
+        samples, hits, out = run_argv_sampler(step, value, slow)
+        ok = bool(samples) and (bool(hits) if want_hit else hits == 0)
+        verdict = "counted" if want_hit else "missed (the wait removed -> RED)"
+        print(
+            f"{'ok  ' if ok else 'FAIL'} S24 slow sampler: {label} {verdict}: "
+            f"{samples} samples, {hits} hits {'' if ok else out}"
+        )
+        missed += 0 if ok else 1
+    return missed
+
+
+ARGV_COPY_PATH = "tests/integration/test_internal_production.py"
+
+
+def argv_copies_selftest() -> int:
+    """S24 (FTF-R008-P2a2b-F4, U2): test_internal_production.py's argv_control and its control
+    arguments are byte for byte this file's (each file selects its own CI job, so the copy is kept
+    and compared rather than moved to a helper no job block names)."""
+    import ast
+
+    def parts(path: Path) -> dict[str, str]:
+        text = path.read_text(encoding="utf-8")
+        found: dict[str, str] = {}
+        for node in ast.parse(text).body:
+            if isinstance(node, ast.FunctionDef) and node.name == "argv_control":
+                found[node.name] = ast.get_source_segment(text, node) or ""
+            elif isinstance(node, ast.Assign) and len(node.targets) == 1:
+                target = node.targets[0]
+                if isinstance(target, ast.Name) and target.id.startswith("ARGV_CONTROL_"):
+                    found[target.id] = ast.get_source_segment(text, node) or ""
+        return found
+
+    here = parts(Path(__file__))
+    # The repository path below is load-bearing twice: it locates the copy, and its literal is
+    # what makes ci_gate_step.decide run this static step when only the production file changes.
+    there = parts(Path(__file__).resolve().parents[2] / ARGV_COPY_PATH)
+    names = ("argv_control", "ARGV_CONTROL_SECRET", "ARGV_CONTROL_PLAIN")
+    differ = [n for n in names if not here.get(n) or here.get(n) != there.get(n)]
+    print(
+        f"{'ok  ' if not differ else 'FAIL'} S24 {ARGV_COPY_PATH}'s "
+        f"control is byte for byte this file's {differ or ''}"
+    )
+    return 1 if differ else 0
 
 
 def argilla_supervisor_selftest(start: str) -> int:
@@ -4878,6 +5003,34 @@ rm -f /tmp/.sovra-sv /tmp/.sovra-hits /tmp/.sovra-n /tmp/.sovra-done
 """
 
 
+def argv_control(argument: str, passes: int = 2) -> str:
+    """The sampler's control step (FTF-R008-P2a2b-F3): a process whose command line carries
+    `argument` stays alive until the sampler has finished two full passes after its command line
+    is in place -- so one whole pass runs while it is there -- or 5 s, whichever comes first (a
+    sampler that never advances then shows no hit and the control fails loudly). A fixed 30 ms life
+    could fall between two passes: 189 samples, 0 hits, on #1467's run."""
+    return (
+        f'python3 -c "import time; time.sleep(30)" {argument} & c=$!; i=0; '
+        # The fork shows the shell's own command line until it has exec'd python3: wait for the
+        # first argument to be python3 itself, not for text the shell's script also contains.
+        'until tr "\\000" "\\n" < /proc/$c/cmdline 2>/dev/null | head -n 1 | grep -qx python3 '
+        "|| [ $i -ge 200 ]; do sleep 0.005; i=$((i + 1)); done; "
+        # The sampler rewrites its pass counter each pass (the file is empty for an instant), so a
+        # read that is not a number is read again: never taken as 0, which would end the wait.
+        "passes() { v=; j=0; while :; do v=$(cat /tmp/.sovra-n 2>/dev/null); "
+        "case $v in ''|*[!0-9]*) [ $j -ge 100 ] && v=0 && break; j=$((j + 1)); sleep 0.001;; "
+        "*) break;; esac; done; echo $v; }; "
+        "n0=$(passes); i=0; "
+        f'while [ "$(passes)" -lt $((n0 + {passes})) ] '
+        "&& [ $i -lt 500 ]; do sleep 0.01; i=$((i + 1)); done; "
+        "kill $c 2>/dev/null; wait $c 2>/dev/null"
+    )
+
+
+ARGV_CONTROL_SECRET = '"$(cat /run/secrets/sovra_db_temporal)"'
+ARGV_CONTROL_PLAIN = '"not-a-mounted-secret"'
+
+
 def _still_running(cmd: str, seconds: int) -> str:
     """A long-running start step (A3): `cmd` runs in the background for `seconds` and passes
     (step_ok=1) only if it is still running then, its secret-using start-up done and not failed;
@@ -4938,17 +5091,20 @@ def argv_live_checks(env: dict[str, str]) -> None:
     OpenSearch's password hashing, Argilla's owner creation, MLflow's URL encoding, the upload
     store's identity fill and the API's upload keys, FTF-R008-P2c-U) no process's
     command line holds a mounted secret's value; a step that does put one there is caught."""
-    control = argv_sample(
-        env,
-        "temporal-schema",
-        'python3 -c "import time; time.sleep(0.03)" "$(cat /run/secrets/sovra_db_temporal)"',
-        (),
-    )
+    control = argv_sample(env, "temporal-schema", argv_control(ARGV_CONTROL_SECRET), ())
     live_check(
         "P13",
         "the command-line sampler catches a secret placed on a command line (control)",
         re.search(r"argv_samples=[1-9]\d* argv_hits=[1-9]", control),
         control,
+    )
+    # The same control without the secret is not counted: the check above cannot pass vacuously.
+    plain = argv_sample(env, "temporal-schema", argv_control(ARGV_CONTROL_PLAIN), ())
+    live_check(
+        "P13",
+        "the same control without a secret on its command line counts no hit",
+        re.search(r"argv_samples=[1-9]\d* argv_hits=0\b", plain),
+        plain,
     )
     for service, step, opts in ARGV_STEPS:
         out = argv_sample(env, service, step, opts)

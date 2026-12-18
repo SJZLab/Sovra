@@ -36,7 +36,10 @@ sys.path.insert(0, str(ROOT / "apps" / "api"))
 
 from fastapi import FastAPI  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
-from packages.litellm_client.secret_manager_integration import SecretBackendError  # noqa: E402
+from packages.litellm_client.secret_manager_integration import (  # noqa: E402
+    SecretAccessDeniedError,
+    SecretBackendError,
+)
 from packages.security.outbound_guard import GuardedResponse, OutboundGuardError  # noqa: E402
 from packages.security.url_policy import ConnectionPolicy  # noqa: E402
 from sqlalchemy.exc import IntegrityError  # noqa: E402
@@ -281,6 +284,12 @@ def part_f2() -> None:
             (
                 "the secret manager failing",
                 SecretBackendError("secret backend request failed"),
+                503,
+                {"detail": "secret_manager_unavailable"},
+            ),
+            (
+                "the secret manager refusing the Factory's token (403, FTF-H012-F2)",
+                SecretAccessDeniedError("secret backend denied access"),
                 503,
                 {"detail": "secret_manager_unavailable"},
             ),
