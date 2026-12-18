@@ -6247,6 +6247,8 @@ def bounded_poll_selftest() -> int:
         ),
         ("fault 'the read exited 0 with nothing' -> refused", 0, "", None),
         ("fault 'the read exited 0 with an error text' -> refused", 0, "permission denied", None),
+        ("fault 'a token with one dot' -> refused", 0, "aaa.bbb", None),
+        ("fault 'a token with three dots' -> refused", 0, "aaa.bbb.ccc.ddd", None),
     ):
         got = minted_token(subprocess.CompletedProcess([], rc, stdout, ""))
         ok = got == want
@@ -6360,7 +6362,7 @@ def temporal_auth_live(root: str | None, unseal_key: str | None) -> None:
             f"identity/oidc/token/temporal-{name}",
             token=login.stdout.strip(),
         )
-        tokens[name] = minted.stdout.strip()
+        tokens[name] = minted_token(minted) or ""  # a failed read is no token (P2a-F1-A4)
     intruder = bao(
         "read", "-field=token", "identity/oidc/token/temporal-intruder", token=login.stdout.strip()
     )
@@ -6541,6 +6543,7 @@ def temporal_auth_live(root: str | None, unseal_key: str | None) -> None:
         {"exit": fresh.returncode, "stderr": fresh.stderr.strip()[-300:]},
     )
     if seal_token is None:  # the seal proof needs a real token; with none it would prove nothing
+        kube("delete", "secret", "temporal-proof-tokens", "--ignore-not-found")
         return
     kube(
         "apply",
