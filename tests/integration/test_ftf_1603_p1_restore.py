@@ -33,6 +33,7 @@ import tempfile
 import uuid
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from typing import Any
 from urllib.parse import quote, urlsplit, urlunsplit
 
 ROOT = Path(__file__).resolve().parent.parent.parent
@@ -449,7 +450,7 @@ def main() -> None:
         env = {"SOVRA_DATABASE_URL": app_dsn}
         project = uuid.uuid4()
         for name, (code, output) in entry_points(org_b, project, env).items():
-            doc = next(
+            doc: dict[str, Any] = next(
                 (json.loads(line) for line in output.splitlines() if line.startswith("{")), {}
             )
             check(

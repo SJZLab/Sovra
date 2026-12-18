@@ -21,7 +21,7 @@ entry point refuses while its organisation holds one (`assert_effects_released`)
 Downgrade refuses while any hold is still `held`: dropping the table would lift the pause.
 
 Revision ID: 0074_restore_effect_holds
-Revises: 0073_deployment_stagings
+Revises: 0072_checkpoint_publications
 Create Date: 2026-12-18
 """
 
@@ -35,7 +35,7 @@ from alembic import op
 revision = "0074_restore_effect_holds"
 # The Control plane assigns the number and the order (0069 to 0072 are in open pull requests); it
 # re-points this to the head it merges after.
-down_revision = "0073_deployment_stagings"
+down_revision = "0072_checkpoint_publications"
 branch_labels = None
 depends_on = None
 

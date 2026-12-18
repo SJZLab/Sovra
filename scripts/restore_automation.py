@@ -14,7 +14,7 @@ organisation's effects held.
    worker can be pointed at a restored database that is not held;
 5. the FTF-1602 `restore_backup` into a clean bucket, once per organisation, which must be named
    in the backups file (an organisation without a backup is `object_backup_missing`, refused
-   before step 3 writes anything).
+   after the hold is written and before any bucket is touched).
 
 `restore-status` reads every hold of one restore id back. Releasing is `restore resume` (P2).
 The restore connection is the privileged one that runs `pg_restore`; the application role
@@ -37,6 +37,7 @@ from typing import Any
 sys.path[:0] = [str(Path(__file__).resolve().parent)]
 
 import postgres_backup as pgb  # noqa: E402
+from object_storage_backup import ObjectStorageBackupError  # noqa: E402
 
 HOLD_ACTOR = "restore-operator"
 TABLE = "restore_effect_holds"
@@ -144,6 +145,13 @@ def parse_object_backups(raw: str) -> dict[str, dict[str, str]]:
     return parsed
 
 
+def _hold_best_effort(ports: Ports, dsn: str, restore_id: uuid.UUID) -> None:
+    try:
+        ports.hold(dsn, restore_id)
+    except Exception:  # noqa: BLE001 -- the original failure is the one reported
+        pass
+
+
 def restore(
     *,
     dsn: str,
@@ -157,16 +165,18 @@ def restore(
 ) -> dict[str, Any]:
     ports.assert_role(dsn)
     ports.assert_clean(dsn)
-    record = ports.restore_database(
-        dsn, backup_file, metadata_file, encryption_key, database_name=database_name
-    )
+    try:
+        record = ports.restore_database(
+            dsn, backup_file, metadata_file, encryption_key, database_name=database_name
+        )
+    except Exception:
+        # data may already be loaded when the restore fails: hold what is there, then re-raise
+        _hold_best_effort(ports, dsn, restore_id)
+        raise
     if not record.restoration_validated:
         # the data is in place but unverified: pause it as far as the database allows, then stop
         # (the operator discards this target; a worker must never find it unheld)
-        try:
-            ports.hold(dsn, restore_id)
-        except RestoreAutomationError:
-            pass
+        _hold_best_effort(ports, dsn, restore_id)
         raise RestoreAutomationError("database_restore_unvalidated")
     organizations = ports.organizations(dsn)
     missing = sorted(set(organizations) - set(object_backups))
@@ -250,7 +260,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             restore_id=uuid.uuid4(),
             ports=ports,
         )
-    except (RestoreAutomationError, pgb.BackupError, ValueError) as exc:
+    except (RestoreAutomationError, pgb.BackupError, ObjectStorageBackupError, ValueError) as exc:
         code = exc.code if isinstance(exc, RestoreAutomationError) else "restore_failed"
         print(json.dumps({"status": "BLOCKED", "code": code, "detail": str(exc)}), file=sys.stderr)
         return 3

@@ -170,6 +170,28 @@ def section_a() -> None:
         refusal(p) == "database_restore_unvalidated" and "hold" in log and "objects" not in log,
     )
 
+    def crash(*a: Any, **k: Any) -> Any:
+        raise ra.pgb.BackupError("late")
+
+    def raised(p2: ra.Ports) -> str | None:
+        try:
+            run_restore(p2)
+        except Exception as exc:  # noqa: BLE001
+            return str(exc)
+        return None
+
+    log = []
+    check(
+        "A: a database restore that raises after loading data is held, no bucket restored, error propagates",
+        raised(ports(log, restore_database=crash)) == "late"
+        and "hold" in log
+        and "objects" not in log,
+    )
+    check(
+        "A: a hold that itself fails does not hide the restore error",
+        raised(ports([], restore_database=crash, hold=lambda d, r: 1 / 0)) == "late",
+    )
+
 
 # --- B ----------------------------------------------------------------------------------------
 
@@ -571,9 +593,11 @@ def alembic_sql(action: str, revisions: str) -> str:
 
 
 def section_f() -> None:
-    up = alembic_sql("upgrade", "0073_deployment_stagings:0074_restore_effect_holds")
-    up = up[up.find("-- Running upgrade 0073_deployment_stagings -> 0074_restore_effect_holds") :]
-    down = alembic_sql("downgrade", "0074_restore_effect_holds:0073_deployment_stagings")
+    up = alembic_sql("upgrade", "0072_checkpoint_publications:0074_restore_effect_holds")
+    up = up[
+        up.find("-- Running upgrade 0072_checkpoint_publications -> 0074_restore_effect_holds") :
+    ]
+    down = alembic_sql("downgrade", "0074_restore_effect_holds:0072_checkpoint_publications")
     flat = " ".join(up.split())
     for line in (
         "id UUID DEFAULT gen_random_uuid() NOT NULL,",

@@ -749,7 +749,11 @@ def _main(
     try:
         organization_id = _uuid(args.organization_id)
         project_id = _uuid(args.project_id)
-        if args.starting or vars(args).get("registering"):
+        if (
+            args.starting
+            or vars(args).get("registering")
+            or (vars(args).get("staging") and not args.unstaging)
+        ):
             # FTF-1603-P1: a restored system serves and registers nothing until its hold is released
             held = _restore_hold(environ, organization_id)
             if held is not None:
