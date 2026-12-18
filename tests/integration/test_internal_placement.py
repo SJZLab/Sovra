@@ -126,7 +126,9 @@ one with a wrong credential, and each component's identity is held to its own sc
   P16 (P2c-MA) every enveloped service's CPU, memory and established connections, at idle and under
       the API smoke load (P10's front-door calls from 8 clients for 30 s), written raw to
       reports/placement-measure.json (CI uploads it); RED when any value exceeds the declared
-      envelope, and shown RED on the live measurements by a ceiling just below one of them.
+      envelope, and shown RED on the live measurements by a ceiling just below one of them. CPU is
+      judged on the highest rolling mean of 3 consecutive samples per service and phase (R008-P16-F1:
+      a one-sample burst only throttles); memory and connections on the highest single sample.
   P17 (P3a) Argilla's server started with Redis stopped (a one-off container of the placement's own
       service): it stops, Argilla's Redis error carries the marker where the password was, and no
       form of the Redis password is in its output; the same start with the supervisor removed
@@ -3343,6 +3345,53 @@ def envelope_selftest() -> int:
             expect(f"fault 'unreadable {label} reading' -> RED (P16)", False)
         except ValueError:
             expect(f"fault 'unreadable {label} reading' -> RED (P16)", True)
+    # FTF-R008-P16-F1: CPU judged on the highest mean of 3 consecutive samples per phase
+    quiet_spike = [1.0, 1.2, 62.61, 0.9, 1.1, 0.8]
+    sustained = [1.0, 210.0, 205.0, 220.0, 1.0]
+
+    def judged(readings: list[Any]) -> dict[str, Any]:
+        m: dict[str, Any] = {"idle": {"postgres": dict(within)}, "load": {}}
+        cpu: dict[str, Any] = {}
+        judge_cpu(
+            m["load"], cpu, [{"postgres": {"cpu_percent": r, "memory_mib": 80.0}} for r in readings]
+        )
+        m["load"]["postgres"].update(memory_mib=80.0, connections=12)
+        return {"measured": m, "cpu": cpu}
+
+    spike = judged([r * 3.2 for r in quiet_spike])  # one sample 200.35 > 200, the rest ~3
+    expect(
+        f"P16-F1 one spike above the ceiling in a quiet window: no breach "
+        f"(max sample {spike['cpu']['postgres']['max_sample']}, window mean {spike['cpu']['postgres']['window_mean']})",
+        envelope_breaches(spike["measured"], envelope) == []
+        and spike["cpu"]["postgres"]["max_sample"] > 200,
+    )
+    long = judged(sustained)
+    expect(
+        f"P16-F1 three consecutive samples above the ceiling: breach ({long['cpu']['postgres']['window_mean']})",
+        any("cpu_percent" in b for b in envelope_breaches(long["measured"], envelope)),
+    )
+    expect(
+        "P16-F1 fewer than 3 samples: the mean of what exists, never skipped",
+        cpu_window_mean([300.0, 100.0]) == 200.0
+        and cpu_window_mean([201.0]) == 201.0
+        and any(
+            "cpu_percent" in b
+            for b in envelope_breaches(judged([300.0, 104.0])["measured"], envelope)
+        ),
+    )
+    missing = judged([1.0, None, 1.0, 1.0])
+    expect(
+        "P16-F1 a missing CPU reading stays missing (None) and RED",
+        missing["measured"]["load"]["postgres"]["cpu_percent"] is None
+        and any(
+            "cpu_percent" in b and "not measured" in b
+            for b in envelope_breaches(missing["measured"], envelope)
+        ),
+    )
+    expect(
+        "P16-F1 the window is consecutive samples, not any three: 210, 1, 210, 1, 210 is no breach",
+        cpu_window_mean([210.0, 1.0, 210.0, 1.0, 210.0]) == 140.333,
+    )
     return missed
 
 
@@ -3416,6 +3465,48 @@ def _merge_max(into: dict[str, dict[str, Any]], sample: dict[str, dict[str, Any]
             slot[metric] = None if value is None else max(slot.get(metric, value), value)
 
 
+CPU_WINDOW = 3
+
+
+def cpu_window_mean(readings: list[Any], window: int = CPU_WINDOW) -> float | None:
+    """FTF-R008-P16-F1: the CPU a service is judged on in one phase -- the highest mean of `window`
+    consecutive samples (the mean of all of them when there are fewer), so a single burst does not
+    breach a ceiling and a sustained one does. A missing reading (None, or no reading at all) is
+    None: not measured, a breach."""
+    if not readings or any(r is None for r in readings):
+        return None
+    if len(readings) <= window:
+        return round(sum(readings) / len(readings), 3)
+    return round(
+        max(sum(readings[i : i + window]) / window for i in range(len(readings) - window + 1)), 3
+    )
+
+
+def judge_cpu(
+    measured: dict[str, dict[str, Any]], cpu: dict[str, dict[str, Any]], phase_samples: list[Any]
+) -> None:
+    """Sets each service's `cpu_percent` in `measured` to its rolling-window mean over the phase's
+    `docker stats` samples, and records the raw highest sample beside it in `cpu`."""
+    readings: dict[str, list[Any]] = {}
+    for sample in phase_samples:
+        for service, values in sample.items():
+            if isinstance(values, dict) and "cpu_percent" in values:
+                readings.setdefault(service, []).append(values["cpu_percent"])
+    for service, values in readings.items():
+        mean = cpu_window_mean(values)
+        measured.setdefault(service, {})["cpu_percent"] = mean
+        known = [v for v in values if v is not None]
+        cpu[service] = {
+            "max_sample": max(known) if known else None,
+            "window_mean": mean,
+            "samples": len(values),
+        }
+
+
+def _without_cpu(sample: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    return {s: {m: v for m, v in vals.items() if m != "cpu_percent"} for s, vals in sample.items()}
+
+
 def smoke_load(stop: Any, tally: dict[str, int]) -> None:
     """P10's front-door calls, over and over until `stop` is set: the web UI at /, the API's
     OpenAPI document, and a tenant route refused without a session."""
@@ -3458,7 +3549,7 @@ def measure_live(env: dict[str, str]) -> None:
     for _ in range(3):
         sample = stats_sample(targets)
         samples["idle"].append(sample)
-        _merge_max(measured["idle"], sample)
+        _merge_max(measured["idle"], _without_cpu(sample))
     conns = connection_counts(targets)
     samples["idle"].append({"connections": conns})
     _merge_max(measured["idle"], {s: {"connections": n} for s, n in conns.items()})
@@ -3477,8 +3568,11 @@ def measure_live(env: dict[str, str]) -> None:
     while time.monotonic() - began < LOAD_SECONDS:
         sample = stats_sample(targets)
         samples["load"].append(sample)
-        _merge_max(measured["load"], sample)
+        _merge_max(measured["load"], _without_cpu(sample))
     stop.set()
+    cpu: dict[str, dict[str, Any]] = {"idle": {}, "load": {}}
+    for phase in ("idle", "load"):
+        judge_cpu(measured[phase], cpu[phase], samples[phase])
     for c in clients:
         c.join(timeout=30)
     load: dict[str, int] = {}
@@ -3494,6 +3588,8 @@ def measure_live(env: dict[str, str]) -> None:
                 "load": {"clients": LOAD_CLIENTS, "seconds": LOAD_SECONDS, "answers": load},
                 "envelope": envelope,
                 "measured": measured,
+                "cpu": cpu,
+                "cpu_rule": f"highest mean of {CPU_WINDOW} consecutive samples per phase",
                 "samples": samples,
                 "breaches": breaches,
             },
@@ -3503,7 +3599,7 @@ def measure_live(env: dict[str, str]) -> None:
         encoding="utf-8",
     )
     print(
-        f"info P16 measured (max per phase) -> {MEASURE_REPORT.relative_to(ROOT)}: {json.dumps(measured, sort_keys=True)}",
+        f"info P16 measured (CPU: highest {CPU_WINDOW}-sample mean; memory, connections: max) -> {MEASURE_REPORT.relative_to(ROOT)}: {json.dumps(measured, sort_keys=True)}",
         flush=True,
     )
     live_check(
