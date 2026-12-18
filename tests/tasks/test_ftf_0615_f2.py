@@ -730,9 +730,12 @@ def part_cli() -> None:
         sw.sweep_orphan_artifacts = real
     seen: list[str] = []
     original = cli.run_development_suite_command
-    cli.run_development_suite_command = lambda args, environ: (
-        seen.append(args.command) or (0, {"ok": 1})
-    )
+
+    def stand_in(args: Any, environ: Any) -> tuple[int, dict[str, object]]:
+        seen.append(args.command)
+        return 0, {"ok": 1}
+
+    cli.run_development_suite_command = stand_in
     try:
         ids = ["--organization-id", str(org), "--project-id", str(org), "--suite-id", str(org)]
         rest = [

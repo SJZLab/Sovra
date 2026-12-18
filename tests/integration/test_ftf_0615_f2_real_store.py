@@ -434,7 +434,7 @@ def main() -> None:
         )
         return str(ref.uri)
 
-    def present(uri: str) -> bool:
+    def in_bucket(uri: str) -> bool:
         key = uri.removeprefix(f"s3://{bucket}/")
         return any(o.get("Key") == key for o in s3.list_objects_page(bucket, prefix=key)[0])
 
@@ -445,24 +445,24 @@ def main() -> None:
     young = sweep.sweep_orphan_artifacts(storage, open_org1, org1)
     check(
         f"d. (b) an unrecorded artifact written just now is inside the grace period: kept ({young.document()})",
-        young.status == "swept" and young.deleted == 0 and present(orphan),
+        young.status == "swept" and young.deleted == 0 and in_bucket(orphan),
     )
     later = datetime.now(UTC) + timedelta(seconds=sweep.GRACE_FLOOR_SECONDS + 3600)
     swept = sweep.sweep_orphan_artifacts(storage, open_org1, org1, now=later)
     check(
         f"d. (a) past the grace period every unrecorded artifact is deleted from SeaweedFS -- this one and those section c's blocked run wrote before its record failed ({swept.document()})",
         swept.status == "swept"
-        and not present(orphan)
+        and not in_bucket(orphan)
         and swept.deleted == swept.listed - swept.referenced >= 1
         and swept.within_grace == 0,
     )
     check(
         f"d. (c) every artifact of the recorded runs is kept: the rows read as sovra_app reference them ({swept.referenced} referenced)",
-        all(present(u) for u in recorded) and swept.referenced >= len(recorded),
+        all(in_bucket(u) for u in recorded) and swept.referenced >= len(recorded),
     )
     check(
         "d. (d) another organization's unrecorded artifact is never listed nor deleted",
-        present(foreign),
+        in_bucket(foreign),
     )
     # the other organization's sweep, as that tenant, sees only its own prefix and none of org1's rows
     other = sweep.sweep_orphan_artifacts(
@@ -473,7 +473,7 @@ def main() -> None:
     )
     check(
         f"d. (d) org2's own sweep deletes only org2's orphan and keeps every org1 artifact ({other.document()})",
-        other.deleted == 1 and not present(foreign) and all(present(u) for u in recorded),
+        other.deleted == 1 and not in_bucket(foreign) and all(in_bucket(u) for u in recorded),
     )
     # the in-flight guard: a run still writing is judged by its NEWEST artifact. Two artifacts of
     # one run, written 3 s apart; the sweep's clock puts the first past the grace, the second not.
@@ -504,12 +504,12 @@ def main() -> None:
     held = sweep.sweep_orphan_artifacts(storage, open_org1, org1, now=between)
     check(
         f"d. a run still writing (its first artifact past the grace, its newest inside it): both kept ({held.document()})",
-        present(str(first.uri)) and present(str(second.uri)),
+        in_bucket(str(first.uri)) and in_bucket(str(second.uri)),
     )
     sweep.sweep_orphan_artifacts(storage, open_org1, org1, now=later)
     check(
         "d. ... and once its newest artifact is past the grace too, the unrecorded run is deleted whole",
-        not present(str(first.uri)) and not present(str(second.uri)),
+        not in_bucket(str(first.uri)) and not in_bucket(str(second.uri)),
     )
     # (e) Law 17: the object store or the database away -> blocked, typed, nothing deleted
     left = put_orphan(org1)
@@ -523,7 +523,9 @@ def main() -> None:
     down = sweep.sweep_orphan_artifacts(gone_store, open_org1, org1, now=later)
     check(
         f"d. (e) the object store unreachable: blocked {sweep.CODE_STORAGE_UNAVAILABLE}, nothing deleted ({down.document()})",
-        down.status == "blocked" and down.code == sweep.CODE_STORAGE_UNAVAILABLE and present(left),
+        down.status == "blocked"
+        and down.code == sweep.CODE_STORAGE_UNAVAILABLE
+        and in_bucket(left),
     )
     gone_db = sessionmaker(bind=create_engine(_via(app_url, dead_port)), expire_on_commit=False)
     down = sweep.sweep_orphan_artifacts(
@@ -533,8 +535,8 @@ def main() -> None:
         f"d. (e) the database unreachable: blocked {sweep.CODE_STORE_UNAVAILABLE}, nothing deleted ({down.document()})",
         down.status == "blocked"
         and down.code == sweep.CODE_STORE_UNAVAILABLE
-        and present(left)
-        and all(present(u) for u in recorded),
+        and in_bucket(left)
+        and all(in_bucket(u) for u in recorded),
     )
     # the production entry point, as a subprocess with the worker's own settings
     proc = subprocess.run(
@@ -561,7 +563,7 @@ def main() -> None:
         proc.returncode == 0
         and cli.get("status") == "swept"
         and cli.get("deleted") == 0
-        and present(left),
+        and in_bucket(left),
     )
     proc = subprocess.run(
         [
@@ -582,7 +584,7 @@ def main() -> None:
     )
     check(
         f"d. a grace below the floor is refused by the entry point, exit 3 ({proc.returncode}, {proc.stdout[-200:]!r})",
-        proc.returncode == 3 and sweep.CODE_GRACE_BELOW_FLOOR in proc.stdout and present(left),
+        proc.returncode == 3 and sweep.CODE_GRACE_BELOW_FLOOR in proc.stdout and in_bucket(left),
     )
 
     view_engine.dispose()

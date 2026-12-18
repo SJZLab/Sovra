@@ -76,6 +76,8 @@ def _parser() -> argparse.ArgumentParser:
     )
     sweep.add_argument("--organization-id", type=_canonical_id, required=True)
     sweep.add_argument("--grace-seconds", type=int)
+    run.set_defaults(handler=run_development_suite_command)
+    sweep.set_defaults(handler=sweep_artifacts_command)
     return parser
 
 
@@ -111,7 +113,8 @@ def sweep_artifacts_command(
         )
     finally:
         engine.dispose()
-    return (EXIT_RECORDED if result.status == "swept" else EXIT_BLOCKED), result.document()
+    # a sweep that finished carries no code; a blocked one always does
+    return (EXIT_RECORDED if result.code is None else EXIT_BLOCKED), result.document()
 
 
 def run_development_suite_command(
@@ -180,12 +183,7 @@ def main(argv: Sequence[str] | None = None, environ: Mapping[str, str] | None = 
     except SystemExit:
         return EXIT_USAGE
     try:
-        command = (
-            sweep_artifacts_command
-            if args.command == "sweep-artifacts"
-            else run_development_suite_command
-        )
-        code, document = command(args, os.environ if environ is None else environ)
+        code, document = args.handler(args, os.environ if environ is None else environ)
     except ValueError as exc:
         print(json.dumps({"status": "usage_error", "detail": str(exc)}), file=sys.stderr)
         return EXIT_USAGE
