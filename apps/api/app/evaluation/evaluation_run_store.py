@@ -881,7 +881,7 @@ def find_replayable_run(
         raise _fail("actor_not_permitted")
     if type(bridge_run_id) is not str or _BRIDGE_RUN_ID.fullmatch(bridge_run_id) is None:
         raise _fail("invalid_evaluation_run")
-    if set(identity) != REPLAY_IDENTITY_KEYS:
+    if not isinstance(identity, Mapping) or set(identity) != REPLAY_IDENTITY_KEYS:
         raise _fail("invalid_evaluation_run")
     existing = _find_by_bridge_run(session, context, project_id, bridge_run_id)
     if existing is None:

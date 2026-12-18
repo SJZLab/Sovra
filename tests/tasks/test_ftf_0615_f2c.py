@@ -161,6 +161,8 @@ def part_store() -> None:
             ),
             ("an identity with a key of its own", {"identity": {**IDENTITY, "extra": "x"}}),
             ("an identity naming nothing", {"identity": {}}),
+            ("no identity at all (None)", {"identity": None}),
+            ("the four keys as a list, not a mapping", {"identity": sorted(IDENTITY)}),
         ):
             check(
                 "STORE",
