@@ -132,8 +132,10 @@ release namespace by name, the expression pinned); every ServiceAccount a render
 found from the render (an explicit serviceAccountName, else the namespace's `default`).
 Live L28 (FTF-H027-F8): for every ServiceAccount the installed release's manifest names or runs a pod
 as (not a fixed list), `kubectl auth can-i` answers no to creating pods or any pod-creating
-workload, to ephemeral containers, and to altering NetworkPolicies, the pod-security policy, RBAC or
-the namespace; a RoleBinding to `edit` for one of them is seen (fault). A privileged pod is refused
+workload, to ephemeral containers (the subresource), and to altering NetworkPolicies, the
+pod-security policy, RBAC (roles, role and cluster role bindings) or the namespace, in the namespace
+and cluster-wide; a RoleBinding to `edit` for one of them is seen (fault; the check itself is
+self-tested statically). A privileged pod is refused
 by Pod Security in the labelled namespace; with the label removed the chart's policy refuses it and a
 restricted pod alike (its message), while the same privileged pod is admitted in an unbound
 namespace (control); the label is restored. Admission checks use server-side dry run.
@@ -4014,6 +4016,7 @@ def run_static() -> int:
         + support_inventory_selftest(inventory_text)
         + argilla_supervisor_selftest()
         + snapshot_script_selftest()
+        + f8_selftest()
     )
     if shutil.which("helm") is None:
         print("FAIL static: `helm` is not on PATH, so the chart was NOT rendered here")
@@ -7598,45 +7601,107 @@ def classes_live() -> None:
 # -- L28 (FTF-H027-F8): no ServiceAccount creates pods; the chart enforces Pod Security -------------
 # (verb, resource) pairs no release ServiceAccount may hold: creating a pod directly or through any
 # workload, attaching an ephemeral container, and altering the policies that confine pods.
+# (verb, resource, subresource): `kubectl auth can-i` reads RESOURCE[/NAME], so a subresource is
+# asked with --subresource (pods/ephemeralcontainers would be "the pod named ephemeralcontainers").
 F8_DENIED = [
-    ("create", "pods"),
-    ("create", "deployments.apps"),
-    ("create", "statefulsets.apps"),
-    ("create", "daemonsets.apps"),
-    ("create", "replicasets.apps"),
-    ("create", "jobs.batch"),
-    ("create", "cronjobs.batch"),
-    ("create", "replicationcontrollers"),
-    ("patch", "podtemplates"),
-    ("update", "pods/ephemeralcontainers"),
-    ("patch", "networkpolicies.networking.k8s.io"),
-    ("delete", "networkpolicies.networking.k8s.io"),
-    ("create", "rolebindings.rbac.authorization.k8s.io"),
-    ("patch", "validatingadmissionpolicybindings.admissionregistration.k8s.io"),
-    ("delete", "validatingadmissionpolicies.admissionregistration.k8s.io"),
-    ("patch", "namespaces"),
+    ("create", "pods", ""),
+    ("create", "deployments.apps", ""),
+    ("create", "statefulsets.apps", ""),
+    ("create", "daemonsets.apps", ""),
+    ("create", "replicasets.apps", ""),
+    ("create", "jobs.batch", ""),
+    ("create", "cronjobs.batch", ""),
+    ("create", "replicationcontrollers", ""),
+    ("patch", "podtemplates", ""),
+    ("update", "pods", "ephemeralcontainers"),
+    ("patch", "networkpolicies.networking.k8s.io", ""),
+    ("delete", "networkpolicies.networking.k8s.io", ""),
+    ("create", "roles.rbac.authorization.k8s.io", ""),
+    ("create", "rolebindings.rbac.authorization.k8s.io", ""),
+    ("create", "clusterrolebindings.rbac.authorization.k8s.io", ""),
+    ("patch", "validatingadmissionpolicybindings.admissionregistration.k8s.io", ""),
+    ("delete", "validatingadmissionpolicies.admissionregistration.k8s.io", ""),
+    ("patch", "namespaces", ""),
 ]
 F8_UNBOUND = "sovra-f8-unbound"
 
 
-def f8_granted(accounts: list[str]) -> list[str]:
-    """`account: verb resource` for every F8_DENIED pair `kubectl auth can-i` grants, in the release
-    namespace and cluster-wide."""
+def f8_granted(
+    accounts: list[str],
+    runner: Callable[[list[str]], subprocess.CompletedProcess[str]] = lambda a: run(a, timeout=60),
+) -> list[str]:
+    """`account: verb resource[/subresource] namespace|cluster -> answer` for every F8_DENIED entry
+    `kubectl auth can-i` does not answer "no" (fails closed), in the release namespace and
+    cluster-wide."""
     granted = []
     for account in accounts:
         who = f"system:serviceaccount:{NAMESPACE}:{account}"
-        for verb, resource in F8_DENIED:
-            for scope in (["-n", NAMESPACE], ["--all-namespaces"]):
-                out = run(
+        for verb, resource, sub in F8_DENIED:
+            for where, scope in (
+                ("namespace", ["-n", NAMESPACE]),
+                ("cluster", ["--all-namespaces"]),
+            ):
+                out = runner(
                     ["kubectl", "--context", f"kind-{CLUSTER}", "auth", "can-i", verb, resource]
+                    + ([f"--subresource={sub}"] if sub else [])
                     + scope
-                    + ["--as", who],
-                    timeout=60,
+                    + ["--as", who]
                 )
                 answer = out.stdout.strip()
                 if answer != "no":
-                    granted.append(f"{account}: {verb} {resource} {scope[-1]} -> {answer!r}")
+                    what = f"{resource}/{sub}" if sub else resource
+                    granted.append(f"{account}: {verb} {what} {where} -> {answer!r}")
     return granted
+
+
+def f8_fault_seen(granted: list[str], account: str) -> bool:
+    """The L28 fault (account bound to edit in the namespace) is seen: its pod create is granted."""
+    return any(g.startswith(f"{account}: create pods namespace ->") for g in granted)
+
+
+def f8_selftest() -> int:
+    """Static: f8_granted asks every entry in both scopes (the subresource by flag), reports any
+    non-"no" answer, and f8_fault_seen sees a namespaced pod create (FTF-H027-F8 pre-review)."""
+
+    def answering(grant: Callable[[list[str]], bool]) -> Callable[[list[str]], Any]:
+        def runner(args: list[str]) -> subprocess.CompletedProcess[str]:
+            asked.append(args)
+            return subprocess.CompletedProcess(args, 0, "yes\n" if grant(args) else "no\n", "")
+
+        return runner
+
+    missed = 0
+    asked: list[list[str]] = []
+    cases = [
+        ("nothing granted", lambda a: False, lambda g: g == []),
+        (
+            "a namespaced pod create (edit) is the fault seen",
+            lambda a: a[5:7] == ["create", "pods"] and "-n" in a,
+            lambda g: f8_fault_seen(g, "sovra-worker") and len(g) == 1,
+        ),
+        (
+            "a cluster-wide pod create alone is reported, not as the namespaced fault",
+            lambda a: a[5:7] == ["create", "pods"] and "--all-namespaces" in a,
+            lambda g: len(g) == 1 and not f8_fault_seen(g, "sovra-worker"),
+        ),
+        (
+            "ephemeral containers are asked as a subresource",
+            lambda a: "--subresource=ephemeralcontainers" in a,
+            lambda g: len(g) == 2 and all("pods/ephemeralcontainers" in x for x in g),
+        ),
+        (
+            "an unexpected answer counts as granted",
+            lambda a: a[5:7] == ["patch", "namespaces"],
+            lambda g: len(g) == 2,
+        ),
+    ]
+    for label, grant, judge in cases:
+        asked.clear()
+        got = f8_granted(["sovra-worker"], answering(grant))
+        ok = judge(got) and len(asked) == 2 * len(F8_DENIED)
+        print(f"{'ok  ' if ok else 'FAIL'} L28 self-test: {label} {got if not ok else ''}")
+        missed += 0 if ok else 1
+    return missed
 
 
 def f8_pod(name: str, namespace: str, privileged: bool) -> str:
@@ -7714,7 +7779,7 @@ def pod_security_live() -> None:
     live_check(
         "L28",
         f"fault: {fault} bound to edit -> its pod create is seen",
-        any(g.startswith(f"{fault}: create pods -n") for g in seen),
+        f8_fault_seen(seen, fault),
         seen,
     )
     live_check("L28", "the fault removed: nothing granted again", not f8_granted([fault]))
@@ -7737,7 +7802,7 @@ def pod_security_live() -> None:
     )
     unlabel = ["kubectl", "--context", f"kind-{CLUSTER}", "label", "namespace", NAMESPACE]
     try:
-        run([*unlabel, f"{PSA_ENFORCE}-", f"{PSA_ENFORCE}-version-"], timeout=60, check=True)
+        removed = run([*unlabel, f"{PSA_ENFORCE}-", f"{PSA_ENFORCE}-version-"], timeout=60)
         priv_ok, priv_message = f8_admit("f8-privileged", NAMESPACE, privileged=True)
         rest_ok, rest_message = f8_admit("f8-restricted", NAMESPACE, privileged=False)
     finally:
@@ -7748,12 +7813,13 @@ def pod_security_live() -> None:
     live_check(
         "L28",
         "label removed: the chart's policy refuses a privileged pod and a restricted pod alike",
-        not priv_ok
+        removed.returncode == 0
+        and not priv_ok
         and PSA_POLICY_MESSAGE in priv_message
         and "PodSecurity" not in priv_message
         and not rest_ok
         and PSA_POLICY_MESSAGE in rest_message,
-        {"privileged": priv_message, "restricted": rest_message},
+        {"unlabel": removed.stderr, "privileged": priv_message, "restricted": rest_message},
     )
     ns = json.loads(
         run(
