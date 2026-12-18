@@ -24,7 +24,8 @@ F  FTF-LOOP-2-T-F3: the OIDC sign-in callback (the real router, behind the app's
    (57014) past its bound -- answers 303 to `/?login=database_busy`, drops the login-transaction
    cookie and sets no session; any other database error (40001, no SQLSTATE, an IntegrityError)
    and any other exception still reach the app's handlers as themselves (a 500); an active
-   membership still signs in (302 to the post-login path with a session cookie).
+   membership still signs in (302 to the post-login path with a session cookie), and a rejected
+   ID token is still refused (401) before the lookup.
 
 The live behaviour (a real row lock, the real create_app() engine, an exhausted pool) is
 tests/integration/test_ftf_loop2t_database_busy.py.
@@ -196,7 +197,7 @@ def part_h() -> None:
         got = client.get("/boom")
         check(
             "H",
-            f"{label} answers {got.status_code} {got.json()} Retry-After="
+            f"{label} answers {got.status_code} {got.text} Retry-After="
             f"{got.headers.get('retry-after')}",
             got.status_code == 503
             and got.json() == {"detail": "database_busy"}
@@ -329,10 +330,15 @@ def part_f() -> None:
             raise state["raise"]
         return oidc.MembershipStatus.ACTIVE
 
+    def validate(*_a: Any, **_k: Any) -> Any:
+        if "reject" in state:
+            raise oidc.TokenValidationError("nonce_mismatch", "nonce does not match")
+        return claims
+
     replaced = {
         "exchange_code_for_tokens": lambda *_a, **_k: {"id_token": "t"},
         "fetch_jwks": lambda *_a, **_k: {},
-        "validate_id_token": lambda *_a, **_k: claims,
+        "validate_id_token": validate,
     }
     saved = {n: getattr(oidc, n) for n in replaced}
     for n, v in replaced.items():
@@ -397,6 +403,16 @@ def part_f() -> None:
                 got.status_code == 500 and escaped is exc,
             )
         state.pop("raise")
+        state["reject"] = True
+        got = sign_in(strict=True)
+        check(
+            "F",
+            f"a rejected ID token is still refused before the lookup: {got.status_code} "
+            f"{got.text}",
+            got.status_code == 401
+            and got.json() == {"error": "nonce_mismatch", "detail": "nonce does not match"},
+        )
+        state.pop("reject")
         got = sign_in(strict=True)
         check(
             "F",
