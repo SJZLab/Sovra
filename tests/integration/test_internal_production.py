@@ -6228,6 +6228,13 @@ def sealed_refused(out: str) -> bool:
     return "sealed=0" in out.splitlines() and "unauthorized" in last.lower()
 
 
+def minted_token(result: subprocess.CompletedProcess[str]) -> str | None:
+    """FTF-R008-P2a-F1-A4: the token an OpenBao `read -field=token` minted, or None when the read
+    failed (non-zero exit) or printed no JWT -- never an error text or an empty token passed on."""
+    token = result.stdout.strip()
+    return token if result.returncode == 0 and token.count(".") == 2 else None
+
+
 def bounded_poll(
     probe: Callable[[], str],
     done: Callable[[str], bool],
@@ -6291,6 +6298,24 @@ def bounded_poll_selftest() -> int:
     ):
         ok = sealed_refused(out) is want
         print(f"{'ok  ' if ok else 'FAIL'} L15 sealed predicate: {label}")
+        missed += 0 if ok else 1
+    jwt = "aaa.bbb.ccc"
+    for label, rc, stdout, expected in (
+        ("a minted token is used", 0, jwt + "\n", jwt),
+        (
+            "fault 'the read failed (exit 2) but printed a token-shaped line' -> refused",
+            2,
+            jwt,
+            None,
+        ),
+        ("fault 'the read exited 0 with nothing' -> refused", 0, "", None),
+        ("fault 'the read exited 0 with an error text' -> refused", 0, "permission denied", None),
+        ("fault 'a token with one dot' -> refused", 0, "aaa.bbb", None),
+        ("fault 'a token with three dots' -> refused", 0, "aaa.bbb.ccc.ddd", None),
+    ):
+        got = minted_token(subprocess.CompletedProcess([], rc, stdout, ""))
+        ok = got == expected
+        print(f"{'ok  ' if ok else 'FAIL'} L15 seal token (P2a-F1-A4): {label}")
         missed += 0 if ok else 1
     return missed
 
@@ -6400,7 +6425,7 @@ def temporal_auth_live(root: str | None, unseal_key: str | None) -> None:
             f"identity/oidc/token/temporal-{name}",
             token=login.stdout.strip(),
         )
-        tokens[name] = minted.stdout.strip()
+        tokens[name] = minted_token(minted) or ""  # a failed read is no token (P2a-F1-A4)
     intruder = bao(
         "read", "-field=token", "identity/oidc/token/temporal-intruder", token=login.stdout.strip()
     )
@@ -6573,6 +6598,16 @@ def temporal_auth_live(root: str | None, unseal_key: str | None) -> None:
         "identity/oidc/token/temporal-sovra-write",
         token=login.stdout.strip(),
     )
+    seal_token = minted_token(fresh)
+    live_check(
+        "L15",
+        "a write token was minted just before the seal (the read exited 0 and printed a JWT)",
+        seal_token is not None,
+        {"exit": fresh.returncode, "stderr": fresh.stderr.strip()[-300:]},
+    )
+    if seal_token is None:  # the seal proof needs a real token; with none it would prove nothing
+        kube("delete", "secret", "temporal-proof-tokens", "--ignore-not-found")
+        return
     kube(
         "apply",
         "-f",
@@ -6583,7 +6618,7 @@ def temporal_auth_live(root: str | None, unseal_key: str | None) -> None:
                 "kind": "Secret",
                 "metadata": {"name": "temporal-seal-token"},
                 "type": "Opaque",
-                "stringData": {"sovra-write": fresh.stdout.strip()},
+                "stringData": {"sovra-write": seal_token},
             }
         ),
     )
