@@ -187,9 +187,8 @@ def _lora_tensor_ranks(weights: Path) -> set[int]:
 
 
 def _file_sha256(path: Path) -> str | None:
-    """sha256 of a file, or None (both directories are FTF-0304-verified: no links in them)."""
-    if not path.is_file():
-        return None
+    """sha256 of a file, or None when there is none to read (absent, a directory): both
+    directories are FTF-0304-verified, so there are no links in them."""
     try:
         return hashlib.sha256(path.read_bytes()).hexdigest()
     except OSError:

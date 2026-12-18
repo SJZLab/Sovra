@@ -45,6 +45,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "apps" / "api"))
 
+from workers.deploy.adapters.vllm_adapter import lora_loading  # noqa: E402
 from workers.deploy.adapters.vllm_adapter import (  # noqa: E402
     tool_call_compatibility_validation as tcv,
 )
@@ -323,6 +324,14 @@ def reference_suite() -> None:
             *differs,
         )
     expect(
+        "R2 a reference recorded under another spelling of the served profile",
+        lambda: arp.reference_for_profile(
+            replace(REFERENCE, serving_profile=" CPU-PEFT"), serving_profile="cpu-peft",
+            simulated=False,
+        ),
+        *differs,
+    )  # fmt: skip
+    expect(
         "R3 a simulated reference never qualifies, even on its own profile",
         lambda: arp.reference_for_profile(
             replace(REFERENCE, simulated=True), serving_profile="cpu-peft", simulated=False
@@ -365,7 +374,8 @@ def _load(name: str, path: Path) -> Any:
 
 def base_identical_suite() -> None:
     t1004: Any = _load("ftf1004_for_0716_p3", ROOT / "tests" / "tasks" / "test_ftf_1004.py")
-    ll = t1004.ll
+    ll = lora_loading  # imported here too, so the mutation gate runs this suite on it
+    check("B0 the FTF-1004 fixture verifies with this module", t1004.ll is lora_loading)
     vocabulary = json.dumps({"version": "1.0", "model": {"vocab": {"a": 0, "b": 1}}})
     base_config = json.dumps(
         {"chat_template": t1004.TEMPLATE, "added_tokens_decoder": {"2": {"content": "<x>"}}}
