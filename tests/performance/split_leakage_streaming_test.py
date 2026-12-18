@@ -1,8 +1,9 @@
 """FTF-0513-F1 heavy run: the streaming split leakage scan against the in-memory scan at full
 size, its memory at two sizes and its time at N.
 
-    --equivalence      every FTF-0518 test and every FTF-0519-P1 test, with each
-                       `detect_split_leakage` call also run through the streaming scan
+    --equivalence      every FTF-0518 test, with each `detect_split_leakage` call also run
+                       through the streaming scan, and every FTF-0519-P1 test, with each store
+                       scan (the store's verified stream, FTF-0513-F1b) also run in memory
                        (same report and `report_sha256`, or the same error), both proofs green.
     --planted N        a seeded corpus of N records with planted cross-role near-duplicates:
                        the streaming report equals the in-memory one.
@@ -76,6 +77,42 @@ def check(criterion_id: str, description: str, condition: bool) -> None:
 # ----------------------------------------------------------------------------- equivalence
 
 
+class StoreComparator:
+    """Stands in for the store's `detect_split_leakage_streaming`: the records are collected
+    from the store's verified stream, the in-memory scan and the streaming scan both run on them,
+    and any difference is recorded; the streaming outcome is returned (or raised)."""
+
+    def __init__(self, work: Path) -> None:
+        self.work = work
+        self.calls = 0
+        self.differences: list[str] = []
+
+    def __call__(
+        self, manifest: Any, records: Any, *, work_dir: Path, processes: int, **kwargs: Any
+    ) -> sl.LeakageReport:
+        items = list(records)  # a refusal raised by the store's own stream propagates
+        want = proof.outcome(lambda: proof._IN_MEMORY(manifest, items, **kwargs))
+        kept: list[sl.LeakageReport] = []
+
+        def streamed() -> sl.LeakageReport:
+            kept.append(
+                ss.detect_split_leakage_streaming(
+                    manifest, iter(items), work_dir=work_dir, processes=processes, **kwargs
+                )
+            )
+            return kept[0]
+
+        got = proof.outcome(streamed)
+        if got != want:
+            self.differences.append(f"{proof.summary(want)} != {proof.summary(got)}")
+        self.calls += 1
+        if kept:
+            return kept[0]
+        return ss.detect_split_leakage_streaming(
+            manifest, iter(items), work_dir=work_dir, processes=processes, **kwargs
+        )
+
+
 def equivalence(work: Path) -> dict[str, Any]:
     out: dict[str, Any] = {}
     with proof.comparing(work) as comparator:
@@ -88,20 +125,26 @@ def equivalence(work: Path) -> dict[str, Any]:
     )
     out["ftf_0518"] = {"calls": comparator.calls, "differences": comparator.differences}
 
-    # FTF-0519-P1 drives the store, which imports `detect_split_leakage` by name, so the
-    # comparator is installed before either is imported: every store scan also runs streaming.
-    comparator = proof.Comparator(work)
-    sl.detect_split_leakage = comparator
-    try:
-        import test_ftf_0519_p1 as t19  # noqa: PLC0415
+    # FTF-0519-P1 drives the store, which (FTF-0513-F1b) streams each source's verified version
+    # into `detect_split_leakage_streaming`, imported by name. The comparator replaces that name:
+    # each store scan's records are collected from the store's own verified stream, then scanned
+    # both ways (a stream that refuses mid-read is the store's refusal, not a scan, and is passed
+    # through).
+    import test_ftf_0519_p1 as t19  # noqa: PLC0415
 
+    from app.datasets import dataset_split_manifest_store as store  # noqa: PLC0415
+
+    comparator = StoreComparator(work)
+    streaming = store.detect_split_leakage_streaming
+    store.detect_split_leakage_streaming = comparator  # type: ignore[assignment]
+    try:
         try:
             t19.main()
             passed = True
         except SystemExit as exc:
             passed = exc.code in (0, None)
     finally:
-        sl.detect_split_leakage = proof._IN_MEMORY
+        store.detect_split_leakage_streaming = streaming
     calls, differences = comparator.calls, comparator.differences
     check("EQUAL-0519", "the FTF-0519-P1 proof passes under comparison", passed)
     check(

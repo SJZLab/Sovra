@@ -75,10 +75,10 @@ from test_ftf_0519_p1_split_manifests import (  # noqa: E402
     World,
     _alembic,
     _app_role_url,
-    _long_record,
+    _long_row,
     _required_env,
-    _sha,
-    _variant,
+    _row,
+    _variant_row,
     seed,
 )
 from workers.data import immutable_split_manifest as ism  # noqa: E402
@@ -1110,10 +1110,15 @@ def section_refusals(
     if "block" in scenarios:
         # a blocking finding (the same raw hash in development and final)
         d_b = env.dataset(w, "rf-dev-block", "candidate_development", 6)
-        h_b = env.dataset(w, "rf-held-block", "held_out_evaluation", 6)
-        env.records[h_b.id] = (
-            replace(env.records[d_b.id][0], batch_position=0),
-            *env.records[h_b.id][1:],
+        h_b = env.dataset(
+            w,
+            "rf-held-block",
+            "held_out_evaluation",
+            6,
+            rows=[
+                env.stored_rows[d_b.id][0],
+                *(_row(f"rf-held-block-{w.label}", i) for i in range(1, 6)),
+            ],
         )
         blocking, error = env.propose(w, "rf-block", [train, d_b, h_b])
         check(f"a blocking proposal is stored: {error!r}", error is None)
@@ -1146,23 +1151,15 @@ def section_refusals(
     if "saturated" in scenarios:
         # a saturated semantic scan (215 near-duplicates reach the partner cap)
         base = "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike"
-        sat_train = env.dataset(w, "rf-sat-train", "training", 215)
-        env.records[sat_train.id] = tuple(
-            replace(
-                env.records[sat_train.id][i],
-                content={
-                    "messages": [
-                        {
-                            "role": "user",
-                            "content": [{"type": "text", "text": f"{base} variant{i}"}],
-                        }
-                    ],
-                    "metadata": {},
-                },
-                record_sha256=_sha(f"sat-raw-{i}"),
-                normalized_sha256=_sha(f"sat-norm-{i}"),
-            )
-            for i in range(215)
+        sat_train = env.dataset(
+            w,
+            "rf-sat-train",
+            "training",
+            215,
+            rows=[
+                {"prompt": f"{base} variant{i}", "completion": "the same answer"}
+                for i in range(215)
+            ],
         )
         sat_val = env.dataset(w, "rf-sat-val", "validation", 10)
         sat_dev = env.dataset(w, "rf-sat-dev", "candidate_development", 4)
@@ -1179,10 +1176,24 @@ def section_refusals(
 
     if "semantic" in scenarios:
         # a review_required finding: reviewed, partially reviewed, unreviewed
-        d_s = env.dataset(w, "rf-dev-sem", "candidate_development", 6)
-        h_s = env.dataset(w, "rf-held-sem", "held_out_evaluation", 6)
-        env.records[d_s.id] = (_long_record(str(d_s.id), 0), *env.records[d_s.id][1:])
-        env.records[h_s.id] = (_variant(env.records[d_s.id][0], "zzzzzz"), *env.records[h_s.id][1:])
+        long_dev = _long_row(f"rf-dev-sem-{w.label}", 0)
+        d_s = env.dataset(
+            w,
+            "rf-dev-sem",
+            "candidate_development",
+            6,
+            rows=[long_dev, *(_row(f"rf-dev-sem-{w.label}", i) for i in range(1, 6))],
+        )
+        h_s = env.dataset(
+            w,
+            "rf-held-sem",
+            "held_out_evaluation",
+            6,
+            rows=[
+                _variant_row(long_dev, "zzzzzz"),
+                *(_row(f"rf-held-sem-{w.label}", i) for i in range(1, 6)),
+            ],
+        )
         semantic, error = env.propose(w, "rf-sem", [train, d_s, h_s])
         check(f"a review-required proposal is stored: {error!r}", error is None)
         if error is None:

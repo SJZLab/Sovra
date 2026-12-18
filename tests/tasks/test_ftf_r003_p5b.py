@@ -658,6 +658,7 @@ class Stores:
                 group_key=None,
                 normalized_sha256=row.normalized_sha256,
                 content={"messages": conversation.messages},
+                record_sha256=row.record_sha256,
             )
             for row, conversation in zip(self.rows, conversations, strict=True)
         ]

@@ -1969,6 +1969,27 @@ def section_verified_content(env: Env) -> None:
             "every assignment carries the stored version's own hashes",
             {row[0]: (row[1], row[2]) for row in stored} == expected,
         )
+
+    # The reader's record_sha256 is the raw row's lineage hash (FTF-0506: the canonical JSON of
+    # the mapped record), recomputed here independently, and never the normalized hash.
+    def raw_hash(row: dict[str, Any]) -> str:
+        mapped = {
+            "messages": [
+                {"role": "user", "content": row["prompt"]},
+                {"role": "assistant", "content": row["completion"]},
+            ],
+            "metadata": {},
+        }
+        return hashlib.sha256(
+            json.dumps(mapped, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+
+    check(
+        "the reader's record_sha256 is each stored row's own raw lineage hash",
+        [r.record_sha256 for r in env.records[a.id]]
+        == [raw_hash(row) for row in env.stored_rows[a.id]]
+        and all(r.record_sha256 != r.normalized_sha256 for r in env.records[a.id]),
+    )
     check("the scan's work directory is left empty", list(env.work_dir.iterdir()) == [])
 
 
