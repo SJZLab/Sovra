@@ -631,7 +631,7 @@ def _main(
     try:
         organization_id = _uuid(args.organization_id)
         project_id = _uuid(args.project_id)
-        if args.command == "start" or vars(args).get("registering"):
+        if vars(args).get("starting") or vars(args).get("registering"):
             # FTF-1603-P1: a restored system is paused; nothing is started or registered
             paused = effect_gate.refuse_if_paused(environ, organization_id)
             if paused is not None:
@@ -706,7 +706,7 @@ def _main(
     result: ServingOutcome | ServingStatus | ServingHealth
     if args.starting:
         previous = {}
-        if (threading.current_thread() is not threading.main_thread()):
+        if threading.current_thread() is not threading.main_thread():
             previous = {
                 sig: signal.signal(sig, lambda *_: controller.request_stop())
                 for sig in (signal.SIGTERM, signal.SIGINT)

@@ -864,6 +864,18 @@ def part_d_orchestrator() -> None:
         and orgs_view[str(uuid.UUID(int=1))]["paused"] is False
         and len(orgs_view[str(ORG)]["holds"]) == 1,
     )
+    ra._organizations = lambda dsn: [ORG]  # type: ignore[assignment]
+    ra.read_holds = lambda dsn, orgs: [  # type: ignore[assignment]
+        eh.EffectHold(ORG, JOB, "b-1", True, "op", "ab" * 32),
+    ]
+    try:
+        released_report = ra.status("postgresql+psycopg://x@h/d")
+    finally:
+        ra._organizations, ra.read_holds = saved
+    check(
+        "D: status reports not paused once every hold is released",
+        released_report["paused"] is False,
+    )
     # the command line
     out = io.StringIO()
     saved_restore = ra.restore

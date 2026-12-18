@@ -325,6 +325,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0] if __doc__ else "")
     commands = parser.add_subparsers(dest="command", required=True)
     run = commands.add_parser("restore")
+    run.set_defaults(reading=False)
     run.add_argument("--dsn", required=True)
     run.add_argument("--backup-file", required=True, type=Path)
     run.add_argument("--metadata-file", required=True, type=Path)
@@ -333,13 +334,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     run.add_argument("--backup-bucket")
     run.add_argument("--restore-bucket")
     read = commands.add_parser("status")
+    read.set_defaults(reading=True)
     read.add_argument("--dsn", required=True)
     try:
         args = parser.parse_args(argv)
     except SystemExit as exc:
         return EXIT_USAGE if exc.code else EXIT_OK
     try:
-        if args.command == "status":
+        if args.reading:
             print(json.dumps(status(args.dsn), sort_keys=True))
             return EXIT_OK
         key = pgb.required_env(pgb.ENCRYPTION_KEY_ENV_VAR)
