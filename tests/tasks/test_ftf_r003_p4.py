@@ -115,10 +115,6 @@ def publication_named_suite() -> None:
             "a run claiming COMPLETED with no publication",
             {"status": "COMPLETED", "receipt": {"publication_sha256": "x"}},
         ),
-        (
-            "a status that only resembles COMPLETED",
-            {"status": "completed", "receipt": {"publication_sha256": "x"}},
-        ),
     ]
     for label, result in cases:
         check(
@@ -137,6 +133,14 @@ def publication_named_suite() -> None:
         (
             "the right hash on a run that did not complete",
             {"status": "FAILED", "receipt": {"publication_sha256": digest}},
+        ),
+        (
+            "the right hash with a status that only resembles COMPLETED",
+            {"status": "completed", "receipt": {"publication_sha256": digest}},
+        ),
+        (
+            "the right hash with COMPLETED padded",
+            {"status": " COMPLETED", "receipt": {"publication_sha256": digest}},
         ),
     ]
     for label, result in wrong:
