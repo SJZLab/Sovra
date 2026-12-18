@@ -24,7 +24,7 @@ FTF-0712-P2's proof seeds them); every pointer write is the store's, as `sovra_a
 
 Requires SOVRA_DATABASE_URL (migration owner) and SOVRA_APP_DB_PASSWORD; `--object-store seaweedfs`
 also the compose `s3` service (booted when it is not reachable). Run as CI does:
-uv run --no-sync python3 tests/integration/test_ftf_0712_p3_publish.py --object-store seaweedfs
+uv run --no-sync python3 tests/integration/test_ftf_0712_p3_pointer.py --object-store seaweedfs
 """
 
 from __future__ import annotations
@@ -68,7 +68,7 @@ ptr = _load("ftf0712p2_for_0712p3", "tests/integration/test_ftf_0712_p2_pointer.
 p2 = ptr.p2
 
 from ftf_checkpoint_doubles import MemoryStore  # noqa: E402
-from sqlalchemy import create_engine  # noqa: E402
+from sqlalchemy import create_engine, text  # noqa: E402
 from sqlalchemy.orm import sessionmaker  # noqa: E402
 from workers.training import atomic_checkpoints as ac  # noqa: E402
 from workers.training.adapters.axolotl_adapter.checkpoint_manifest import (  # noqa: E402
@@ -275,9 +275,9 @@ def section_publish(w: Any, stores: Stores) -> None:
     swapped = MemoryStore()
     for name, data in FILES.items():
         swapped.objects[f"{h8.manifest_prefix}/shards/{name}"] = data
-    swapped.objects[f"{h8.manifest_prefix}/manifest.json"] = stores.stored(
-        f"{orphan}/manifest.json"
-    )
+    orphan_manifest = stores.stored(f"{orphan}/manifest.json")
+    check("R4 the orphan manifest was stored", orphan_manifest is not None)
+    swapped.objects[f"{h8.manifest_prefix}/manifest.json"] = orphan_manifest or b""
     code = None
     try:
         read_through_pointer(
@@ -433,6 +433,16 @@ def main() -> None:
     factory = sessionmaker(bind=create_engine(p2._app_role_url(migration_url, app_password)))
     w = ptr.World(p2.Env(owner, factory))
     stores = Stores(args.object_store)
+    # The guard's lease lock and advisory lock hold under READ COMMITTED (migrations 0072, 0076):
+    # the pointer's own session must not run at a stricter isolation level.
+    probe = SqlCheckpointPointer(
+        factory, organization_id=w.org_a, project_id=w.project, job_id=uuid.uuid4(),
+        lease_id=uuid.uuid4(), holder_ref="probe", fencing_epoch=1, request_id="req-0712p3",
+    )  # fmt: skip
+    _context, opened = probe._session()
+    with opened as session:
+        level = session.execute(text("SHOW transaction_isolation")).scalar()
+    check(f"the pointer's session runs READ COMMITTED ({level})", level == "read committed")
     section_publish(w, stores)
     section_failures(w, stores)
     if args.object_store == "seaweedfs":

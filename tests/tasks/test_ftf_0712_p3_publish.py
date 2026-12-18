@@ -8,7 +8,7 @@ inside `training-job run`'s beating window. Proven here offline; the store is th
 `S3CheckpointStore` over the FTF-0712-P3 S3 stand-in (SSE-C, conditional writes, windowed reads)
 or a plain in-memory store, the pointer an in-memory compare-and-swap (the database guard is
 FTF-0712-P2's proof; the real SeaweedFS + PostgreSQL run is
-tests/integration/test_ftf_0712_p3_publish.py):
+tests/integration/test_ftf_0712_p3_pointer.py):
 
   ORDER     a stable checkpoint is published (v2 manifest: generation and its FTF-0713 entry,
             signed) and only then is the pointer advanced to it: after checkpoint 4 the head is
@@ -41,6 +41,11 @@ tests/integration/test_ftf_0712_p3_publish.py):
             keeps beating the lease; past `final_seconds` the outcome is `checkpoint_publisher_stuck`
             at once (never blocked behind the upload) and the abandoned publication never advances
             the pointer; a lease lost meanwhile is `lease_lost` with no pointer row
+  MIGRATION 0076 replaces the pointer guard with 0072's guard changed in exactly two places: the
+            lease read FOR SHARE (a release waits for an open pointer insert; an insert that meets
+            an uncommitted release reads it released) and `search_path = pg_catalog, public`;
+            downgrade restores 0072's guard; the revision id fits alembic_version (32). The live
+            two-session proof is tests/integration/test_ftf_0712_p2_pointer.py L7.
   WIRING    `training-job run` builds its publisher with the lease deadline (`lease_alive` is False
             past it), the FTF-0713 content judge (a refused checkpoint is never published and the
             run stays COMPLETED) and the run's own generation (a resumed run publishes generation
@@ -88,6 +93,9 @@ PUBLISHER = ROOT / "workers" / "training" / "checkpoint_publisher.py"
 PUBLISHING = ROOT / "workers" / "training" / "checkpoint_publishing.py"
 TRAINING_JOB = ROOT / "workers" / "training" / "training_job.py"
 SUPERVISOR = ROOT / "workers" / "training" / "adapters" / "axolotl_adapter" / "supervisor.py"
+VERSIONS = ROOT / "apps" / "api" / "alembic" / "versions"
+M0072 = VERSIONS / "0072_checkpoint_publications.py"
+M0076 = VERSIONS / "0076_checkpoint_pointer_share.py"
 FAILURES: list[str] = []
 SCRATCH = tempfile.TemporaryDirectory(prefix="ftf0712p3pub-")
 ORG = uuid.UUID("aaaaaaaa-1111-4111-8111-111111111111")
@@ -1168,6 +1176,16 @@ def run_problems(_pub: Any) -> list[str]:
     return found
 
 
+# Set while faults run (and against a mutant): a fault is RED at its first failed check, so the
+# slow criteria return at their first failed sub-check and the fault loop stops at the first RED
+# criterion. The unfaulted run always runs and reports every check.
+FIRST_ONLY = [False]
+
+
+def _done(found: list[str]) -> bool:
+    return bool(found) and FIRST_ONLY[0]
+
+
 class SlowStore(MemoryStore):
     def __init__(self, delay: float) -> None:
         super().__init__()
@@ -1215,6 +1233,8 @@ def final_problems(pub: Any) -> list[str]:
         found.append(f"the last checkpoint was not published after the trainer exited ({outcome})")
     if not beats or "checkpoint-publisher" in beats:
         found.append(f"the final publication did not beat the lease from the run's side ({beats})")
+    if _done(found):
+        return found
     # bounded: past final_seconds the outcome is reported at once and the late upload is abandoned
     w = World(pub, store=SlowStore(0.4), poll_seconds=5.0, final_seconds=0.3)
     with w.publisher.watching():
@@ -1229,6 +1249,8 @@ def final_problems(pub: Any) -> list[str]:
     if w.pointer.rows or w.publisher.outcome().published:
         found.append("an abandoned publication advanced the pointer after the outcome")
 
+    if _done(found):
+        return found
     # abandoned during the first final poll: no further poll starts (the checkpoint that only
     # becomes stable on the second is never uploaded)
     w = World(pub, store=SlowStore(0.4), poll_seconds=5.0, final_seconds=0.3)
@@ -1242,6 +1264,9 @@ def final_problems(pub: Any) -> list[str]:
         found.append(
             f"an abandoned publication went on polling: {len(late)} step-8 objects, {len(w.pointer.rows)} rows"
         )
+
+    if _done(found):
+        return found
 
     # abandoned while a pointer write is still running: the outcome reported is the pointer's
     # final state (the write finishes before the outcome, or never happens)
@@ -1265,6 +1290,8 @@ def final_problems(pub: Any) -> list[str]:
                 f"abandoned at {final}s during a pointer write: reported {reported}, pointer steps {steps}"
             )
             break
+    if _done(found):
+        return found
     # a lease lost during the final publication: lease_lost, no row
     beats = []
     w = World(pub, store=SlowStore(0.1), poll_seconds=5.0)
@@ -1275,6 +1302,82 @@ def final_problems(pub: Any) -> list[str]:
             f"a lease lost during the final publication: {w.publisher.outcome()} {len(w.pointer.rows)} rows"
         )
     return found
+
+
+def _migration(source: str | None = None) -> Any:
+    """0076 (or a changed copy of it beside 0072) with alembic's `op` recording its statements."""
+    import importlib.machinery
+
+    path = M0076
+    if source is not None:
+        folder = Path(tempfile.mkdtemp(dir=SCRATCH.name))
+        shutil.copy(M0072, folder / M0072.name)
+        path = folder / M0076.name
+        path.write_text(source, encoding="utf-8")
+    loader = importlib.machinery.SourceFileLoader(f"m0076_{uuid.uuid4().hex}", str(path))
+    module: Any = type(sys)(loader.name)
+    module.__file__ = loader.path
+    loader.exec_module(module)
+    executed: list[str] = []
+    module.op = SimpleNamespace(execute=executed.append)
+    module.executed = executed
+    return module
+
+
+def migration_problems(m: Any) -> list[str]:
+    """0076: 0072's guard with the lease read FOR SHARE and a pinned search path, nothing else."""
+    import importlib.machinery
+
+    loader = importlib.machinery.SourceFileLoader(f"m0072_{uuid.uuid4().hex}", str(M0072))
+    m72: Any = type(sys)(loader.name)
+    m72.__file__ = loader.path
+    loader.exec_module(m72)
+    found: list[str] = []
+    guard = m72.GUARD
+    lease_read = f"FROM {m72.LEASES} WHERE id = NEW.lease_id; "
+    want = (
+        m72.GUARD_SQL.replace(lease_read, lease_read.replace("; ", " FOR SHARE; "))
+        .replace("$$ LANGUAGE plpgsql", "$$ LANGUAGE plpgsql SET search_path = pg_catalog, public")
+        .replace("CREATE FUNCTION", "CREATE OR REPLACE FUNCTION", 1)
+    )
+    if want == m72.GUARD_SQL.replace("CREATE FUNCTION", "CREATE OR REPLACE FUNCTION", 1):
+        found.append("0072's guard no longer has the lease read 0076 changes")
+    m.executed.clear()
+    m.upgrade()
+    if m.executed != [want]:
+        found.append(
+            f"upgrade is not 0072's guard with the lease FOR SHARE and a pinned search path ({[x[:60] for x in m.executed]})"
+        )
+    if not all(x.startswith(f"CREATE OR REPLACE FUNCTION {guard}()") for x in m.executed):
+        found.append("upgrade does not replace the guard function in place")
+    m.executed.clear()
+    m.downgrade()
+    if m.executed != [m72.GUARD_SQL.replace("CREATE FUNCTION", "CREATE OR REPLACE FUNCTION", 1)]:
+        found.append(f"downgrade does not restore 0072's guard ({[x[:60] for x in m.executed]})")
+    if not 0 < len(m.revision) <= 32 or not m.revision.startswith("0076_"):
+        found.append(f"the revision id {m.revision!r} does not fit alembic_version (32)")
+    return found
+
+
+MIGRATION_FAULTS: tuple[tuple[str, str, str], ...] = (
+    (
+        "the lease read without FOR SHARE",
+        'WHERE id = NEW.lease_id FOR SHARE; "',
+        'WHERE id = NEW.lease_id; "',
+    ),
+    (
+        "the search path not pinned",
+        '_PINNED = "$$ LANGUAGE plpgsql SET search_path = pg_catalog, public"',
+        '_PINNED = "$$ LANGUAGE plpgsql"',
+    ),
+    ("upgrade a no-op", "    op.execute(GUARD_SQL)\n", "    pass\n"),
+    ("downgrade a no-op", "    op.execute(RESTORE_GUARD_0072)\n", "    pass\n"),
+    (
+        "the guard created, not replaced",
+        '.replace("CREATE FUNCTION", "CREATE OR REPLACE FUNCTION", 1)\n)',
+        ")",
+    ),
+)
 
 
 _T4: list[Any] = []
@@ -1356,9 +1459,13 @@ def wiring_problems(tj: Any) -> list[str]:
         found.append(
             f"a fresh run: {result.get('status')} {[r['generation'] for r in ran.pointer.rows]}"
         )
+    if _done(found):
+        return found
     with _patched(tj, "time", SimpleNamespace(monotonic=lambda: 1e15)):
         if ran.kwargs.get("lease_alive", lambda: True)():
             found.append("the run's publisher sees the lease alive past its deadline")
+    if _done(found):
+        return found
     shutil.rmtree(out / "checkpoint-8")
     for path in out.iterdir():
         if path.is_file():
@@ -1376,6 +1483,8 @@ def wiring_problems(tj: Any) -> list[str]:
         found.append(
             f"a resumed run (generation 2) published generations {[r['generation'] for r in rows]}"
         )
+    if _done(found):
+        return found
     # the FTF-0713 judge: refused for the publisher (its own run directory) only
     _c, job, digest = t4.compiled()
     refusing = f'case "$PWD" in */publish/cwd) exit 3;; esac; shift 2; exec {sys.executable} {t4.t2.CHECKPOINT_STUB} "$@"'
@@ -1394,6 +1503,8 @@ def wiring_problems(tj: Any) -> list[str]:
         or made[-1].pointer.rows
     ):
         found.append(f"a checkpoint the judge refuses: {result.get('status')} {checkpoints}")
+    if _done(found):
+        return found
     # a store slow enough to outlast the lease expiry (3 s) during the final publication
     delay[0] = 0.4
     _c, job, digest = t4.compiled()
@@ -1607,6 +1718,8 @@ def all_problems(pub: Any) -> list[str]:
             found.extend(fn(pub))
         except Exception as exc:  # noqa: BLE001
             found.append(f"crashed: {type(exc).__name__}: {exc}")
+        if _done(found):
+            break
     return found
 
 
@@ -1615,9 +1728,11 @@ def main() -> int:
     # Against a mutant (scripts/mutation_gate.py) the first failed criterion is the verdict: the
     # rest, and the fault runs, add nothing to it.
     mutant = os.environ.get("MUTATION_GATE_MUTANT") == "1"
+    FIRST_ONLY[0] = mutant
     criteria: list[tuple[str, Callable[[], list[str]]]] = [
         (cid, functools.partial(fn, pub)) for cid, fn in (*CRITERIA, RUN_CRITERION)
     ]
+    criteria.append(("FTF-0712-P3-PUB-MIGRATION", lambda: migration_problems(_migration())))
     criteria.append(("FTF-0712-P3-PUB-WIRING", lambda: wiring_problems(load_training_job())))
     for cid, fn in criteria:
         with contextlib.redirect_stdout(io.StringIO()):
@@ -1625,6 +1740,18 @@ def main() -> int:
         check(cid, f"holds ({found})", found == [])
         if mutant and FAILURES:
             return 1
+    FIRST_ONLY[0] = True
+    migration = M0076.read_text(encoding="utf-8")
+    for label, old, new in MIGRATION_FAULTS:
+        if migration.count(old) != 1:
+            check(
+                "FTF-0712-P3-PUB-FAULT",
+                f"fault applies once: {label} ({migration.count(old)})",
+                False,
+            )
+            continue
+        found = migration_problems(_migration(migration.replace(old, new)))
+        check("FTF-0712-P3-PUB-FAULT", f"fault -> RED: {label} ({found[:1]})", bool(found))
     for label, path, old, new in WIRING_FAULTS:
         source = path.read_text(encoding="utf-8")
         if source.count(old) != 1:
@@ -1663,7 +1790,9 @@ def main() -> int:
     if FAILURES:
         print(f"FTF-0712-P3-PUB: {len(FAILURES)} failure(s)")
         return 1
-    print(f"FTF-0712-P3-PUB: all checks passed ({len(FAULTS) + len(WIRING_FAULTS)} faults RED)")
+    print(
+        f"FTF-0712-P3-PUB: all checks passed ({len(FAULTS) + len(WIRING_FAULTS) + len(MIGRATION_FAULTS)} faults RED)"
+    )
     return 0
 
 
