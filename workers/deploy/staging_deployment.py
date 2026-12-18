@@ -45,9 +45,9 @@ Order of `stage_candidate`, each refusal typed:
    leaves it `failed` with that reason.
 
 A whole stage runs within `STAGE_DEADLINE_S` (20 minutes, a monotonic clock checked before each
-call and before the commit; each gateway exchange is itself bounded by the outbound guard): past
-it, the stage ends BLOCKED `gateway_unavailable` with cause `stage_deadline_exceeded`, so a stage
-really is over before `STAGE_INTERRUPT_AFTER`.
+call and before the commit; each gateway exchange is itself bounded by the outbound guard, and at
+most three run after one check): past it, the stage ends BLOCKED `gateway_unavailable` with cause
+`stage_deadline_exceeded`, so a stage's gateway work is over before `STAGE_INTERRUPT_AFTER`.
 
 `unstage`: a `qualified` staging becomes `withdrawn`; one a stage left behind (`created` or
 `staging`, unchanged for longer than `STAGE_INTERRUPT_AFTER`) becomes `failed stage_interrupted`.
@@ -81,17 +81,17 @@ from typing import Any, Final, Protocol
 from urllib.parse import urlencode
 
 __all__ = [
+    "ProbeOutcome",
     "STAGE_DEADLINE_S",
     "STAGE_INTERRUPT_AFTER",
     "STAGING_NAMESPACE",
     "SmokeAnswer",
     "StagingOutcome",
     "answered_by_deployment",
-    "ProbeOutcome",
     "evidence_sha256",
-    "probe_gateway",
     "gateway_chat",
     "gateway_route",
+    "probe_gateway",
     "routes_to_recorded_version",
     "stage_candidate",
     "unstage",
@@ -103,8 +103,11 @@ SMOKE_TAG: Final = "sovra-staging-smoke"
 GATEWAY_UNAVAILABLE: Final = "gateway_unavailable"
 DEADLINE_EXCEEDED: Final = "stage_deadline_exceeded"
 # a stage's whole budget, checked before each call and before the commit. Each gateway exchange
-# is itself bounded (60 s to the headers, 60 s for the body: the outbound guard), so a stage ends
-# by about 22 minutes -- under STAGE_INTERRUPT_AFTER, which is then true in code
+# is itself bounded (60 s to the headers, 60 s for the body: the outbound guard); the most that
+# runs after one check is the tool-call round trip's three exchanges (360 s), so a stage's gateway
+# work ends by about 26 minutes -- under STAGE_INTERRUPT_AFTER. The secret reads, the engine read
+# and the commit's lock wait have their own bounds; an interrupt and a commit exclude each other
+# on the staging row's lock
 STAGE_DEADLINE_S: Final = 20 * 60.0
 # the tool-call check's code for a request the gateway did not answer with 200
 _REQUEST_FAILED: Final = "tool_call_request_failed"
@@ -112,8 +115,8 @@ _REQUEST_FAILED: Final = "tool_call_request_failed"
 # (inside the alias character set registration admits); `sovra-staging/`, `sovra-staging//x`,
 # `sovra-staging/x/` and `sovra-staging/.x` are degenerate
 _STAGING_ALIAS: Final = re.compile(r"sovra-staging/[a-z0-9][a-z0-9._-]*(?:/[a-z0-9][a-z0-9._-]*)*")
-# longer than any one `serving stage` can run: a stage stops at STAGE_DEADLINE_S, at most one
-# bounded exchange (120 s) after its last check
+# longer than any one `serving stage` can run: a stage stops at STAGE_DEADLINE_S, at most the
+# tool-call round trip's three bounded exchanges (360 s) after its last check
 STAGE_INTERRUPT_AFTER: Final = timedelta(minutes=30)
 _SMOKE_MAX_BYTES: Final = 64 * 1024
 

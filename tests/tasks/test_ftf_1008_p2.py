@@ -774,9 +774,9 @@ def part_a_stage() -> None:
 
     # FTF-1008-P2-F2 (S1): the whole stage within STAGE_DEADLINE_S, under the interrupt bound
     check(
-        "A: a stage's budget plus one bounded exchange (120 s) stays under the interrupt bound",
+        "A: a stage's budget plus the tool-call round trip's three bounded exchanges (3 x 120 s) stays under the interrupt bound",
         sd.STAGE_DEADLINE_S == 1200.0
-        and sd.STAGE_DEADLINE_S + 120 < sd.STAGE_INTERRUPT_AFTER.total_seconds(),
+        and sd.STAGE_DEADLINE_S + 3 * 120 < sd.STAGE_INTERRUPT_AFTER.total_seconds(),
     )
     over_budget = sd.STAGE_DEADLINE_S + 1
     for step, written in (("engine", False), ("route", False), ("chat", True), ("probe", True)):
@@ -2147,7 +2147,11 @@ def part_f_cli() -> None:
 
         def check_gateway(self, **kwargs: Any) -> Any:
             wired.append(("probe", kwargs))
-            self.http("POST", "https://gw.example/v1/chat/completions", headers={}, body=b"{}")
+            status, _ = self.http(
+                "POST", "https://gw.example/v1/chat/completions", headers={}, body=b"{}"
+            )
+            if status != 200:  # the real check's refusal for a request not answered 200
+                return SimpleNamespace(ok=False, code="tool_call_request_failed")
             return SimpleNamespace(ok=True, code="verified")
 
     saved_wiring = (
@@ -2156,10 +2160,12 @@ def part_f_cli() -> None:
         tcv.ToolCallCompatibility,
     )
 
+    probe_status = [200]
+
     def policy_http(policy: Any) -> Any:
         def http(method: str, url: str, **fields: Any) -> tuple[int, bytes]:
             wired.append(("probe_http", policy, method, url))
-            return 200, b"{}"
+            return probe_status[0], b"{}"
 
         return http
 
@@ -2190,6 +2196,20 @@ def part_f_cli() -> None:
             ],
             **{**defaults, "staging_store": store, "policy": "POLICY"},
         )
+        # FTF-1008-P2-F2 (R1) on the command's own probe: the policy transport finds the gateway
+        # out on the tool-call round trip -- blocked, never a tool-call verdict
+        outages: list[tuple[int, int, dict[str, Any]]] = []
+        for status in (503, 0, 404):
+            probe_status[0] = status
+            outage_store = FakeStore()
+            outage_code, outage_answer = cli_run(
+                [
+                    "serving", "stage", *scope, "--deployment-id", str(outage_store.deployment_id),
+                    "--binding-id", str(outage_store.binding_id),
+                ],
+                **{**defaults, "staging_store": outage_store, "policy": "POLICY"},
+            )  # fmt: skip
+            outages.append((status, outage_code, outage_answer))
     finally:
         registration.gateway_http, sdb.gateway_http_with_headers, tcv.ToolCallCompatibility = (
             saved_wiring
@@ -2211,6 +2231,16 @@ def part_f_cli() -> None:
         and ("probe", {"base_url": "https://gw.example", "model": MODEL_ID, "api_key": MGMT_KEY})
         in wired,
     )
+    for status, outage_code, outage_answer in outages:
+        blocked = status != 404
+        check(
+            f"F: `serving stage`'s own tool-call probe answered {status} ends {'BLOCKED gateway_unavailable' if blocked else 'FAILED smoke_tool_call_unverified'} ({outage_code}, {outage_answer})",
+            outage_code == 3
+            and outage_answer.get("status") == ("BLOCKED" if blocked else "FAILED")
+            and outage_answer.get("code")
+            == ("gateway_unavailable" if blocked else "smoke_tool_call_unverified")
+            and outage_answer.get("cause") == "tool_call_request_failed",
+        )
     parsed = cli._parser().parse_args(
         [
             "serving",

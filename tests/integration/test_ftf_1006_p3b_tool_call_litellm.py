@@ -1000,13 +1000,31 @@ def main() -> None:  # noqa: PLR0915 -- one proof, in order
             # FTF-1008-P2-F2 (R1): the gateway answers the smoke but 5xx on the tool-call round
             # trip (that round trip addressed to the unreachable entry): an outage, blocked --
             # never a tool-call verdict
-            def probe_on(entry: str) -> Any:
-                def probe(base_url: str, model: str, key: str) -> Any:
-                    return sd.probe_gateway(ToolCallCompatibility, real_http, base_url, entry, key)
+            import packages.litellm_client.gateway_model_registration as registration_module
 
-                return probe
+            real_gateway_http = registration_module.gateway_http
 
-            code, answer = stage(staged_binding, gateway_probe=probe_on("dead-1"))
+            def tool_round_trip_to(entry: str) -> Any:
+                """The command's own gateway transport, its tool-call requests (and only those)
+                addressed to `entry`: the command's default probe runs unchanged."""
+
+                def transport(policy: Any) -> Any:
+                    inner = real_gateway_http(policy)
+
+                    def http(method: str, url: str, *, headers: Any, body: Any = None) -> Any:
+                        if method == "POST" and body and b'"tools"' in body:
+                            body = json.dumps({**json.loads(body), "model": entry}).encode()
+                        return inner(method, url, headers=headers, body=body)
+
+                    return http
+
+                return transport
+
+            registration_module.gateway_http = tool_round_trip_to("dead-1")
+            try:
+                code, answer = stage(staged_binding)
+            finally:
+                registration_module.gateway_http = real_gateway_http
             check(
                 f"stage: a gateway that answers 5xx only on the tool-call round trip leaves the staging BLOCKED gateway_unavailable ({code}, {answer})",
                 code == 3
