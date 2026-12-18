@@ -902,11 +902,11 @@ def _run_checks(migration_url: str, app_password: str) -> None:
             principal=org1_mle,
             payload={
                 "display_name": "prod-support-bucket",
-                "allowed_purposes": ["evaluation"],
+                "allowed_purposes": ["validation"],
                 "security_classification": "restricted",
             },
         )
-        after = json.loads(
+        kept = json.loads(
             _request(
                 base_url, "GET", item_path(org1_id, project1_id, other_id), principal=org1_mle
             ).body
@@ -914,14 +914,14 @@ def _run_checks(migration_url: str, app_password: str) -> None:
     check(
         "FTF-H012-F5",
         f"a rename to a taken name with other changes is 409 and nothing changed ({r.status}; "
-        f"{after.get('display_name')!r} {after.get('allowed_purposes')} "
-        f"{after.get('security_classification')!r})",
+        f"{kept.get('display_name')!r} {kept.get('allowed_purposes')} "
+        f"{kept.get('security_classification')!r})",
         r.status == 409
         and json.loads(r.body) == {"detail": "display_name_taken"}
         and (
-            after.get("display_name"),
-            after.get("allowed_purposes"),
-            after.get("security_classification"),
+            kept.get("display_name"),
+            kept.get("allowed_purposes"),
+            kept.get("security_classification"),
         )
         == ("h012-f4-other", ["training"], "internal"),
     )

@@ -778,26 +778,37 @@ def outage_problems() -> list[str]:
 
             return session_scope()
 
-        for which, module, path, body_json, prefix_of in (
+        dataset_path = f"/api/v1/organizations/{org}/projects/{project}/dataset-sources"
+        target_path = f"/api/v1/organizations/{org}/projects/{project}/target-connections"
+        target_body = {
+            "connector_type": "github",
+            "display_name": "h012-f5",
+            "repository_identity": "acme/widgets",
+            "repository_url_redacted": "https://github.com/acme/widgets",
+            "credential": "ghp_x",
+        }
+        no_secrets = {
+            k: v for k, v in _REQUEST.items() if k not in ("credential", "connection_config")
+        }
+        credential_only = {k: v for k, v in _REQUEST.items() if k != "connection_config"}
+        for which, module, path, body_json, prefix_of, cleaned in (
+            ("dataset source", routes, dataset_path, _REQUEST, f"dataset-sources/{org}/", True),
             (
-                "dataset source",
+                "dataset source, credential only",
                 routes,
-                f"/api/v1/organizations/{org}/projects/{project}/dataset-sources",
-                _REQUEST,
+                dataset_path,
+                credential_only,
                 f"dataset-sources/{org}/",
+                True,
             ),
+            ("dataset source, no secrets", routes, dataset_path, no_secrets, "", False),
             (
                 "target connection",
                 troutes,
-                f"/api/v1/organizations/{org}/projects/{project}/target-connections",
-                {
-                    "connector_type": "github",
-                    "display_name": "h012-f5",
-                    "repository_identity": "acme/widgets",
-                    "repository_url_redacted": "https://github.com/acme/widgets",
-                    "credential": "ghp_x",
-                },
+                target_path,
+                target_body,
                 f"target-connections/{org}/",
+                True,
             ),
         ):
             backend = _Backend(_kv())
@@ -821,24 +832,126 @@ def outage_problems() -> list[str]:
                     secret_manager_config_factory=backend.config,
                 )
             )
+            warned_commit: list[str] = []
+            commit_capture = _Warnings(warned_commit)
+            loggers = [logging.getLogger(crud.__name__), logging.getLogger(tcrud.__name__)]
+            for one in loggers:
+                one.addHandler(commit_capture)
             try:
                 reply = TestClient(app, raise_server_exceptions=False).post(path, json=body_json)
             finally:
                 for restore_one in commit_undo:
                     restore_one()
+                for one in loggers:
+                    one.removeHandler(commit_capture)
                 backend.close()
             own = backend.own_path()
-            if not (
-                reply.status_code == 500
-                and own is not None
+            stored_and_removed = (
+                own is not None
                 and own.startswith(prefix_of)
-                and backend.written
+                and bool(backend.written)
                 and backend.deletes() == [f"DELETE /v1/secret/metadata/{own}"]
+            )
+            nothing_to_remove = not backend.requests and not warned_commit
+            if reply.status_code != 500 or not (
+                stored_and_removed if cleaned else nothing_to_remove
             ):
                 found.append(
                     f"{which}: a failed COMMIT after create: {reply.status_code}, stored at {own}, "
-                    f"deletes {backend.deletes()}"
+                    f"deletes {backend.deletes()}, warnings {warned_commit}"
                 )
+        # the store's own guards: nothing supplied stores nothing (even with no secret manager);
+        # a value supplied with no secret manager is refused, never written in plaintext
+        refs = crud._store_credential_and_config(
+            secret_manager_config=None,
+            organization_id=org,
+            connection_id=uuid.uuid4(),
+            credential=None,
+            connection_config=None,
+        )
+        if refs != (None, None):
+            found.append(f"nothing supplied, no secret manager: {refs}")
+        for supplied in (
+            {"credential": "c", "connection_config": None},
+            {"credential": None, "connection_config": {"a": 1}},
+        ):
+            try:
+                crud._store_credential_and_config(
+                    secret_manager_config=None,
+                    organization_id=org,
+                    connection_id=uuid.uuid4(),
+                    **supplied,
+                )
+                found.append(f"a value with no secret manager was not refused ({sorted(supplied)})")
+            except crud.DatasetSourceConnectionConfigurationError:
+                pass
+        # the discard helpers: remove only what a connection holds, and only with a secret manager
+        from types import SimpleNamespace
+
+        discarded: list[str] = []
+        real_secrets, real_credential = crud._discard_secrets, tcrud._discard_credential
+        crud._discard_secrets = lambda _c, o, i: discarded.append(f"dataset {o}/{i}")  # type: ignore[assignment]
+        tcrud._discard_credential = lambda _c, ref: discarded.append(f"target {ref}")  # type: ignore[assignment]
+        config = OpenBaoConfig(address="http://bao.invalid", token="t")
+        try:
+            for which, call, held, cfg, expect_call in (
+                (
+                    "dataset, credential only",
+                    crud.discard_connection_secrets,
+                    {"credential_secret_ref": "c", "connection_config_encrypted_ref": None},
+                    config,
+                    True,
+                ),
+                (
+                    "dataset, config only",
+                    crud.discard_connection_secrets,
+                    {"credential_secret_ref": None, "connection_config_encrypted_ref": "k"},
+                    config,
+                    True,
+                ),
+                (
+                    "dataset, nothing held",
+                    crud.discard_connection_secrets,
+                    {"credential_secret_ref": None, "connection_config_encrypted_ref": None},
+                    config,
+                    False,
+                ),
+                (
+                    "dataset, no secret manager",
+                    crud.discard_connection_secrets,
+                    {"credential_secret_ref": "c", "connection_config_encrypted_ref": "k"},
+                    None,
+                    False,
+                ),
+                (
+                    "target, credential held",
+                    tcrud.discard_connection_credential,
+                    {"credential_secret_ref": "ref-1"},
+                    config,
+                    True,
+                ),
+                (
+                    "target, nothing held",
+                    tcrud.discard_connection_credential,
+                    {"credential_secret_ref": None},
+                    config,
+                    False,
+                ),
+                (
+                    "target, no secret manager",
+                    tcrud.discard_connection_credential,
+                    {"credential_secret_ref": "ref-1"},
+                    None,
+                    False,
+                ),
+            ):
+                discarded.clear()
+                held_by = SimpleNamespace(organization_id=org, id=uuid.uuid4(), **held)
+                call(cfg, held_by)  # type: ignore[arg-type]
+                if bool(discarded) != expect_call or len(discarded) > 1:
+                    found.append(f"discard helper, {which}: {discarded}")
+        finally:
+            crud._discard_secrets, tcrud._discard_credential = real_secrets, real_credential
         # FTF-H012-F3: another constraint's refusal propagates as itself (never swallowed into a
         # different server error)
         from sqlalchemy.exc import IntegrityError
