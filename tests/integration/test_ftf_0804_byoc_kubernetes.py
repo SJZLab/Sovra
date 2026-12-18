@@ -972,6 +972,46 @@ def _identity(name: str, key: str, secret: str, bucket: str) -> dict[str, object
     }
 
 
+def pull_into_node(image: str, attempts: int = 4) -> None:
+    """Pull the image into the kind node before its pod exists, retrying a failed or stalled
+    registry pull, so the readiness wait below times the server's start-up, not Docker Hub."""
+    node = node_name()
+    for attempt in range(1, attempts + 1):
+        try:
+            result = npt.run(
+                "docker", "exec", node, "crictl", "pull", image, check=False, timeout=240
+            )
+        except subprocess.TimeoutExpired:
+            print(f"pull of {image} attempt {attempt}: no answer in 240s", flush=True)
+        else:
+            if result.returncode == 0:
+                return
+            print(f"pull of {image} attempt {attempt}: {result.stdout}{result.stderr}", flush=True)
+        if attempt < attempts:
+            time.sleep(10 * attempt)
+    raise npt.ScenarioFailure(f"{image} could not be pulled into {node} in {attempts} attempts")
+
+
+def wait_ready_or_dump(namespace: str, pod: str, timeout: float) -> None:
+    """The readiness wait, which on a timeout prints the pod's description, the namespace's
+    events, its logs and the node's disk before failing, so the job log names the cause."""
+    try:
+        npt.wait_for_pod_ready(CLUSTER, namespace, pod, timeout=timeout)
+    except npt.ScenarioFailure:
+        for args in (
+            ("-n", namespace, "describe", "pod", pod),
+            ("-n", namespace, "get", "events", "--sort-by=.lastTimestamp"),
+            ("-n", namespace, "logs", pod, "--all-containers", "--tail=200"),
+            ("-n", namespace, "logs", pod, "--all-containers", "--previous", "--tail=200"),
+        ):
+            result = k(*args, check_rc=False)
+            print(result.stdout, result.stderr, flush=True)
+        node = f"{CLUSTER}-control-plane"
+        disk = npt.run("docker", "exec", node, "df", "-h", "/var", check=False, timeout=30)
+        print(disk.stdout, disk.stderr, flush=True)
+        raise
+
+
 def start_store(tenant_key: str, tenant_secret: str) -> dict[str, tuple[str, str]]:
     """SeaweedFS in its own namespace behind a Service, with one identity per (organisation,
     project) bucket, the keys generated per run. Returns the buckets it serves."""
@@ -986,6 +1026,7 @@ def start_store(tenant_key: str, tenant_secret: str) -> dict[str, tuple[str, str
             _identity(label, secrets.token_hex(10), secrets.token_hex(20), buckets[label][0])
         )
     config = json.dumps({"identities": identities})
+    pull_into_node(SEAWEEDFS_IMAGE)
     k("create", "namespace", STORAGE_NS)
     k(
         "-n",
@@ -1025,7 +1066,7 @@ spec:
   ports: [{{port: {STORE_PORT}, targetPort: {STORE_PORT}}}]
 """,
     )
-    npt.wait_for_pod_ready(CLUSTER, STORAGE_NS, "seaweedfs", timeout=300)
+    wait_ready_or_dump(STORAGE_NS, "seaweedfs", timeout=300)
     commands = "".join(f"s3.bucket.create -name {b}\n" for b, _ in buckets.values()) + "exit\n"
     shell = subprocess.run(
         [
