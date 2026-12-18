@@ -32,8 +32,10 @@ import {
   ErrorSummary,
   Field,
   StatusBadge,
+  isServerFailure,
   kindForStatus,
   networkError,
+  serverError,
   uiError,
   useSingleFlight,
   type ErrorSummaryItem,
@@ -652,6 +654,18 @@ async function getJson(url: string): Promise<{ status: number; ok: boolean; body
   return { status: response.status, ok: response.ok, body };
 }
 
+/** A failed READ: the lead says what could not be loaded. FTF-LOOP-2-T-W2: a 5xx adds the shared
+ * server text (busy, unavailable or generic) and its next step, never the code; any other status
+ * keeps the lead with the recovery its status implies. */
+function loadFailure(lead: string, status: number, body: unknown, locale: Locale): UiError {
+  if (isServerFailure(status)) {
+    const detail = isRec(body) && isStr(body.detail) ? body.detail : null;
+    const server = serverError(status, detail, locale);
+    return { ...server, message: `${lead} ${server.message}` };
+  }
+  return uiError(lead, kindForStatus(status));
+}
+
 function Inner({
   apiBaseUrl,
   organizationId,
@@ -719,7 +733,8 @@ function Inner({
       const r = await getJson(modelImportsUrl(apiBaseUrl, organizationId, projectId));
       if (!alive.current) return null;
       if (!r.ok) {
-        if (latest()) setJobsError(uiError(tr("failedLoadJobs", locale), kindForStatus(r.status)));
+        if (latest())
+          setJobsError(loadFailure(tr("failedLoadJobs", locale), r.status, r.body, locale));
         return null;
       }
       const list = parseJobList(r.body, organizationId, projectId);
@@ -762,10 +777,9 @@ function Inner({
         if (parsed === null) {
           setProfile(null);
           setProfileError(
-            uiError(
-              tr(r.ok ? "malformed" : "failedLoadProfile", locale),
-              r.ok ? "retry" : kindForStatus(r.status),
-            ),
+            r.ok
+              ? uiError(tr("malformed", locale), "retry")
+              : loadFailure(tr("failedLoadProfile", locale), r.status, r.body, locale),
           );
         } else {
           setProfile(parsed);
@@ -842,7 +856,7 @@ function Inner({
       if (!r.ok) {
         set({
           state: "error",
-          error: uiError(tr("failedLoadOptions", locale), kindForStatus(r.status)),
+          error: loadFailure(tr("failedLoadOptions", locale), r.status, r.body, locale),
         });
         return;
       }
@@ -1059,6 +1073,9 @@ function Inner({
         detail = null;
       }
       const status = response.status;
+      // FTF-LOOP-2-T-W2: the SUBMIT path keeps its own wording for a 5xx (not the shared server
+      // text): a 5xx may have committed the import, so the screen checks whether it landed
+      // (verifyCreated below) and says what it finds, rather than "wait, then try again".
       const message =
         detail !== null && Object.hasOwn(FAILURE_MESSAGES, detail)
           ? failureText(detail, locale)

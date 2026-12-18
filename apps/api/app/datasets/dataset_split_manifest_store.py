@@ -218,11 +218,14 @@ _MAX_PAGE_SIZE = 200
 _MAX_KEY = 400
 _CHUNK = 5000
 _SHA256 = re.compile(r"[0-9a-f]{64}")
-# The mapping store's refusals that keep their own meaning here; any other (no approved mapping,
-# one that needs re-approval or was tampered with) is `mapping_not_approved`.
+# The mapping store's refusals that keep their own meaning here: an outage or a changed object
+# while it re-reads the version is the version being unreadable (FTF-0513-F1d); any other (no
+# approved mapping, one that needs re-approval or was tampered with) is `mapping_not_approved`.
 _MAPPING_REFUSALS: Mapping[str, str] = {
     "dataset_not_found": "dataset_not_found",
     "purpose_not_authorized": "purpose_not_authorized",
+    "source_unavailable": "source_unreadable",
+    "source_changed": "source_unreadable",
 }
 
 _INT_ARRAY = ARRAY(Integer).with_variant(JSON(), "sqlite")
@@ -898,6 +901,9 @@ class _Proposal:
     manifest: SplitManifest
     prepared: tuple[_PreparedSource, ...]
     origins: dict[str, tuple[str, int, str, str]]
+    # Sources the manifest places nothing from (legacy migration): read and checked like the
+    # others (FTF-0513-F1d), never scanned and granted nothing.
+    checked_only: tuple[_PreparedSource, ...] = ()
 
 
 def _record_id(dataset_id: uuid.UUID, position: int) -> str:
@@ -930,6 +936,8 @@ def _verified_records(
             )
         except DatasetRecordReadError:
             raise SplitManifestError("source_unreadable") from None
+        if not same(opened.dataset_sha256, source.dataset.verified_sha256):
+            raise SplitManifestError("source_unreadable")  # not the version this row verified
         read = 0
         try:
             for record in opened.records:
@@ -991,7 +999,13 @@ def _freeze_proposal(
     try:
         report = detect_split_leakage_streaming(
             manifest,
-            _verified_records(session, context, project_id, proposal.prepared, storage),
+            _verified_records(
+                session,
+                context,
+                project_id,
+                (*proposal.prepared, *proposal.checked_only),
+                storage,
+            ),
             prior_sources=tuple(prior_sources),
             route=route,
             work_dir=work_dir,
@@ -1355,7 +1369,16 @@ def migrate_legacy_split_manifest(
         context,
         project_id=project_id,
         name=name,
-        proposal=_Proposal(manifest, used, origins),
+        proposal=_Proposal(
+            manifest,
+            used,
+            origins,
+            checked_only=tuple(
+                replace(p, records=())
+                for p in prepared
+                if p.dataset.id not in {u.dataset.id for u in used}
+            ),
+        ),
         prior_sources=prior_sources,
         route=route,
         normalization_version=normalization_version,

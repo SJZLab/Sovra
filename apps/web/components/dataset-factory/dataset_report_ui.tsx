@@ -44,7 +44,7 @@ import {
   uiError,
   type UiError,
   accessError,
-  isDatabaseBusy,
+  isServerFailure,
   serverError,
 } from "../ui";
 import { dirFor, resolveLocale, type Locale } from "../ui/phrases";
@@ -533,7 +533,7 @@ function replyError(lead: string, reply: Reply, locale: Locale): ReportError {
   const reason = code ? errorText(code, locale) : null;
   // FTF-LOOP-2-T-W: a busy database is the shared busy text, its next step included -- never the
   // code as a reference. Every other answer keeps this screen's wording.
-  if (!reason && isDatabaseBusy(reply.status, code)) {
+  if (!reason && isServerFailure(reply.status)) {
     const server = serverError(reply.status, code, locale);
     return { ...server, message: `${lead} ${server.message}` };
   }

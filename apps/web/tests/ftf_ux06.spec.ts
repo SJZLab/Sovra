@@ -12,6 +12,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { EvaluationCaseEditorImport } from "../components/evaluation-factory/evaluation_case_editor_import";
+import { PHRASES, serverFailureText } from "../components/ui";
 import {
   CASE_STRINGS,
   CASE_STRING_KEYS,
@@ -608,7 +609,10 @@ describe("[UX06-R2 ERRORS-NO-RECOVERY] every top-level alert names a concrete re
     renderUI();
     fireEvent.click(screen.getByTestId("load-cases-button"));
     await waitFor(() => expect(screen.getByTestId("list-error")).toBeTruthy());
-    expect(screen.getByTestId("list-error").textContent).toContain("Press Load cases again.");
+    // FTF-LOOP-2-T-W2: a 5xx list load is the shared server text, whose own concrete next step
+    // ("Wait a minute, then try again.") replaces "Press Load cases again.".
+    expect(screen.getByTestId("list-error").textContent).toBe(serverFailureText(503, null, "en"));
+    expect(screen.getByTestId("list-error").textContent).toContain(PHRASES.serverProblemNext.en);
   });
 
   test("the import alert tells the user to fix the file and import again", async () => {
@@ -986,7 +990,8 @@ describe("[UX06-R2b UNPINNED] faults the second L2 review reproduced as GREEN", 
     renderUI("ar");
     fireEvent.click(screen.getByTestId("load-cases-button"));
     await waitFor(() => expect(screen.getByTestId("list-error")).toBeTruthy());
-    expect(screen.getByTestId("list-error").textContent).toContain("فشل الطلب (500)");
+    // FTF-LOOP-2-T-W2: a 5xx is the shared server text, translated.
+    expect(screen.getByTestId("list-error").textContent).toBe(serverFailureText(500, null, "ar"));
   });
 
   test("F5/F6: the 'too_long' code and 'weight' field name are both translated under locale='ar'", async () => {
@@ -1084,21 +1089,39 @@ describe("[UX06-R2b NOT-BILINGUAL residue] severity labels, case_key, local JSON
   });
 
   test("an unmapped server detail code degrades to the generic translated message under locale='ar', never the raw code", async () => {
-    enqueue("GET", LIST_URL, fail(500, { detail: "some_new_server_code" }));
+    // FTF-LOOP-2-T-W2: the generic message is pinned on a non-5xx answer (422); a 5xx is the
+    // shared server text, translated. Neither shows the raw code.
+    enqueue("GET", LIST_URL, fail(422, { detail: "some_new_server_code" }));
     renderUI("ar");
     fireEvent.click(screen.getByTestId("load-cases-button"));
     await waitFor(() => expect(screen.getByTestId("list-error")).toBeTruthy());
     const text = screen.getByTestId("list-error").textContent ?? "";
-    expect(text).toContain("فشل الطلب (500)");
+    expect(text).toContain("فشل الطلب (422)");
     expect(text).not.toContain("some_new_server_code");
+    enqueue("GET", LIST_URL, fail(500, { detail: "some_new_server_code" }));
+    fireEvent.click(screen.getByTestId("load-cases-button"));
+    await waitFor(() =>
+      expect(screen.getByTestId("list-error").textContent).toBe(
+        serverFailureText(500, "some_new_server_code", "ar"),
+      ),
+    );
+    expect(screen.getByTestId("list-error").textContent).not.toContain("some_new_server_code");
   });
 
   test("NEGATIVE: the same unmapped detail code stays raw at the default English locale", async () => {
-    enqueue("GET", LIST_URL, fail(500, { detail: "some_new_server_code" }));
+    // FTF-LOOP-2-T-W2: raw at English on a non-5xx answer (422); a 5xx is the shared server text.
+    enqueue("GET", LIST_URL, fail(422, { detail: "some_new_server_code" }));
     renderUI();
     fireEvent.click(screen.getByTestId("load-cases-button"));
     await waitFor(() => expect(screen.getByTestId("list-error")).toBeTruthy());
     expect(screen.getByTestId("list-error").textContent).toContain("some_new_server_code");
+    enqueue("GET", LIST_URL, fail(500, { detail: "some_new_server_code" }));
+    fireEvent.click(screen.getByTestId("load-cases-button"));
+    await waitFor(() =>
+      expect(screen.getByTestId("list-error").textContent).toBe(
+        serverFailureText(500, "some_new_server_code", "en"),
+      ),
+    );
   });
 
   test("case_key/category/group_key are isolated in <bdi> for bidi-safe rendering", async () => {
@@ -1380,7 +1403,10 @@ describe("[UX06-R3 WRONG-RECOVERY] recovery steps fit what actually failed", () 
     enqueue("POST", LIST_URL, fail(503, {}));
     fireEvent.click(screen.getByTestId("import-button"));
     await waitFor(() => expect(screen.getByTestId("import-error")).toBeTruthy());
-    expect(screen.getByTestId("import-error").textContent).toContain("Try again.");
+    // FTF-LOOP-2-T-W2: a 5xx is the shared server text, whose next step is a retry.
+    expect(screen.getByTestId("import-error").textContent).toContain(
+      serverFailureText(503, null, "en"),
+    );
     expect(screen.getByTestId("import-error").textContent).not.toContain("Fix the file");
     // no reply queued -> the mocked fetch throws, which is a transport failure
     fireEvent.click(screen.getByTestId("import-button"));

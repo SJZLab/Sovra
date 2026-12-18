@@ -1682,3 +1682,81 @@ test("H010P5-R4-5: a poll that starts while the POST is in flight cannot erase t
     "Import status updated.",
   );
 });
+
+// ---- FTF-LOOP-2-T-W2: a 5xx on a READ is the shared server text; the SUBMIT keeps its own -------
+// Literal texts, never phrase() itself.
+const W2_CODE = "w2_unmapped_code";
+const W2_SERVER = "The service had a problem (500).";
+const W2_SERVER_NEXT = "Wait a minute, then try again.";
+
+// Revert loadFailure in loadJobs -> "Could not load the import jobs." with the generic retry line.
+test("W2-E18a import wizard: a 500 job-list load with an unmapped code is the lead plus the shared server text, never 'No imports yet'", async () => {
+  routes[`GET ${IMPORTS}`] = { status: 500, body: { detail: W2_CODE } };
+  mount();
+  const alert = await screen.findByTestId("import-list-error");
+  expect(alert.getAttribute("role")).toBe("alert");
+  expect(alert.textContent).toBe(`Could not load the import jobs. ${W2_SERVER}`);
+  expect(screen.getByTestId("import-list-error-recovery").textContent).toBe(W2_SERVER_NEXT);
+  expect(screen.queryByText(/No imports yet/)).toBeNull();
+  expect(document.body.textContent).not.toContain(W2_CODE);
+});
+
+// Revert loadFailure in the profile read -> the lead alone, no unavailable text.
+test.each([
+  [
+    "en",
+    "Could not load the project security profile. The service cannot reach its database right now.",
+    W2_SERVER_NEXT,
+  ],
+  [
+    "ar",
+    "تعذر تحميل ملف أمان المشروع. لا تستطيع الخدمة الوصول إلى قاعدة بياناتها الآن.",
+    "انتظر دقيقة ثم حاول مرة أخرى.",
+  ],
+] as const)(
+  "W2-E18b import wizard: a 503 database_unavailable profile read is the lead plus the shared unavailable text (%s)",
+  async (locale, want, next) => {
+    routes[`GET ${ORG_BASE}/projects/${PROJECT}`] = {
+      status: 503,
+      body: { detail: "database_unavailable" },
+    };
+    mount({ locale });
+    await settle();
+    await settle();
+    const alert = screen.getByTestId("import-profile-error");
+    expect(alert.getAttribute("role")).toBe("alert");
+    expect(alert.textContent).toBe(want);
+    expect(screen.getByTestId("import-profile-error-recovery").textContent).toBe(next);
+    expect(document.body.textContent).not.toContain("database_unavailable");
+  },
+);
+
+// Revert loadFailure in loadInto -> "Could not load the options." with the generic retry line.
+test("W2-E18c import wizard: a 500 options load with an unmapped code is the lead plus the shared server text", async () => {
+  routes[`GET ${ORG_BASE}/artifacts`] = { status: 500, body: { detail: W2_CODE } };
+  mount();
+  await pick(/Full weights/);
+  const alert = await screen.findByTestId("import-options-error");
+  expect(alert.getAttribute("role")).toBe("alert");
+  expect(alert.textContent).toBe(`Could not load the options. ${W2_SERVER}`);
+  expect(screen.getByTestId("import-options-error-recovery").textContent).toBe(W2_SERVER_NEXT);
+  expect(document.body.textContent).not.toContain(W2_CODE);
+});
+
+// The SUBMIT path is out of W2 on purpose: a 5xx may have committed, so it keeps its own wording
+// and verifies. Route it through the shared server text -> red.
+test("W2-E18d import wizard: a 500 submit with an unmapped code keeps its own wording (not the shared server text) and verifies", async () => {
+  routes[`POST ${IMPORTS}`] = { status: 500, body: { detail: W2_CODE } };
+  mount();
+  await toReviewEndpoint();
+  const before = listGets().length;
+  await confirmAndStart();
+  await settle();
+  const alert = screen.getByTestId("import-submit-error");
+  expect(alert.getAttribute("role")).toBe("alert");
+  expect(alert.textContent).toBe("The import could not be started.");
+  expect(document.body.textContent).not.toContain(W2_SERVER);
+  expect(document.body.textContent).not.toContain(W2_CODE);
+  expect(posts()).toHaveLength(1);
+  expect(listGets().length).toBeGreaterThan(before);
+});
