@@ -17,6 +17,10 @@ only at the ingestion start (422 `source_config_invalid`). Now:
 - ROUTE: the create route answers that refusal as 422 with the validator's own code, the same
   code the ingestion start answers for that config (moved earlier, same code), ahead of the
   generic 400 for other validation errors.
+- OUTAGE (FTF-H012-F2): with the secret backend down (nothing listens) or failing (HTTP 500),
+  create through the real route, the real CRUD create and the real secret manager client answers
+  a typed 503 `secret_manager_unavailable`, never an untyped 500, and writes no row and no audit
+  event; only the database session, the project authorization and the audit write are recorded.
 - LEGACY: the ingestion start still parses the stored config (a config stored before this check
   is still refused there); the live proof is tests/integration/test_ftf_h012_p1_s3_ingestion.py.
 
@@ -40,9 +44,16 @@ ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "apps" / "api"))
 
-from packages.litellm_client.secret_manager_integration import build_secret_ref  # noqa: E402
+from fastapi import FastAPI  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
+from packages.litellm_client.secret_manager_integration import (  # noqa: E402
+    OpenBaoConfig,
+    build_secret_ref,
+)
 
+from app.auth.rbac_middleware import AuthenticatedPrincipal, Role  # noqa: E402
 from app.datasets import dataset_source_connection_crud as crud  # noqa: E402
+from app.datasets import dataset_source_connection_routes as routes  # noqa: E402
 from app.datasets import source_postgres as pg  # noqa: E402
 from app.datasets import source_rest as rest  # noqa: E402
 from app.datasets import source_s3 as s3  # noqa: E402
@@ -324,15 +335,15 @@ def _create(source_type: str, config: object) -> tuple[str | None, list[str]]:
     session = _Session()
     try:
         crud.create_dataset_source_connection(
-            session,  # type: ignore[arg-type]
-            _Context(),  # type: ignore[arg-type]
+            session,  # type: ignore[arg-type]  # type: ignore[assignment]
+            _Context(),  # type: ignore[arg-type]  # type: ignore[assignment]
             project_id=uuid.uuid4(),
             source_type=source_type,
             display_name="p5-f1",
             allowed_purposes=["training"],
             security_classification="internal",
             credential="c",
-            connection_config=config,  # type: ignore[arg-type]
+            connection_config=config,  # type: ignore[arg-type]  # type: ignore[assignment]
             secret_manager_config=None,
             actor=crud.ActorInfo(actor_type="user", actor_id="u", request_id="r"),
         )
@@ -434,6 +445,121 @@ TEXT_FAULTS: list[tuple[str, str, str, str]] = [
 ]
 
 
+class _Backend:
+    """A secret backend on a real loopback socket that answers every request with `status`
+    (FTF-H012-F2: a backend that is up but failing), or no listener at all (`status=None`: the
+    backend is down). The secret manager client, its requests and its errors are the real ones."""
+
+    def __init__(self, status: int | None) -> None:
+        import socket
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        self.requests: list[str] = []
+        if status is None:
+            probe = socket.socket()
+            probe.bind(("127.0.0.1", 0))
+            self.port = probe.getsockname()[1]
+            probe.close()  # nothing listens on this port now
+            self.server = None
+            return
+        seen = self.requests
+        code: int = status
+
+        class Handler(BaseHTTPRequestHandler):
+            def _answer(self) -> None:
+                seen.append(f"{self.command} {self.path}")
+                body = b'{"errors":["internal error"]}'
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            do_GET = do_POST = do_PUT = _answer
+
+            def log_message(self, *_a: object) -> None:
+                return
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def config(self) -> OpenBaoConfig:
+        return OpenBaoConfig(address=f"http://127.0.0.1:{self.port}", token="t-not-secret")
+
+    def close(self) -> None:
+        if self.server is not None:
+            self.server.shutdown()
+            self.server.server_close()
+
+
+def outage_problems() -> list[str]:
+    """FTF-H012-F2: create, through the real route, the real CRUD create and the real secret
+    manager client, with the secret backend down or failing. Only the database session, the
+    project authorization and the audit write are recorded instead of performed. The answer is a
+    typed 503 `secret_manager_unavailable`, never an untyped 500; nothing is written."""
+    import contextlib
+
+    found: list[str] = []
+    written: list[str] = []
+    session = _Session()
+
+    @contextlib.contextmanager
+    def session_for(_factory: Any, _ctx: Any) -> Any:
+        yield session
+
+    restores = [
+        _swap(routes, "tenant_scoped_session_for", session_for),
+        _swap(crud, "_authorize_project_or_raise", lambda *a, **k: None),
+        _swap(crud, "write_audit_event", lambda *a, **k: written.append("audit")),
+    ]
+    try:
+        for label, status in (("down (nothing listens)", None), ("failing (HTTP 500)", 500)):
+            backend = _Backend(status)
+            app = FastAPI()
+            app.include_router(
+                routes.build_dataset_source_connection_router(
+                    lambda: None,  # type: ignore[arg-type,return-value]
+                    principal_resolver=lambda _r: AuthenticatedPrincipal("https://i", "admin"),
+                    role_lookup=lambda *_: Role.ORGANIZATION_ADMIN,
+                    secret_manager_config_factory=backend.config,
+                )
+            )
+            client = TestClient(app, raise_server_exceptions=False)
+            session.added.clear()
+            written.clear()
+            org, project = uuid.UUID(int=40), uuid.UUID(int=41)
+            try:
+                answer = client.post(
+                    f"/api/v1/organizations/{org}/projects/{project}/dataset-sources",
+                    json={
+                        "source_type": "s3",
+                        "display_name": "h012-f2",
+                        "allowed_purposes": ["training"],
+                        "security_classification": "internal",
+                        "credential": S3_CREDENTIAL,
+                        "connection_config": S3_CONFIG,
+                    },
+                )
+            finally:
+                backend.close()
+            try:
+                body = answer.json()
+            except ValueError:
+                body = None  # an untyped server error is not JSON
+            if (answer.status_code, body) != (503, {"detail": "secret_manager_unavailable"}):
+                found.append(f"backend {label}: {answer.status_code} {answer.text[:120]}")
+            if session.added or written:
+                found.append(f"backend {label}: wrote {len(session.added)} row(s), {written}")
+            if status is not None and not backend.requests:
+                found.append(f"backend {label}: the secret manager was never asked")
+    finally:
+        for restore in restores:
+            restore()
+    return found
+
+
 def _swap(module: Any, name: str, replacement: Any) -> Callable[[], None]:
     saved = getattr(module, name)
     setattr(module, name, replacement)
@@ -486,6 +612,12 @@ def main() -> int:
     )
     found = gate_problems()
     check("FTF-H012-P5-F1-GATE", f"create refuses before any write ({found[:3]})", not found)
+    found = outage_problems()
+    check(
+        "FTF-H012-F2-OUTAGE",
+        f"create with the secret backend down or failing: typed 503, nothing written ({found})",
+        not found,
+    )
     texts = {
         "routes": ROUTES.read_text(encoding="utf-8"),
         "crud": CRUD.read_text(encoding="utf-8"),
