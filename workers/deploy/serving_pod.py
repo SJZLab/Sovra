@@ -50,6 +50,9 @@ from workers.deploy.adapters.vllm_adapter.serving_config_compiler import (
     compile_serving_inputs,
 )
 from workers.deploy.adapters.vllm_adapter.serving_front import FrontLimits, ServingFront
+from workers.deploy.adapters.vllm_adapter.tool_call_compatibility_validation import (
+    READINESS_CODES,
+)
 from workers.deploy.adapters.vllm_adapter.vllm_serving_controller import (
     ENGINE_HOST,
     ENGINE_MODULE,
@@ -250,22 +253,26 @@ def pod_declaration(api_key_secret_ref: str, engine_port: int, mount: Path) -> S
 TERMINATION_MESSAGE_PATH: Final = "/dev/termination-log"
 TERMINATION_MESSAGE_MAX_BYTES: Final = 4096
 # Every code a serving pod can end with -- the closed set the controller accepts from a pod.
-POD_OUTCOME_CODES: Final = frozenset(VLLM_SERVING_ERROR_CODES) | frozenset(
-    {
-        # FTF-1004-P3: what the pod's own adapter verification can refuse with
-        "adapter_config_invalid",
-        "adapter_rank_mismatch",
-        "adapter_template_mismatch",
-        "adapter_tokenizer_additions_refused",
-        "authentication_required",
-        "serving_config_mismatch",
-        "engine_launch_failed",
-        "engine_exited",
-        "termination_unverified",
-        "startup_timeout",
-        "authentication_not_enforced",
-    }
-)
+POD_OUTCOME_CODES: Final = (
+    frozenset(VLLM_SERVING_ERROR_CODES)
+    | frozenset(
+        {
+            # FTF-1004-P3: what the pod's own adapter verification can refuse with
+            "adapter_config_invalid",
+            "adapter_rank_mismatch",
+            "adapter_template_mismatch",
+            "adapter_tokenizer_additions_refused",
+            "authentication_required",
+            "serving_config_mismatch",
+            "engine_launch_failed",
+            "engine_exited",
+            "termination_unverified",
+            "startup_timeout",
+            "authentication_not_enforced",
+        }
+    )
+    | READINESS_CODES
+)  # FTF-1006-P2b-A2: a never-ready tool deployment ends with its own code
 
 
 def write_termination_message(

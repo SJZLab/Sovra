@@ -599,6 +599,25 @@ def probe_suite() -> None:
     ):
         got = vc.startup_failure_code(probe_obj)  # type: ignore[arg-type]
         check(f"A2: startup_failure_code, {label} -> {want} ({got})", got == want)
+    # the BYOC controller reads a pod's ending only from its closed set (anything else is
+    # engine_exited): every round-trip code is in it, so a BYOC record keeps the cause too
+    from types import SimpleNamespace
+
+    from workers.deploy import byoc_serving, serving_pod
+
+    check(
+        f"A2: every round-trip code is a pod outcome the BYOC controller accepts ({sorted(tcv.READINESS_CODES - serving_pod.POD_OUTCOME_CODES)})",
+        tcv.READINESS_CODES <= serving_pod.POD_OUTCOME_CODES,
+    )
+    for ending in ("tool_call_in_text", "tool_result_not_consumed"):
+        reader = SimpleNamespace(
+            _provider=SimpleNamespace(
+                termination_message=lambda _lease, e=ending: json.dumps({"outcome": e}),
+                get_logs_now=lambda _lease: SimpleNamespace(text=""),
+            )
+        )
+        got = byoc_serving.ByocServingController._pod_code(reader, "lease-1")  # type: ignore[arg-type]
+        check(f"A2: the BYOC controller reads the pod's {ending} as itself ({got})", got == ending)
 
 
 def library_suite() -> None:
