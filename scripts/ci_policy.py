@@ -30,6 +30,7 @@ Stdlib only: the classify/verdict jobs install nothing.
 from __future__ import annotations
 
 import argparse
+import ast
 import collections
 import datetime as _dt
 import difflib
@@ -134,6 +135,90 @@ def _module_prefixes(test_text: str, test_path: str = "") -> set[str]:
     return prefixes - SELECT_IGNORED_MODULES
 
 
+def _path_value(node: ast.expr, env: dict[str, tuple[str, ...]], here: tuple[str, ...]):
+    """The repo-relative path parts a simple path expression evaluates to, or None.
+
+    Understood: `Path(__file__)`, `.resolve()`, `.absolute()`, `.parent`, `.parents[N]`,
+    `.with_name("x")`, `.joinpath("a", "b")`, `<path> / "a/b"`, and names bound to such paths
+    earlier at module level. Anything else -- or a path that climbs above the repository root, or
+    uses `..` -- is not resolved."""
+    if isinstance(node, ast.Name):
+        return env.get(node.id)
+    if isinstance(node, ast.Call):
+        func = node.func
+        if (
+            isinstance(func, ast.Name)
+            and func.id == "Path"
+            and len(node.args) == 1
+            and isinstance(node.args[0], ast.Name)
+            and node.args[0].id == "__file__"
+        ):
+            return here
+        if not isinstance(func, ast.Attribute) or node.keywords:
+            return None
+        base = _path_value(func.value, env, here)
+        literals = [a.value for a in node.args if isinstance(a, ast.Constant)]
+        if base is None or len(literals) != len(node.args):
+            return None
+        if func.attr in ("resolve", "absolute") and not node.args:
+            return base
+        if func.attr == "with_name" and len(literals) == 1 and isinstance(literals[0], str):
+            return _join(base[:-1], literals[0]) if base else None
+        if func.attr == "joinpath" and literals and all(isinstance(x, str) for x in literals):
+            return _join(base, *literals)
+        return None
+    if isinstance(node, ast.Attribute) and node.attr == "parent":
+        base = _path_value(node.value, env, here)
+        return base[:-1] if base else None
+    if (
+        isinstance(node, ast.Subscript)
+        and isinstance(node.value, ast.Attribute)
+        and node.value.attr == "parents"
+        and isinstance(node.slice, ast.Constant)
+        and isinstance(node.slice.value, int)
+    ):
+        base = _path_value(node.value.value, env, here)
+        up = node.slice.value + 1
+        return base[:-up] if base is not None and 0 < up <= len(base) else None
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+        base = _path_value(node.left, env, here)
+        if base is not None and isinstance(node.right, ast.Constant):
+            if isinstance(node.right.value, str):
+                return _join(base, node.right.value)
+    return None
+
+
+def _join(base: tuple[str, ...], *parts: str):
+    segments = [seg for part in parts for seg in part.split("/") if seg not in ("", ".")]
+    return None if ".." in segments else (*base, *segments)
+
+
+def _read_paths(test_text: str, test_path: str) -> set[str]:
+    """GOV-F18: repository files a test reads through simple module-level path constants
+    (`ROOT = Path(__file__).resolve().parents[2]`, `INVENTORY = ROOT / "infra/x.yaml"`), so a
+    change to such a file selects the job that runs the test, though the test never spells the
+    file's whole path. Only file-like paths (a name with a suffix) count: a bare directory such as
+    the repository root would select the job for every change under it."""
+    try:
+        tree = ast.parse(test_text)
+    except (SyntaxError, ValueError):
+        return set()
+    here = tuple(seg for seg in test_path.split("/") if seg)
+    env: dict[str, tuple[str, ...]] = {}
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+            target, value = stmt.targets[0], stmt.value
+        elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+            target, value = stmt.target, stmt.value
+        else:
+            continue
+        if isinstance(target, ast.Name):
+            resolved = _path_value(value, env, here)
+            if resolved is not None:
+                env[target.id] = resolved
+    return {"/".join(parts) for parts in env.values() if parts and "." in parts[-1]}
+
+
 def select_jobs(
     files: list[str],
     workflow_text: str,
@@ -145,9 +230,10 @@ def select_jobs(
     """Integration jobs a pull request runs -> (selected, unknown `ci-run:` names).
 
     A job is selected when (a) its block in ci.yml is new or changed, (b) its block names a changed
-    file, (c) a test file its block runs names a changed source module, or (d) the PR body lists
-    it on a `ci-run:` line. Everything else waits for the nightly full run on main. Selection can
-    only add jobs to the gate; it never removes a gate check."""
+    file, (c) a test file its block runs names a changed source module or (GOV-F18) reads a changed
+    file through a module-level path constant, or (d) the PR body lists it on a `ci-run:` line.
+    Everything else waits for the nightly full run on main. Selection can only add jobs to the
+    gate; it never removes a gate check."""
     _, head_blocks = _job_blocks(workflow_text)
     base_blocks = _job_blocks(base_workflow_text)[1] if base_workflow_text is not None else None
     sources = [re.sub(r"\.(?:py|tsx?|jsx?)$", "", f) for f in files]
@@ -161,11 +247,17 @@ def select_jobs(
             selected.add(job)
             continue
         prefixes: set[str] = set()
+        reads: set[str] = set()
         for test in sorted(set(TEST_PATH.findall(block))):
             try:
-                prefixes |= _module_prefixes((root / test).read_text(encoding="utf-8"), test)
+                text = (root / test).read_text(encoding="utf-8")
             except (OSError, UnicodeDecodeError):
                 continue
+            prefixes |= _module_prefixes(text, test)
+            reads |= _read_paths(text, test)
+        if any(f in reads for f in files):
+            selected.add(job)
+            continue
         if any(
             s == p or s.startswith(p + "/") or p.startswith(s + "/")
             for s in sources
@@ -283,10 +375,16 @@ def cmd_classify(args: argparse.Namespace) -> int:
 
 # A slice id may carry a letter (P2a), a named sub-slice (P4c-B, P4c-B2) and a fix suffix
 # (P2-F1). Each is its own item: "FTF-0809-P2a" must not read as "FTF-0809-P2" (2026-12-02: an
-# open P2a pull request made the P2 pull request fail as a duplicate). An id that continues with
-# characters this pattern does not know falls back to the parent id.
+# open P2a pull request made the P2 pull request fail as a duplicate). GOV-F18: an id may also
+# carry more hyphenated words before that suffix (FTF-TEST-PYTEST-F1, FTF-BYOC-KIND-F3); they are
+# part of the id up to the first word that starts a suffix (F<n>, P<n>[x], A<n>, UI), so
+# "FTF-TEST-PYTEST-F1" and "FTF-TEST-TMPDIR-F1" are distinct items, not both "FTF-TEST"
+# (2026-12-18: the first collided with an open pull request for the second).
+_ITEM_SUFFIX = r"(?:F\d+|P\d+[A-Z]?(?:-[A-Z]\d?)?(?:-F\d+)?|A\d+|UI)"
+_ITEM_SUFFIX_START = r"(?:F\d+|P\d+[A-Z]?|A\d+|UI)(?![0-9A-Z])"
 ITEM_ID = re.compile(
-    r"FTF-[0-9A-Z]+(?:-(?:F\d+|P\d+[A-Z]?(?:-[A-Z]\d?)?(?:-F\d+)?|UI))?(?![0-9A-Z])", re.I
+    rf"FTF-[0-9A-Z]+(?:-(?!{_ITEM_SUFFIX_START})[0-9A-Z]+)*(?:-{_ITEM_SUFFIX})?(?![0-9A-Z])",
+    re.I,
 )
 
 # Control-plane / governance files a [relay] PR must never change (CLAUDE.md "Relay is
