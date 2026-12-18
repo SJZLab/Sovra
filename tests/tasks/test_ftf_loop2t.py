@@ -430,6 +430,7 @@ def part_f() -> None:
             "\\\\evil.example",
             "/ evil",
             "/\tevil",
+            "/\x7fevil",
             "projects",
         ):
             try:
