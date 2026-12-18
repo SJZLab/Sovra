@@ -42,6 +42,7 @@ import os
 import random
 import subprocess
 import sys
+import tracemalloc
 from dataclasses import FrozenInstanceError, replace
 from pathlib import Path
 from typing import Any
@@ -49,6 +50,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT))
 
+from workers.data import group_aware_split_engine as engine  # noqa: E402
 from workers.data.group_aware_split_engine import (  # noqa: E402
     ROLES,
     STRATEGY,
@@ -1101,6 +1103,238 @@ def test_verify_manifest_list_entry_with_consistent_counts() -> None:
         (("a", "train", "g"),), counts=_one_record_counts("train"), status="insufficient"
     )
     verify_manifest(ok)
+
+
+# -- FTF-0517-F1: bounded-memory verify_manifest ------------------------------------------------
+
+
+def _reference_verify(manifest: SplitManifest) -> None:
+    """The certified exact verifier, copied as it was before FTF-0517-F1 (full JSON hash, one
+    dict per record and per group). The differential below holds the new one to it."""
+    if manifest.manifest_sha256 != compute_manifest_sha256(manifest):
+        raise SplitEngineError("manifest hash does not match its content")
+    roles_in_group: dict[str, set[str]] = {}
+    role_by_record: dict[str, str] = {}
+    group_by_record: dict[str, str] = {}
+    for record_id, role, group_id in manifest.assignments:
+        if role not in ROLES:
+            raise SplitEngineError("manifest has an unknown role")
+        roles_in_group.setdefault(group_id, set()).add(role)
+        role_by_record[record_id] = role
+        group_by_record[record_id] = group_id
+    if any(len(roles) > 1 for roles in roles_in_group.values()):
+        raise SplitEngineError("a group crosses a split boundary")
+    if len(role_by_record) != len(manifest.assignments):
+        raise SplitEngineError("manifest has a duplicate record_id")
+    tally: dict[str, tuple[int, set[str]]] = {role: (0, set()) for role in ROLES}
+    for record_id, role in role_by_record.items():
+        count, groups = tally[role]
+        tally[role] = (count + 1, groups | {group_by_record[record_id]})
+    counts = tuple((role, tally[role][0], len(tally[role][1])) for role in ROLES)
+    if manifest.counts != counts:
+        raise SplitEngineError("manifest counts do not match its assignments")
+    status = "insufficient" if any(c == 0 for _, c, _ in counts) else "ready"
+    if manifest.status != status:
+        raise SplitEngineError("manifest status does not match its counts")
+
+
+def _outcome(fn: Any, manifest: SplitManifest) -> str:
+    try:
+        fn(manifest)
+    except SplitEngineError as exc:
+        return str(exc)
+    return "accepted"
+
+
+_ODD = ["a", "é", "日本", "\U0001f600", '"q"', "back\\slash", "tab\t", "nul\x00", "\ud800", " "]
+
+
+def _text(rng: random.Random, n: int) -> str:
+    return "".join(
+        rng.choice(_ODD) if rng.random() < 0.3 else rng.choice("abcxyz09") for _ in range(n)
+    )
+
+
+def _random_manifest(rng: random.Random, size: int) -> SplitManifest:
+    groups = [_text(rng, rng.randint(1, 6)) + str(i) for i in range(max(1, size // 3))]
+    role_of = {g: rng.choice(ROLES) for g in groups}
+    ids = sorted({_text(rng, rng.randint(1, 8)) + f"#{i}" for i in range(size)})
+    assignments = []
+    for rid in ids:
+        g = rng.choice(groups)
+        assignments.append((rid, role_of[g], g))
+    base = SplitManifest(
+        strategy=STRATEGY,
+        seed=_text(rng, 5),
+        ratios=(70, 10, 10, 10),
+        cutoff=rng.choice([None, 0, 1700000000]),
+        assignments=tuple(assignments),
+        counts=(),
+        status="",
+        manifest_sha256="",
+    )
+    return rebuilt(base, tuple(assignments))
+
+
+def test_f1_streamed_hash_equals_the_manifest_hash() -> None:
+    """FTF-0517-F1 HASH: the streamed hash is compute_manifest_sha256's, byte for byte, on odd
+    text (escapes, non-BMP, NUL, a lone surrogate) and across the chunk boundary."""
+    rng = random.Random(517)
+    chunk = engine._HASH_CHUNK
+    bad = []
+    for size in (0, 1, 2, 7, chunk - 1, chunk, chunk + 1, 2 * chunk + 3):
+        for _ in range(3 if size < 100 else 1):
+            m = _random_manifest(rng, size)
+            if engine._stream_manifest_sha256(m) != compute_manifest_sha256(m):
+                bad.append(size)
+    check("F1-HASH", f"streamed hash == compute_manifest_sha256 at every size ({bad})", not bad)
+
+
+def _faults(rng: random.Random, m: SplitManifest) -> list[tuple[str, SplitManifest]]:
+    """One defect each, everything else consistent (counts and hash rebuilt unless the defect
+    is the counts or the hash)."""
+    a = list(m.assignments)
+    out: list[tuple[str, SplitManifest]] = [("valid", m)]
+    out.append(("tampered hash", replace(m, manifest_sha256="0" * 64)))
+    if a:
+        i = rng.randrange(len(a))
+        rid, role, gid = a[i]
+        unknown = [*a]
+        unknown[i] = (rid, "heldout_test", gid)
+        out.append(("unknown role", rebuilt(m, tuple(unknown))))
+        dup = sorted([*a, (rid, role, gid)])
+        out.append(("duplicate record_id", rebuilt(m, tuple(dup))))
+        other = next(r for r in ROLES if r != role)
+        crossing = sorted([*a, (rid + "\uffff", other, gid)])
+        out.append(("crossing group", rebuilt(m, tuple(crossing))))
+        counts = list(m.counts)
+        j = ROLES.index(role)
+        counts[j] = (role, counts[j][1] + 1, counts[j][2])
+        out.append(("record count", replace(m, counts=tuple(counts))))
+        counts = list(m.counts)
+        counts[j] = (role, counts[j][1], counts[j][2] - 1)
+        out.append(("group count", replace(m, counts=tuple(counts))))
+        flipped = "ready" if m.status == "insufficient" else "insufficient"
+        out.append(("status", replace(m, status=flipped)))
+    return out
+
+
+def test_f1_differential_against_the_certified_verifier() -> None:
+    """FTF-0517-F1 DIFF: over 400 random sorted manifests and one defect each (tampered hash,
+    unknown role, duplicate record_id, a crossing group, a record or group count, status),
+    the new verifier gives the certified verifier's exact outcome (accepted, or the same
+    message)."""
+    rng = random.Random(5170)
+    differing = []
+    cases = 0
+    for _ in range(400):
+        m = _random_manifest(rng, rng.choice([1, 2, 5, 30, 120]))
+        for label, case in _faults(rng, m):
+            cases += 1
+            want, got = _outcome(_reference_verify, case), _outcome(verify_manifest, case)
+            if want != got:
+                differing.append((label, want, got))
+    check(
+        "F1-DIFF",
+        f"{cases} cases: new verify_manifest == the certified one ({differing[:3]})",
+        not differing and cases > 2000,
+    )
+
+
+def test_f1_assignments_must_be_in_record_id_order() -> None:
+    """FTF-0517-F1 ORDER: the contract now requires strictly ascending record_id (every
+    producer sorts). An out-of-order manifest whose hash, counts and status all match is
+    refused with its own code; the certified verifier accepted it."""
+    rng = random.Random(51701)
+    m = _random_manifest(rng, 40)
+    shuffled = list(m.assignments)
+    shuffled[0], shuffled[-1] = shuffled[-1], shuffled[0]
+    out = rebuilt(m, tuple(shuffled))
+    check(
+        "F1-ORDER",
+        f"an out-of-order manifest is refused: {_outcome(verify_manifest, out)!r} "
+        f"(certified verifier: {_outcome(_reference_verify, out)!r})",
+        _outcome(verify_manifest, out) == "manifest assignments are not in record_id order"
+        and _outcome(_reference_verify, out) == "accepted",
+    )
+    produced = allocate_splits(spec(), many(50))
+    check(
+        "F1-ORDER",
+        "allocate_splits' manifest is in record_id order and verifies",
+        [a[0] for a in produced.assignments] == sorted(a[0] for a in produced.assignments)
+        and _outcome(verify_manifest, produced) == "accepted",
+    )
+
+
+def test_f1_a_digest_collision_never_refuses_a_valid_manifest() -> None:
+    """FTF-0517-F1 COLLISION: with group digests forced to collide (every group id maps to one
+    of three values), valid manifests are still accepted (the exact confirm pass), and a real
+    crossing group, a wrong group count and a wrong record count are still refused with the
+    certified messages."""
+    real = engine._group_digest
+    setattr(engine, "_group_digest", lambda group_id: len(group_id) % 3)  # noqa: B010
+    try:
+        rng = random.Random(51702)
+        differing = []
+        for _ in range(150):
+            m = _random_manifest(rng, rng.choice([5, 30, 90]))
+            for label, case in _faults(rng, m):
+                want, got = _outcome(_reference_verify, case), _outcome(verify_manifest, case)
+                if want != got:
+                    differing.append((label, want, got))
+    finally:
+        setattr(engine, "_group_digest", real)  # noqa: B010
+    check(
+        "F1-COLLISION",
+        f"colliding digests: every outcome is the certified verifier's ({differing[:3]})",
+        not differing,
+    )
+    # A collision confined to one role (two train groups on one digest, no cross-role
+    # collision): the digest count is one short for train, and only the exact recount on a
+    # count mismatch keeps the valid manifest from being refused.
+    records = [rec(f"r{i:03d}", f"k{i}") for i in range(60)]
+    manifest = allocate_splits(spec(), records)
+    train_groups = sorted({g for _, role, g in manifest.assignments if role == "train"})
+    pair = set(train_groups[:2])
+    setattr(  # noqa: B010
+        engine, "_group_digest", lambda group_id: 0 if group_id in pair else real(group_id)
+    )
+    try:
+        outcome = _outcome(verify_manifest, manifest)
+    finally:
+        setattr(engine, "_group_digest", real)  # noqa: B010
+    check(
+        "F1-COLLISION",
+        f"two train groups on one digest, no cross-role collision: {outcome!r} (certified: "
+        f"{_outcome(_reference_verify, manifest)!r})",
+        len(pair) == 2
+        and outcome == "accepted"
+        and _outcome(_reference_verify, manifest) == "accepted",
+    )
+
+
+def test_f1_verifier_memory_per_record() -> None:
+    """FTF-0517-F1 MEMORY: beyond the manifest, the verifier's Python allocations peak at about
+    57 B per record (one 128-bit digest packed with its role, in a list), checked at 50,000
+    records against a 64 B bound; the certified verifier's dicts and JSON text cost several
+    times that."""
+    n = 50_000
+    records = [rec(f"r{i:06d}", f"g{i // 2}") for i in range(n)]
+    tracemalloc.start()
+    manifest = allocate_splits(spec(), records)
+    peaks = {}
+    for name, fn in (("new", verify_manifest), ("certified", _reference_verify)):
+        tracemalloc.reset_peak()
+        base = tracemalloc.get_traced_memory()[0]
+        fn(manifest)
+        peaks[name] = (tracemalloc.get_traced_memory()[1] - base) / n
+    tracemalloc.stop()
+    check(
+        "F1-MEMORY",
+        f"verify_manifest peaks at {peaks['new']:.1f} B per record (limit 64 B; the certified "
+        f"verifier {peaks['certified']:.1f} B)",
+        peaks["new"] <= 64 < peaks["certified"],
+    )
 
 
 def main() -> int:
