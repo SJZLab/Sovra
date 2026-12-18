@@ -186,6 +186,7 @@ SOURCES = {
     "helm_inventory": INTERNAL / "helm/dependency-inventory.yaml",
     "component_maintenance": ROOT / "spec/component-maintenance.yaml",
     "third_party_licenses": ROOT / "spec/third-party-licenses.yaml",
+    "mlflow_requirements": INTERNAL / "mlflow/requirements.txt",
     "init": INIT_DB,
     "hba": PG_HBA,
     "redis": INTERNAL / "redis/start.sh",
@@ -409,6 +410,11 @@ def check_static(t: Texts) -> list[str]:
         yaml.safe_load(t["component_maintenance"]),
         yaml.safe_load(t["third_party_licenses"]),
         "S26",
+        {
+            "infra/internal/compose.yaml": t["compose"],
+            "infra/internal/openbao/Dockerfile": t.get("dockerfile:openbao", ""),
+            "infra/internal/mlflow/requirements.txt": t["mlflow_requirements"],
+        },
     ):
         check("S26", False, finding.removeprefix("S26: "))
     services: dict[str, Any] = compose.get("services") or {}
@@ -2612,6 +2618,25 @@ FAULTS: list[tuple[str, Callable[[Texts], Texts], str]] = [
         "the inventory's schema_version is not 1",
         _sub("inventory", "schema_version: 1", "schema_version: 2"),
         "S01",
+    ),
+    (
+        "the shared/isolated check no longer reads the inventory's placement",
+        _sub(f"reader:{inventory_readers.SUPPORT}", 'entry.get("placement")', "entry.get('kind')"),
+        "S25",
+    ),
+    (
+        "redis is bumped past 7.2 (no longer BSD-3-Clause) and the registry is not",
+        _sub("compose", "# 7.2.13-alpine", "# 8.0.2-alpine"),
+        "S26",
+    ),
+    (
+        "a licence source that is not the file at the pinned version",
+        _sub(
+            "third_party_licenses",
+            "https://raw.githubusercontent.com/python/cpython/3.11/LICENSE",
+            "x",
+        ),
+        "S26",
     ),
     (
         "the schema no longer pins schema_version",

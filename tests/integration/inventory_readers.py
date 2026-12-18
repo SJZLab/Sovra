@@ -43,7 +43,7 @@ READERS: dict[str, tuple[str, str]] = {
     "entries[].declared_by": (PLACEMENT, "check_static"),
     "entries[].provided_by": (PRODUCTION, "check_inventory"),
     "entries[].serves": (SUPPORT, "support_findings"),
-    "entries[].placement": (PLACEMENT, "check_static"),
+    "entries[].placement": (SUPPORT, "_status_findings"),
     "entries[].compose_services": (PLACEMENT, "check_static"),
     "entries[].image": (PLACEMENT, "check_static"),
     "entries[].auth.method": (PLACEMENT, "check_static"),
@@ -65,12 +65,12 @@ READERS: dict[str, tuple[str, str]] = {
     "entries[].availability.recovery": (P2C_MA, "ma1_inventory"),
     "entries[].availability.data": (P2C_MA, "ma1_inventory"),
     "entries[].availability.proven_by": (P2C_MA, "ma1_inventory"),
-    "entries[].envelope.*.cpu_percent": (PLACEMENT, "envelope_ceilings"),
-    "entries[].envelope.*.memory_mib": (PLACEMENT, "envelope_ceilings"),
-    "entries[].envelope.*.connections": (PLACEMENT, "envelope_ceilings"),
-    "entries[].envelope.*.basis.cpu_percent": (P3A, "p3a4_envelope"),
-    "entries[].envelope.*.basis.memory_mib": (P3A, "p3a4_envelope"),
-    "entries[].envelope.*.basis.connections": (P3A, "p3a4_envelope"),
+    "entries[].envelope.*.cpu_percent": (P3A, "p3a4_envelope"),
+    "entries[].envelope.*.memory_mib": (P3A, "p3a4_envelope"),
+    "entries[].envelope.*.connections": (P3A, "p3a4_envelope"),
+    "entries[].envelope.*.basis.cpu_percent": (PLACEMENT, "envelope_ceilings"),
+    "entries[].envelope.*.basis.memory_mib": (PLACEMENT, "envelope_ceilings"),
+    "entries[].envelope.*.basis.connections": (PLACEMENT, "envelope_ceilings"),
     "entries[].factory_reachable": (PLACEMENT, "check_static"),
     "entries[].backup": (P3B, "p3b4_docs"),
     "entries[].license": (READERS_FILE, "license_findings"),
@@ -102,12 +102,12 @@ def schema_leaves(schema: dict[str, Any]) -> list[str]:
         if node.get("type") == "object":
             props = node.get("properties") or {}
             extra = node.get("additionalProperties")
+            if isinstance(extra, dict) and resolve(extra).get("type") == "object":
+                walk(extra, f"{path}.*")
             if props:
                 for name, child in props.items():
                     walk(child, f"{path}.{name}" if path else name)
-                return
-            if isinstance(extra, dict) and resolve(extra).get("type") == "object":
-                walk(extra, f"{path}.*")
+            if props or (isinstance(extra, dict) and resolve(extra).get("type") == "object"):
                 return
         out.append(path)
 
@@ -116,13 +116,33 @@ def schema_leaves(schema: dict[str, Any]) -> list[str]:
 
 
 @functools.lru_cache(maxsize=32)
-def _functions(source: str) -> dict[str, str]:
+def _functions(source: str) -> dict[str, frozenset[str]]:
+    """Each top-level function's keys READ by name: `x["k"]`, `x.get("k")` / `.pop` /
+    `.setdefault`, or a literal tuple or list of names a `for` or comprehension iterates (then read
+    as `x[name]`). A name only in a message, a dict being built or a comparison is not a read."""
     tree = ast.parse(source)
-    return {
-        n.name: ast.get_source_segment(source, n) or ""
-        for n in tree.body
-        if isinstance(n, ast.FunctionDef)
-    }
+    out: dict[str, frozenset[str]] = {}
+    for fn in tree.body:
+        if not isinstance(fn, ast.FunctionDef):
+            continue
+        keys: set[str] = set()
+        for n in ast.walk(fn):
+            if isinstance(n, ast.Subscript) and isinstance(n.slice, ast.Constant):
+                keys.add(str(n.slice.value))
+            elif (
+                isinstance(n, ast.Call)
+                and isinstance(n.func, ast.Attribute)
+                and n.func.attr in ("get", "pop", "setdefault")
+                and n.args
+                and isinstance(n.args[0], ast.Constant)
+            ):
+                keys.add(str(n.args[0].value))
+            elif isinstance(n, ast.For | ast.comprehension) and isinstance(
+                n.iter, ast.Tuple | ast.List
+            ):
+                keys.update(str(e.value) for e in n.iter.elts if isinstance(e, ast.Constant))
+        out[fn.name] = frozenset(keys)
+    return out
 
 
 def reader_findings(
@@ -149,11 +169,11 @@ def reader_findings(
                     f"{tag}: {leaf} is mapped to the schema's const, which it no longer has"
                 )
             continue
-        body = _functions(sources.get(path, "")).get(func)
+        reads = _functions(sources.get(path, "")).get(func)
         key = leaf.rsplit(".", 1)[-1].removesuffix("[]")
-        if body is None:
+        if reads is None:
             found.append(f"{tag}: {leaf}'s reader {path}:{func} does not exist")
-        elif f'"{key}"' not in body and f"'{key}'" not in body:
+        elif key not in reads:
             found.append(f"{tag}: {leaf}'s reader {path}:{func} no longer reads {key!r}")
     return found
 
@@ -179,7 +199,7 @@ def expected_license(
         )
         if node is None:
             return None
-        return components.get(node["component"]) if "component" in node else node.get("spdx")
+        return node.get("spdx")
     if owner in components and entry.get("kind") in COMPONENT_KINDS:
         return components[owner]
     if owner == "factory" and entry.get("provision") != "provided":
@@ -192,9 +212,13 @@ def license_findings(
     components_doc: dict[str, Any],
     registry: dict[str, Any],
     tag: str,
+    pin_texts: dict[str, str] | None = None,
 ) -> list[str]:
-    """S26: every entry of every inventory states the licence its registry records; every
-    registered third-party licence names its upstream source."""
+    """S26: every entry of every inventory states the licence its registry records. Every
+    registered licence other than the repository's own names its upstream licence file at the
+    pinned version (an https URL naming `version`), and its `pin` is still what `pinned_in` pins
+    (on the image's own line); a reused component's also equals spec/component-maintenance.yaml."""
+    pin_texts = pin_texts or {}
     components = {
         c["component_key"]: c["spdx_license_id"]
         for c in components_doc.get("component_maintenance_records", [])
@@ -202,11 +226,23 @@ def license_findings(
     found: list[str] = []
     for group in ("images", "builds"):
         for name, node in (registry.get(group) or {}).items():
-            if "component" in node:
-                if node["component"] not in components:
-                    found.append(f"{tag}: {name} names an unknown component {node['component']}")
-            elif not (node.get("spdx") and node.get("source")):
-                found.append(f"{tag}: {name} has no licence or no upstream source")
+            spdx, version, source = node.get("spdx"), node.get("version"), node.get("source", "")
+            if "component" in node and components.get(node["component"]) != spdx:
+                found.append(
+                    f"{tag}: {name} states {spdx!r}, the component record "
+                    f"{components.get(node['component'])!r}"
+                )
+            if spdx == "proprietary":
+                continue
+            if not (spdx and version and source.startswith("https://") and version in source):
+                found.append(f"{tag}: {name} has no licence file at its pinned version {version!r}")
+                continue
+            pin, where = node.get("pin", ""), node.get("pinned_in", "")
+            lines = pin_texts.get(where, "").splitlines()
+            if group == "images":
+                lines = [ln for ln in lines if f"{name}@sha256:" in ln]
+            if not pin or version not in pin or not any(pin in ln for ln in lines):
+                found.append(f"{tag}: {name}: {where} no longer pins {pin!r}")
     for label, inv in sorted(inventories.items()):
         for entry in inv.get("entries", []):
             want = expected_license(entry, components, registry)
