@@ -19,9 +19,32 @@
 #             renders) into the writable volume mounted at /sovra-config (the root is read-only);
 #   health -- the readiness probe: the cluster answers SERVING over mTLS on the internal frontend.
 set -eu
+# FTF-H027-F5 (Control-plane ruling 2026-12-18): no Temporal archival ships. The pinned image's
+# config template turns cluster archival (history and visibility, a filestore provider) on; only the
+# namespace defaults are off, so one namespace API call could archive histories to the container's
+# disk. Exactly those two state lines are set to "disabled" before the entrypoint renders the
+# template. A template that is not the pinned image's, or an edit that does not give the expected
+# result, stops the start (fails closed). tests/tasks/test_ftf_h027_f5.py pins this.
+TEMPORAL_TEMPLATE_SHA256=80419b23c3f12a0b62c4b00e2b25644015d711e233481c19a140b7ba33846fe3
+TEMPORAL_TEMPLATE_DISABLED_SHA256=01d5669803b743fdcf9d2456f5b01738358e11b8796abeafb2db3cfa339626de
+disable_archival() {
+	t="$1/config_template.yaml"
+	printf '%s  %s\n' "$TEMPORAL_TEMPLATE_SHA256" "$t" | sha256sum -c -s - || {
+		echo "temporal: $t is not the pinned image's template; refusing to start with archival unknown" >&2
+		exit 1
+	}
+	sed '/^archival:$/,/^namespaceDefaults:$/ s/^    state: "enabled"$/    state: "disabled"/' "$t" >"$t.sovra"
+	printf '%s  %s\n' "$TEMPORAL_TEMPLATE_DISABLED_SHA256" "$t.sovra" | sha256sum -c -s - || {
+		rm -f "$t.sovra"
+		echo "temporal: cluster archival could not be disabled in $t; refusing to start" >&2
+		exit 1
+	}
+	mv -f "$t.sovra" "$t"
+}
 T=/etc/sovra/temporal-tls
 if [ "${1:-}" = config ]; then
 	cp -R /etc/temporal/config/. /sovra-config/
+	disable_archival /sovra-config
 	exit 0
 fi
 if [ "${1:-}" = health ]; then

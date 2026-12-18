@@ -7088,6 +7088,28 @@ def temporal_live() -> None:
         and not al.get("without_cert", "").endswith(":04"),
         api,
     )
+    # L26 (FTF-H027-F5, Control-plane ruling 2026-12-18): the running server's effective config
+    # (the docker.yaml its entrypoint rendered from the template the init container edited) has
+    # cluster archival disabled for history and visibility, and the namespace defaults disabled.
+    rendered = kube(
+        "exec", "deploy/temporal", "-c", "temporal", "--", "cat", "/etc/temporal/config/docker.yaml"
+    )
+    doc = yaml.safe_load(rendered.stdout) if rendered.returncode == 0 else {}
+    doc = doc or {}
+    archival = doc.get("archival") or {}
+    defaults = (doc.get("namespaceDefaults") or {}).get("archival") or {}
+    states = {
+        "history": (archival.get("history") or {}).get("state"),
+        "visibility": (archival.get("visibility") or {}).get("state"),
+        "namespace_history": (defaults.get("history") or {}).get("state"),
+        "namespace_visibility": (defaults.get("visibility") or {}).get("state"),
+    }
+    live_check(
+        "L26",
+        f"the running Temporal server's rendered config has archival disabled, cluster and namespace defaults ({states})",
+        rendered.returncode == 0 and set(states.values()) == {"disabled"},
+        rendered.stderr[-400:],
+    )
     client = f"{RELEASE}-temporal-tls-factory-api"
     other = f"{RELEASE}-tls-mlflow"
     health = (

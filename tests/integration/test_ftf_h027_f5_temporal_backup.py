@@ -21,6 +21,11 @@ temporalio/auto-setup on Postgres 16, CI job temporal-history-integration):
      complete coverage.
   B5 each backup restores into a fresh database with the same tables and the same row counts as
      the source.
+  B6 (ruling 2026-12-18) the pinned temporalio/server image, through the shipped
+     infra/internal/temporal/start.sh's archival-off block and the image's own template rendering,
+     runs with cluster archival (history, visibility) and the namespace defaults disabled. The
+     running placements read the same from their live server (test_internal_placement.py P19,
+     test_internal_production.py L26).
 
 Exclusions (the 2026-12-17 ruling, pinned by tests/tasks/test_ftf_h027_f5.py): no dead-letter
 queue, Temporal UI or archival export ships. When FTF-0801 runs the product's own workflows, this
@@ -178,6 +183,45 @@ def plain_sql(dump: Path) -> bytes:
     return done.stdout
 
 
+TEMPORAL_SERVER_IMAGE = (
+    "temporalio/server@sha256:16de74d893e813053b82551eb4463c795b368d2029520b4c8fe2e47e1c336bb9"
+)
+
+
+def archival_rendered() -> tuple[dict[str, object], str]:
+    """B6 (A): the pinned temporalio/server image with the SHIPPED compact start.sh's archival-off
+    block, then the image's own entrypoint rendering (dockerize over config_template.yaml), read
+    back: the effective config a started server runs with."""
+    import yaml
+
+    text = (ROOT / "infra/internal/temporal/start.sh").read_text(encoding="utf-8")
+    start = text.index("TEMPORAL_TEMPLATE_SHA256=")
+    block = text[start : text.index("\n}\n", start) + 3]
+    script = (
+        block
+        + "disable_archival /etc/temporal/config\n"
+        + "dockerize -template /etc/temporal/config/config_template.yaml:/tmp/docker.yaml\n"
+        + "cat /tmp/docker.yaml\n"
+    )
+    done = subprocess.run(
+        ["docker", "run", "--rm", "--entrypoint", "sh", TEMPORAL_SERVER_IMAGE, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    if done.returncode != 0:
+        return {}, done.stderr[-400:]
+    doc = yaml.safe_load(done.stdout) or {}
+    archival = doc.get("archival") or {}
+    defaults = (doc.get("namespaceDefaults") or {}).get("archival") or {}
+    return {
+        "history": (archival.get("history") or {}).get("state"),
+        "visibility": (archival.get("visibility") or {}).get("state"),
+        "namespace_history": (defaults.get("history") or {}).get("state"),
+        "namespace_visibility": (defaults.get("visibility") or {}).get("state"),
+    }, ""
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--pg-dsn", default=os.environ.get("SOVRA_TEMPORAL_PG_DSN"))
@@ -252,6 +296,12 @@ def main() -> None:
         f"the dumps are real: the history table's rows are in them ({len(plain['temporal'])} bytes)",
         b"history_node" in plain["temporal"]
         and b"executions_visibility" in plain["temporal_visibility"],
+    )
+    states, error = archival_rendered()
+    check(
+        "B6",
+        f"the pinned Temporal server image, started through the shipped start.sh's archival-off block and its own template rendering, runs with archival disabled: cluster history and visibility and the namespace defaults ({states or error})",
+        bool(states) and set(states.values()) == {"disabled"},
     )
     for path in sorted(work.rglob("*"), reverse=True):
         path.unlink() if path.is_file() else path.rmdir()

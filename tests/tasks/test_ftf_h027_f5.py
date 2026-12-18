@@ -16,6 +16,11 @@ image or inventory entry is RED here until it is reviewed into these pins.
      inventory.
   X5 no archival, dead-letter-queue or history-export setting in any shipped infra file (compose
      files, chart templates and files, Temporal start and schema scripts, inventories).
+  X6 both Temporal start scripts carry the same block that turns the pinned image's cluster archival
+     (history and visibility) off -- the image's template hash, the anchored edit of exactly its
+     two state lines and the hash of the result -- and call it where the template is rendered.
+  X7 that block fails closed: on a template that is not the pinned image's it stops the start and
+     changes nothing.
   B1 the FTF-1601 tool reads a database without Alembic (Temporal's): it asks whether
      alembic_version exists first and records no revision, instead of failing the query (the
      relation was named unconditionally before FTF-H027-F5, so the tool could not back up the
@@ -122,6 +127,28 @@ FORBIDDEN_NAME = re.compile(r"temporalio/ui|temporal[-_]?ui|archiv|dlq|dead[-_ ]
 FORBIDDEN_SETTING = re.compile(
     r"archival|ARCHIVAL|\bdlq\b|DLQ|dead[-_ ]?letter|history[-_ ]?export|TEMPORAL_UI|temporalio/ui",
 )
+# FTF-H027-F5 (A): both Temporal start scripts turn the pinned image's cluster archival off.
+START_SCRIPTS = {
+    "infra/internal/temporal/start.sh": "disable_archival /etc/temporal/config\nexec /etc/temporal/entrypoint.sh",
+    "infra/internal/helm/files/temporal/start.sh": (
+        "\tcp -R /etc/temporal/config/. /sovra-config/\n\tdisable_archival /sovra-config\n\texit 0"
+    ),
+}
+DISABLE_HEADER = """# FTF-H027-F5 (Control-plane ruling 2026-12-18): no Temporal archival ships. The pinned image's
+# config template turns cluster archival (history and visibility, a filestore provider) on; only the
+# namespace defaults are off, so one namespace API call could archive histories to the container's
+# disk. Exactly those two state lines are set to "disabled" before the entrypoint renders the
+# template. A template that is not the pinned image's, or an edit that does not give the expected
+# result, stops the start (fails closed). tests/tasks/test_ftf_h027_f5.py pins this.
+"""
+# sha256 of the pinned temporalio/server 1.24.2 image's config_template.yaml, and of the same file
+# with exactly its two cluster archival state lines set to "disabled" (namespace defaults unchanged:
+# already "disabled"), both read from the image.
+TEMPLATE_SHA256 = "80419b23c3f12a0b62c4b00e2b25644015d711e233481c19a140b7ba33846fe3"
+DISABLED_SHA256 = "01d5669803b743fdcf9d2456f5b01738358e11b8796abeafb2db3cfa339626de"
+DISABLE_BLOCK = (ROOT / "infra/internal/temporal/start.sh").read_text(encoding="utf-8").split(
+    DISABLE_HEADER, 1
+)[-1].split("\n}\n", 1)[0] + "\n}\n"
 # Files a shipped placement is made of (scanned for settings).
 SHIPPED_GLOBS = (
     "infra/internal/compose.yaml",
@@ -225,9 +252,16 @@ def part_x() -> None:
     hits = []
     files = shipped_files()
     for path in files:
-        for number, line in enumerate(
-            path.read_text(encoding="utf-8", errors="replace").splitlines(), 1
-        ):
+        text = path.read_text(encoding="utf-8", errors="replace")
+        if path.relative_to(ROOT).as_posix() in START_SCRIPTS:
+            # The only archival lines allowed: the block that turns archival OFF (pinned by X6).
+            rel = path.relative_to(ROOT).as_posix()
+            text = (
+                text.replace(DISABLE_BLOCK, "")
+                .replace(DISABLE_HEADER, "")
+                .replace(START_SCRIPTS[rel], "")
+            )
+        for number, line in enumerate(text.splitlines(), 1):
             if FORBIDDEN_SETTING.search(line):
                 hits.append(f"{path.relative_to(ROOT)}:{number}")
     check(
@@ -287,8 +321,57 @@ def part_b() -> None:
         )
 
 
+def part_a() -> None:
+    import subprocess
+    import tempfile
+
+    expected = (
+        f"TEMPORAL_TEMPLATE_SHA256={TEMPLATE_SHA256}\n"
+        f"TEMPORAL_TEMPLATE_DISABLED_SHA256={DISABLED_SHA256}\n"
+        "disable_archival() {\n"
+    )
+    edit = """sed '/^archival:$/,/^namespaceDefaults:$/ s/^    state: "enabled"$/    state: "disabled"/' "$t" >"$t.sovra\""""
+    check(
+        "X6",
+        "the archival-off block names the pinned image's template hash and the result's, and edits only the two cluster state lines (anchored to the archival block)",
+        DISABLE_BLOCK.startswith(expected)
+        and DISABLE_BLOCK.count(edit) == 1
+        and DISABLE_BLOCK.count("exit 1") == 2,
+    )
+    for rel, call in START_SCRIPTS.items():
+        text = (ROOT / rel).read_text(encoding="utf-8")
+        check(
+            "X6",
+            f"{rel}: the same archival-off block, exactly once",
+            text.count(DISABLE_HEADER + DISABLE_BLOCK) == 1,
+        )
+        check(
+            "X6",
+            f"{rel}: it is called where the template is about to be rendered (before the entrypoint / right after the init copy)",
+            text.count(call) == 1 and text.count("disable_archival ") == 1,
+        )
+        block = text.split(DISABLE_HEADER, 1)[-1].split("\n}\n", 1)[0] + "\n}\n"
+        directory = Path(tempfile.mkdtemp(prefix="ftfh027f5-"))
+        template = directory / "config_template.yaml"
+        tampered = 'archival:\n  history:\n    state: "enabled"\n'
+        template.write_text(tampered, encoding="utf-8")
+        script = block + f'disable_archival "{directory}"\necho started\n'
+        done = subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=30)
+        check(
+            "X7",
+            f"{rel}'s block on a template that is not the pinned image's: stops (non-zero, nothing started), the template untouched ({done.returncode}, {done.stderr.strip()[:80]})",
+            done.returncode != 0
+            and "started" not in done.stdout
+            and template.read_text(encoding="utf-8") == tampered
+            and not (directory / "config_template.yaml.sovra").exists(),
+        )
+        template.unlink()
+        directory.rmdir()
+
+
 def main() -> None:
     part_x()
+    part_a()
     part_b()
     if FAILURES:
         print("\n".join(FAILURES))
