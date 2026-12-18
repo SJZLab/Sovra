@@ -77,6 +77,8 @@ JOB = uuid.UUID("33333333-3333-4333-8333-333333333333")
 ATTEMPT = uuid.UUID("44444444-4444-4444-8444-444444444444")
 BUCKET = "sovra-checkpoints"
 SIGNING_KEY = b"s" * 32
+# Every scratch file of this proof lives under one directory, removed when the process exits.
+SCRATCH = tempfile.TemporaryDirectory(prefix="ftf0712p3-")
 
 
 def check(cid: str, description: str, condition: bool) -> None:
@@ -91,7 +93,7 @@ def load(source: str | None = None) -> Any:
     """The module, or a copy of it with one change (a fault)."""
     path = MODULE
     if source is not None:
-        path = Path(tempfile.mkdtemp(prefix="ftf0712p3-")) / "checkpoint_object_store.py"
+        path = Path(tempfile.mkdtemp(dir=SCRATCH.name)) / "checkpoint_object_store.py"
         path.write_text(source, encoding="utf-8")
     name = f"cos_{uuid.uuid4().hex}"
     spec = importlib.util.spec_from_file_location(name, path)
@@ -343,6 +345,14 @@ def readback_problems(m: Any) -> list[str]:
     return found
 
 
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
 def bounded_problems(m: Any) -> list[str]:
     found: list[str] = []
     s3 = FakeS3()
@@ -356,7 +366,7 @@ def bounded_problems(m: Any) -> list[str]:
     if any(c[0] == "GET" for c in s3.calls):
         found.append("the oversized object was streamed before being refused")
     store = store_of(m, s3, chunk_bytes=1 << 20)
-    work = Path(tempfile.mkdtemp(prefix="ftf0712p3-dl-"))
+    work = Path(tempfile.mkdtemp(dir=SCRATCH.name))
     target = work / "big"
     digest = hashlib.sha256(blob).hexdigest()
     tracemalloc.start()
@@ -371,8 +381,9 @@ def bounded_problems(m: Any) -> list[str]:
         found.append(f"get_to_file of a good object: {error}")
     if peak >= 4 << 20:
         found.append(f"get_to_file peaked at {peak} bytes for a 64 MiB object")
-    if not target.is_file() or hashlib.sha256(target.read_bytes()).hexdigest() != digest:
+    if not target.is_file() or _file_sha256(target) != digest:
         found.append("the downloaded file is not the object")
+    target.unlink(missing_ok=True)
     for label, kwargs, code in (
         (
             "a wrong size",
@@ -568,9 +579,12 @@ class _Recorder:
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
-    def client(self) -> Any:
-        from app.services.storage_semantics_client import S3Client
+    def client(self, client_module: Any = None) -> Any:
+        if client_module is None:
+            import app.services.storage_semantics_client as shared
 
+            client_module = shared
+        S3Client = client_module.S3Client  # noqa: N806
         endpoint = S3Endpoint("http", "127.0.0.1", self.server.server_address[1])
         return S3Client(endpoint, S3Credentials("access", "s" * 8), boundary=None)
 
@@ -579,14 +593,14 @@ class _Recorder:
         self.server.server_close()
 
 
-def client_problems(m: Any) -> list[str]:
+def client_problems(m: Any, client_module: Any = None) -> list[str]:
     """The real `S3Client`: the conditional write header, and the customer key on HEAD and on
     every Range window -- the additions this slice makes to it."""
     found: list[str] = []
     sse = storage(m).sse_c_headers()
     recorder = _Recorder(b"z" * 2500)
     try:
-        s3 = recorder.client()
+        s3 = recorder.client(client_module)
         s3.put_object(BUCKET, "k", b"x", sse_c_headers=sse, if_none_match=True)
         s3.put_object(BUCKET, "k2", b"x", sse_c_headers=sse)
         s3.head_object(BUCKET, "k", sse_c_headers=sse)
@@ -746,18 +760,19 @@ CLIENT_FAULTS: tuple[tuple[str, str, str], ...] = (
 
 
 def _client_fault(old: str, new: str) -> list[str]:
-    import app.services.storage_semantics_client as client_module
-
+    """The client with one change, loaded as a copy (the shared file is never edited)."""
     original = CLIENT_SOURCE.read_text(encoding="utf-8")
     if original.count(old) != 1:
         return []
-    CLIENT_SOURCE.write_text(original.replace(old, new), encoding="utf-8")
-    try:
-        importlib.reload(client_module)
-        return client_problems(load())
-    finally:
-        CLIENT_SOURCE.write_text(original, encoding="utf-8")
-        importlib.reload(client_module)
+    path = Path(tempfile.mkdtemp(dir=SCRATCH.name)) / "storage_semantics_client.py"
+    path.write_text(original.replace(old, new), encoding="utf-8")
+    name = f"s3c_{uuid.uuid4().hex}"
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec and spec.loader
+    copy = importlib.util.module_from_spec(spec)
+    sys.modules[name] = copy
+    spec.loader.exec_module(copy)
+    return client_problems(load(), copy)
 
 
 def main() -> int:
