@@ -8,9 +8,11 @@ async-handler-inventory.md, class `awaits_then_blocks`): catalog mapping `write_
 makes ONE call, `await run_in_threadpool(_<name>_off_loop, ...)`, whose function holds the rest of
 the old body unchanged.
 
-S  tests/security/async_handler_check.py on the real app: 150 routes, 131 async handlers, no
+S  tests/security/async_handler_check.py on the real app: 151 routes, 134 async handlers, no
    problem; each of the four is `truly_async` (listed so); its own body awaits exactly one
-   `run_in_threadpool` call and makes no blocking call itself; that call's first argument is the
+   off-loop call (`run_in_threadpool`; for the two review handlers `run_argilla_off_loop`, the
+   Argilla handlers' own bounded threads since FTF-LOOP2N-1-F1) and makes no blocking call itself;
+   that call's first argument is the
    router's plain-`def` `_<name>_off_loop`, and that function does the blocking work (database,
    gateway, secret-manager or Argilla calls are found in its body).
 
@@ -36,6 +38,8 @@ import async_handler_check as ahc  # noqa: E402
 
 CID = "FTF-LOOP1B2"
 FAILURES: list[str] = []
+# The review handlers run on the Argilla handlers' own bounded threads (FTF-LOOP2N-1-F1).
+OFFLOAD = {"create_queue": "run_argilla_off_loop", "create_export": "run_argilla_off_loop"}
 MOVED = (
     ("app/litellm/model_catalog_mapping_routes.py", "write_mapping"),
     ("app/litellm/model_catalog_routes.py", "probe"),
@@ -81,7 +85,7 @@ def part_s() -> None:
     check(
         "S",
         f"the real app: {walked} routes, {len(found)} async handlers, problems {problems}",
-        walked == 151 and problems == [] and len(found) == len(ahc.ASYNC_HANDLERS) == 131,
+        walked == 151 and problems == [] and len(found) == len(ahc.ASYNC_HANDLERS) == 134,
     )
     endpoints = {
         (ahc._module_of(r.endpoint), r.endpoint.__name__): r.endpoint for r in ahc.routes_of(real)
@@ -95,7 +99,7 @@ def part_s() -> None:
         offloads = [
             c
             for c in awaited
-            if ast.unparse(c.func) == "run_in_threadpool"
+            if ast.unparse(c.func) == OFFLOAD.get(key[1], "run_in_threadpool")
             and c.args
             and isinstance(c.args[0], ast.Name)
         ]
@@ -107,7 +111,8 @@ def part_s() -> None:
         check(
             "S",
             f"{key[0]}: `{key[1]}` is {ahc.classify(fn)} (listed {ahc.ASYNC_HANDLERS.get(key)}), "
-            f"awaits one run_in_threadpool({getattr(target, '__name__', target)}), blocks on the "
+            f"awaits one {OFFLOAD.get(key[1], 'run_in_threadpool')}"
+            f"({getattr(target, '__name__', target)}), blocks on the "
             f"loop on {on_loop}; the off-loop def does {does}",
             ahc.classify(fn) == ahc.ASYNC_HANDLERS.get(key) == "truly_async"
             and len(offloads) == 1
