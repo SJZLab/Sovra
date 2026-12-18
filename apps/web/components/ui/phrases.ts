@@ -12,6 +12,22 @@ export const PHRASES = {
     en: "Wait a few seconds, then try again.",
     ar: "انتظر بضع ثوانٍ ثم حاول مرة أخرى.",
   },
+  // FTF-LOOP-2-T-W2 (FTF-LOOP-0-F1 A5): the API's 503 `database_unavailable` (it cannot reach its
+  // database right now: a refused or lost connection); its next step is `serverProblemNext`.
+  databaseUnavailable: {
+    en: "The service cannot reach its database right now.",
+    ar: "لا تستطيع الخدمة الوصول إلى قاعدة بياناتها الآن.",
+  },
+  // FTF-LOOP0-F2: the API's 503 `database_outcome_unknown` (its database connection was lost while
+  // a change was being saved, so the change may or may not have landed): check before retrying.
+  databaseOutcomeUnknown: {
+    en: "The service lost its database connection while saving, so it cannot tell whether your change was saved.",
+    ar: "فقدت الخدمة اتصالها بقاعدة البيانات أثناء الحفظ، لذا لا يمكنها التأكد من حفظ تغييرك.",
+  },
+  databaseOutcomeUnknownNext: {
+    en: "Check the current state before you try again.",
+    ar: "تحقّق من الحالة الحالية قبل أن تحاول مرة أخرى.",
+  },
   serverProblem: {
     en: "The service had a problem ({status}).",
     ar: "واجهت الخدمة مشكلة ({status}).",

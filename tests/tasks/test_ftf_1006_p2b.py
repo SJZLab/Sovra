@@ -552,6 +552,140 @@ def probe_suite() -> None:
         isinstance(default._check, tcv.ToolCallCompatibility),
     )
 
+    # FTF-1006-P2b-A2: the probe keeps its own failed round trip's code, and only that
+    import ast
+
+    refused = {
+        node.args[0].value
+        for node in ast.walk(ast.parse(Path(tcv.__file__).read_text(encoding="utf-8")))
+        if isinstance(node, ast.Call)
+        and getattr(node.func, "id", None) == "_Refused"
+        and node.args
+        and isinstance(node.args[0], ast.Constant)
+    }
+    check(
+        f"A2: READINESS_CODES is exactly every code a round trip refuses with ({sorted(refused ^ tcv.READINESS_CODES)})",
+        tcv.READINESS_CODES == refused and len(refused) >= 10,
+    )
+    kept_inner, kept_check = (
+        _Inner([waiting, ready, ready]),
+        _Check(["tool_call_truncated", "tool_call_in_text"]),
+    )
+    kept = tcv.ToolCallReadinessProbe(kept_inner, 512, kept_check)  # type: ignore[arg-type]
+    seen = [kept.probe("e", BASE, KEY) for _ in range(1)]
+    before = kept.last_code
+    seen += [kept.probe("e", BASE, KEY) for _ in range(2)]
+    check(
+        f"A2: a base result passed through sets no code; each failed round trip keeps its own, the latest ({before}, {kept.last_code}, {[r.code for r in seen]})",
+        before is None and kept.last_code == "tool_call_in_text",
+    )
+    stray = tcv.ToolCallReadinessProbe(_Inner([ready]), 512, _Check(["not_a_readiness_code"]))  # type: ignore[arg-type]
+    stray.probe("e", BASE, KEY)
+    check(
+        f"A2: a code outside the closed set is never kept ({stray.last_code})",
+        stray.last_code is None,
+    )
+    # the base reads not ready after a failed round trip: that round trip is no longer the cause
+    stale_check = _Check(["tool_call_request_failed"])
+    stale = tcv.ToolCallReadinessProbe(_Inner([ready, waiting]), 512, stale_check)  # type: ignore[arg-type]
+    stale.probe("e", BASE, KEY)
+    after_failure = stale.last_code
+    stale.probe("e", BASE, KEY)
+    check(
+        f"A2: a failed round trip is the cause ({after_failure}) until the base reads not ready, which clears it ({stale.last_code})",
+        after_failure == "tool_call_request_failed" and stale.last_code is None,
+    )
+    replaced_check = _Check(["tool_call_in_text", "not_a_readiness_code"])
+    replaced = tcv.ToolCallReadinessProbe(_Inner([ready, ready]), 512, replaced_check)  # type: ignore[arg-type]
+    replaced.probe("e", BASE, KEY)
+    replaced.probe("e", BASE, KEY)
+    check(
+        f"A2: a later out-of-set code never leaves the earlier one standing ({replaced.last_code})",
+        replaced.last_code is None,
+    )
+    look_alike = tcv.ToolCallReadinessProbe(_Inner([ready]), 512, _Check([" Tool_Call_In_Text "]))  # type: ignore[arg-type]
+    look_alike.probe("e", BASE, KEY)
+    check(
+        f"A2: a look-alike of a closed-set code (case, spaces) is never kept ({look_alike.last_code!r})",
+        look_alike.last_code is None,
+    )
+    for label, probe_obj, want in (
+        ("a base probe (no round trip)", _Inner([waiting]), "startup_timeout"),
+        (
+            "the tool probe with no failed round trip",
+            tcv.ToolCallReadinessProbe(_Inner([waiting]), 512),
+            "startup_timeout",
+        ),
+        ("the tool probe after a failed round trip", kept, "tool_call_in_text"),
+        (
+            "a probe whose last_code is not text",
+            type("P", (), {"last_code": 7})(),
+            "startup_timeout",
+        ),
+        (
+            "a probe whose last_code is outside the closed set",
+            type("P", (), {"last_code": "adapter_route_missing"})(),
+            "startup_timeout",
+        ),
+        ("a probe whose last_code is empty", type("P", (), {"last_code": ""})(), "startup_timeout"),
+        (
+            "a probe whose last_code is not text and not hashable",
+            type("P", (), {"last_code": ["tool_call_in_text"]})(),
+            "startup_timeout",
+        ),
+        (
+            "a probe whose last_code is a look-alike (case, spaces)",
+            type("P", (), {"last_code": " Tool_Call_In_Text "})(),
+            "startup_timeout",
+        ),
+    ):
+        got = vc.startup_failure_code(probe_obj)  # type: ignore[arg-type]
+        check(f"A2: startup_failure_code, {label} -> {want} ({got})", got == want)
+
+    class _PosingCode(str):
+        """Text that claims to equal every closed-set code while carrying other text."""
+
+        def __eq__(self, _other: object) -> bool:
+            return True
+
+        def __hash__(self) -> int:
+            return hash("tool_call_in_text")
+
+    for label, posing in (
+        ("a str subclass equal to a member", type("S", (str,), {})("tool_call_in_text")),
+        ("a str subclass posing as every member", _PosingCode("rm -rf; <script>")),
+    ):
+        got = vc.startup_failure_code(type("P", (), {"last_code": posing})())  # type: ignore[arg-type]
+        check(
+            f"A2: startup_failure_code, {label} -> startup_timeout ({got!r})",
+            got == "startup_timeout" and type(got) is str,
+        )
+    echoed = "".join(["tool_call", "_in_text"])
+    got = vc.startup_failure_code(type("P", (), {"last_code": echoed})())  # type: ignore[arg-type]
+    check(
+        "A2: startup_failure_code returns the closed set's own member, never the probe's object",
+        got == echoed and got is not echoed and any(got is m for m in tcv.READINESS_CODES),
+    )
+    # the BYOC controller reads a pod's ending only from its closed set (anything else is
+    # engine_exited): every round-trip code is in it, so a BYOC record keeps the cause too
+    from types import SimpleNamespace
+
+    from workers.deploy import byoc_serving, serving_pod
+
+    check(
+        f"A2: every round-trip code is a pod outcome the BYOC controller accepts ({sorted(tcv.READINESS_CODES - serving_pod.POD_OUTCOME_CODES)})",
+        tcv.READINESS_CODES <= serving_pod.POD_OUTCOME_CODES,
+    )
+    for ending in ("tool_call_in_text", "tool_result_not_consumed"):
+        reader = SimpleNamespace(
+            _provider=SimpleNamespace(
+                termination_message=lambda _lease, e=ending: json.dumps({"outcome": e}),
+                get_logs_now=lambda _lease: SimpleNamespace(text=""),
+            )
+        )
+        got = byoc_serving.ByocServingController._pod_code(reader, "lease-1")  # type: ignore[arg-type]
+        check(f"A2: the BYOC controller reads the pod's {ending} as itself ({got})", got == ending)
+
 
 def library_suite() -> None:
     """`check_serving` against a scripted HTTP function: the auto step, its judgement, the cap."""
@@ -705,6 +839,16 @@ FAILING_ENGINES = (
     ("tool_bad_args", "the arguments break the advertised schema"),
     ("tool_no_consume", "the tool result is answered with another call"),
 )
+# FTF-1006-P2b-A2 (Law 15: these deployments closed as `startup_timeout` before): a deployment that
+# never gets ready closes with the failed round trip's own code, from the probe's closed set
+FAILING_CODES = {
+    "tool_text": "tool_call_in_text",
+    "tool_text_auto": "tool_call_in_text",
+    "tool_truncated": "tool_call_truncated",
+    "tool_wrong_name": "tool_name_invalid",
+    "tool_bad_args": "tool_arguments_invalid",
+    "tool_no_consume": "tool_result_not_consumed",
+}
 
 
 def controller_suite(fx: Any, gate: Any, factory: Any) -> None:
@@ -758,13 +902,39 @@ def controller_suite(fx: Any, gate: Any, factory: Any) -> None:
     # only visible at the engine: never ready
     for mode, why in FAILING_ENGINES:
         failing = case(hermes, gate, factory, mode=mode, startup=1.0)
+        telemetry: list[Any] = []
+        failing.controller._events = telemetry.append
         result = l2.bounded(failing, f"t-{mode.replace('_', '-')}", dict(p2.SERVING))
+        want = FAILING_CODES[mode]
+        logged = [
+            dict(e.fields)
+            for e in telemetry
+            if e.kind == "log"
+            and e.fields.get("message_code") == want
+            and e.fields.get("level") == "warning"
+        ]
         check(
-            f"{mode} ({why}): never ready, FAILED startup_timeout ({getattr(result, 'status', None)} {getattr(result, 'code', None)})",
+            f"{mode} ({why}): never ready, FAILED {want}, the round trip's own code ({getattr(result, 'status', None)} {getattr(result, 'code', None)})",
             getattr(result, "status", None) == "FAILED"
-            and getattr(result, "code", None) == "startup_timeout"
+            and getattr(result, "code", None) == want
             and not any(e.get("event") == "ready" for e in failing.events),
         )
+        check(
+            f"{mode}: the record keeps it and the structured log says it, at warning ({logged})",
+            getattr(getattr(result, "deployment", None), "failure_code", None) == want
+            and len(logged) == 1
+            and logged[0].get("job_id") == str(getattr(result.deployment, "id", "")),
+        )
+
+    # FTF-1006-P2b-A2: a tool deployment whose own (base) probe never reads ready: no round trip
+    # ever failed, so it closes `startup_timeout`, never a base or adapter code
+    failing = case(hermes, gate, factory, mode="never_ready", startup=1.0)
+    result = l2.bounded(failing, "t-never-ready", dict(p2.SERVING))
+    check(
+        f"never_ready (the base probe never ready): FAILED startup_timeout, no probe code leaks in ({getattr(result, 'status', None)} {getattr(result, 'code', None)})",
+        getattr(result, "status", None) == "FAILED"
+        and getattr(result, "code", None) == "startup_timeout",
+    )
 
     # visible in the verified files: refused before anything is leased, recorded or launched
     for label, template, recorded in (
@@ -914,10 +1084,11 @@ def pod_suite(fx: Any) -> None:
     for mode, why in FAILING_ENGINES:
         pod = tool_pod(hermes, "hermes")
         code, last, message = ended(run_entry(pod, pod.plan(), mode=mode, startup=1.5))
+        want = FAILING_CODES[mode]
         check(
-            f"pod {mode} ({why}): never ready, FAILED startup_timeout ({code} {last})",
+            f"pod {mode} ({why}): never ready, FAILED {want}, the round trip's own code ({code} {last})",
             code == sp.EXIT_FAILED
-            and (last.get("status"), last.get("code")) == ("FAILED", "startup_timeout")
+            and (last.get("status"), last.get("code")) == ("FAILED", want)
             and message == last,
         )
     # the controller planned a record the files on the claim do not confirm: the POD refuses,

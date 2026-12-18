@@ -38,6 +38,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 _REPO_ROOT = Path(__file__).resolve().parents[4]
@@ -46,6 +47,8 @@ if str(_REPO_ROOT) not in sys.path:
 
 from packages.litellm_client.secret_manager_integration import (  # noqa: E402
     OpenBaoConfig,
+    SecretAccessDeniedError,
+    SecretBackendError,
     SecretManagerConfigurationError,
 )
 
@@ -69,6 +72,7 @@ from app.datasets.dataset_source_connection_crud import (  # noqa: E402
     ProjectNotFoundError,
     authorize_dataset_source_purpose,
     create_dataset_source_connection,
+    discard_connection_secrets,
     get_dataset_source_connection,
     list_dataset_source_connections,
     revoke_dataset_source_connection,
@@ -89,6 +93,16 @@ DATASET_SOURCE_ROLES: frozenset[Role] = frozenset(
 
 _COLLECTION_PATH = "/api/v1/organizations/{organization_id}/projects/{project_id}/dataset-sources"
 _ITEM_PATH = _COLLECTION_PATH + "/{connection_id}"
+_DISPLAY_NAME_UNIQUE = "uq_dataset_source_connections_project_id_display_name"
+
+
+def _is_display_name_conflict(exc: IntegrityError) -> bool:
+    """FTF-H012-F3/F4: the project's display-name unique constraint refused the row (as
+    target_application_connection_routes answers it); any other constraint is not a conflict."""
+    diag = getattr(exc.orig, "diag", None)
+    return getattr(diag, "constraint_name", None) == _DISPLAY_NAME_UNIQUE
+
+
 _AUTHORIZE_PATH = _ITEM_PATH + "/authorize"
 
 
@@ -239,26 +253,50 @@ def build_dataset_source_connection_router(
         request: Request,
     ) -> JSONResponse:
         tenant_context = TenantContext.from_authorized_context(ctx)
+        secret_config = secret_manager_config_factory()
+        created: list[DatasetSourceConnection] = []
         try:
-            with tenant_scoped_session_for(session_factory, tenant_context) as session:
-                connection = create_dataset_source_connection(
-                    session,
-                    tenant_context,
-                    project_id=project_id,
-                    source_type=_require_str(payload, "source_type"),
-                    display_name=_require_str(payload, "display_name"),
-                    allowed_purposes=_require_str_list(payload, "allowed_purposes"),
-                    security_classification=_require_str(payload, "security_classification"),
-                    credential=_optional_str(payload, "credential"),
-                    connection_config=_optional_dict(payload, "connection_config"),
-                    secret_manager_config=secret_manager_config_factory(),
-                    actor=_actor_from(ctx, request),
-                )
-                body = _serialize(connection)
+            try:
+                with tenant_scoped_session_for(session_factory, tenant_context) as session:
+                    connection = create_dataset_source_connection(
+                        session,
+                        tenant_context,
+                        project_id=project_id,
+                        source_type=_require_str(payload, "source_type"),
+                        display_name=_require_str(payload, "display_name"),
+                        allowed_purposes=_require_str_list(payload, "allowed_purposes"),
+                        security_classification=_require_str(payload, "security_classification"),
+                        credential=_optional_str(payload, "credential"),
+                        connection_config=_optional_dict(payload, "connection_config"),
+                        secret_manager_config=secret_config,
+                        actor=_actor_from(ctx, request),
+                    )
+                    created.append(connection)
+                    body = _serialize(connection)
+            except BaseException:
+                # FTF-H012-F5: the create returned but its transaction did not commit (the COMMIT,
+                # or anything after the create, failed): its secrets are removed, best effort;
+                # the error stands. A create that raised already removed its own.
+                if created:
+                    discard_connection_secrets(secret_config, created[0])
+                raise
         except (ProjectNotFoundError, TenantContextError) as exc:
             raise HTTPException(status_code=404, detail="project_not_found") from exc
         except DatasetSourceConnectionConfigurationError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except (SecretAccessDeniedError, SecretBackendError) as exc:
+            # FTF-H012-F2: the secret manager failed (down, refused, malformed answer) or refused
+            # the Factory's own token (403): a typed outage, never an untyped 500 (Law 17). The
+            # same pair ingestion start answers `secret_manager_unavailable`
+            # (dataset_source_ingestion_service.py `_resolve`). No row was written.
+            raise HTTPException(status_code=503, detail="secret_manager_unavailable") from exc
+        except IntegrityError as exc:
+            # FTF-H012-F3: the display name is already used in this project (the unique
+            # constraint), as target connection create answers it; the create removed any secret
+            # it had stored. Any other constraint is still a server error, never a conflict.
+            if _is_display_name_conflict(exc):
+                raise HTTPException(status_code=409, detail="display_name_taken") from exc
+            raise
         except DatasetSourceConnectionConfigInvalidError as exc:
             # FTF-H012-P5-F1: the validator's own code (source_config_invalid or
             # trace_time_range_invalid), exactly what the ingestion start answers for the same
@@ -328,9 +366,16 @@ def build_dataset_source_connection_router(
             raise HTTPException(status_code=404, detail="not_found") from exc
         except DatasetSourceConnectionStateError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except IntegrityError as exc:
+            # FTF-H012-F4: a rename to a display name already used in this project, as target
+            # connection edit answers it (FTF-LOOP-F3); nothing was changed. Any other constraint
+            # is still a server error.
+            if _is_display_name_conflict(exc):
+                raise HTTPException(status_code=409, detail="display_name_taken") from exc
+            raise
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return JSONResponse(body, status_code=200)
+        return JSONResponse(body)  # 200, JSONResponse's default
 
     @router.delete(_ITEM_PATH)
     async def revoke(

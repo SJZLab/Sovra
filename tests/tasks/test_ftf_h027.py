@@ -704,6 +704,7 @@ def test_manifest() -> None:
         "manifest errors never echo the offending value",
         "127.0.0.9" not in msg and bool(msg),
     )
+    _unspecified_addresses()
     check(
         "FTF-H027-B",
         "manifest error code is stable",
@@ -740,6 +741,41 @@ def _azure_wireserver() -> None:
         "FTF-H027-F7-F1",
         f"a policy that names 168.63.129.16 still cannot reach it ({reason[:90]})",
         "cloud-metadata destination" in reason,
+    )
+
+
+def _unspecified_addresses() -> None:
+    """FTF-H027-J2: the unspecified address (0.0.0.0, ::) is a wildcard, never a destination. A
+    network that contains it, and a host that is it, are refused for that reason first."""
+    cases = [
+        ("network 0.0.0.0/32", {"host": "0.0.0.0", "network": "0.0.0.0/32"}, "network"),
+        ("network 0.0.0.0/8", {"host": "0.0.0.1", "network": "0.0.0.0/8"}, "network"),
+        ("network 0.0.0.0/0", {"host": "10.0.0.1", "network": "0.0.0.0/0"}, "network"),
+        ("network ::/128", {"host": "::", "network": "::/128"}, "network"),
+        ("network ::/0", {"host": "::1", "network": "::/0"}, "network"),
+        ("host 0.0.0.0 in 10.0.0.0/8", {"host": "0.0.0.0", "network": "10.0.0.0/8"}, "host"),
+        ("host :: in fc00::/8", {"host": "::", "network": "fc00::/8"}, "host"),
+    ]
+    for label, endpoint, part in cases:
+        doc = _document()
+        doc["surfaces"]["data"][0].update(endpoint)
+        try:
+            parse_private_boundary(doc)
+            reason = "accepted"
+        except InvalidBoundaryManifestError as exc:
+            reason = str(exc)
+        want = (
+            "network contains an unspecified address"
+            if part == "network"
+            else "host is an unspecified address"
+        )
+        check("FTF-H027-J2", f"{label}: refused as unspecified ({reason[:90]})", want in reason)
+    doc = _document()
+    doc["surfaces"]["data"][0].update(host="10.0.0.1", network="10.0.0.0/8")
+    check(
+        "FTF-H027-J2",
+        "a real private network next to them is still accepted",
+        not _raises(Exception, parse_private_boundary, doc),
     )
 
 
@@ -1958,6 +1994,19 @@ FAULTS: list[tuple[Path, str, str, str]] = [
         r"if type\(task_queue\) is not str or task_queue not in allowed_task_queues:",
         "if type(task_queue) is not str:",
     ),
+    (
+        BOUNDARY_MODULE,
+        "a network containing the unspecified address accepted (FTF-H027-J2)",
+        r"    if any\(network\.overlaps\(unspecified\) for unspecified in "
+        r"_UNSPECIFIED_NETWORKS\[network\.version\]\):",
+        "    if False:",
+    ),
+    (
+        BOUNDARY_MODULE,
+        "an unspecified host literal accepted (FTF-H027-J2)",
+        r"    if literal is not None and literal\.is_unspecified:",
+        "    if False:",
+    ),
 ]
 
 
@@ -2000,6 +2049,29 @@ def run_faults() -> None:
         )
 
 
+# FTF-H027-F10 (blocked-egress counters) is its own file, run from here so this gate step runs it,
+# and is selected for it: the step runs when its test file names a changed file. Its inputs:
+# apps/api/app/services/private_boundary_evidence.py,
+# packages/security/zero_egress_qualification_report.py,
+# tests/tasks/test_ftf_h027_p3c2.py (its helpers), tests/integration/boundary_evidence_probe.py.
+F10_SUITE = ROOT / "tests/tasks/test_ftf_h027_f10.py"
+
+
+def test_blocked_egress_counters() -> None:
+    """FTF-H027-F10 (tests/tasks/test_ftf_h027_f10.py) passes, in its own process (its counters
+    are process-wide)."""
+    proc = subprocess.run(
+        [sys.executable, str(F10_SUITE)], capture_output=True, text=True, timeout=900
+    )
+    tail = (proc.stdout + proc.stderr).strip().splitlines()[-12:]
+    check(
+        "FTF-H027-F10",
+        "the blocked-egress counter suite passes (tests/tasks/test_ftf_h027_f10.py): "
+        + " | ".join(tail),
+        proc.returncode == 0,
+    )
+
+
 def main() -> int:
     test_manifest()
     test_classification()
@@ -2008,6 +2080,8 @@ def main() -> int:
     test_telemetry()
     test_payload()
     test_failure_and_identity()
+    if os.environ.get("FTFH027_SUITE_FAULT") != "1":
+        test_blocked_egress_counters()
     if os.environ.get("FTFH027_SUITE_FAULT") != "1" and not FAILURES and not UNDER_MUTATION_GATE:
         run_faults()
     if FAILURES:

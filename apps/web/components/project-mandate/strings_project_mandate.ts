@@ -244,10 +244,13 @@ export function mandateFailureMessage(
   switch (failure.status) {
     case 401:
     case 403:
+      return failureMessage({ kind: "http", status: failure.status, detail: null }, locale);
     case 502:
     case 503:
     case 504:
-      return failureMessage({ kind: "http", status: failure.status, detail: null }, locale);
+      // FTF-LOOP-2-T-W2: the code reaches the shared server text (busy and unavailable have their
+      // own words); failureMessage never shows it.
+      return failureMessage(failure, locale);
     case 404:
       return tm(area === "project" ? "projectNotFound" : "budgetNotFound", locale);
     case 409:
@@ -257,7 +260,7 @@ export function mandateFailureMessage(
       return tm(area === "project" ? "projectInvalid" : "budgetInvalid", locale);
     default:
       return failure.status >= 500
-        ? failureMessage({ kind: "http", status: failure.status, detail: null }, locale)
+        ? failureMessage(failure, locale)
         : tm("otherFailure", locale, { status: failure.status });
   }
 }

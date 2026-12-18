@@ -52,7 +52,7 @@ import {
   type Locale,
   type UiError,
   accessError,
-  isDatabaseBusy,
+  isServerFailure,
   serverError,
 } from "../ui";
 
@@ -795,7 +795,7 @@ async function readFailure(
   // FTF-LOOP-2-T-W: a busy database is the shared busy text (what happened, how long to wait), not
   // the bare "request failed" with "check your connection". Every other answer is unchanged.
   const code = typeof detail === "string" ? detail : null;
-  if (detailKey === undefined && isDatabaseBusy(status, code)) {
+  if (detailKey === undefined && isServerFailure(status)) {
     return { error: serverError(status, code, resolveLocale(locale)), restricted: false };
   }
   return failure(t(detailKey ?? "errGeneric", locale), kind);

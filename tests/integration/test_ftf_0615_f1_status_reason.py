@@ -46,6 +46,7 @@ from sqlalchemy import create_engine, select, text  # noqa: E402
 from sqlalchemy.engine import make_url  # noqa: E402
 from sqlalchemy.exc import DBAPIError  # noqa: E402
 from sqlalchemy.orm import Session, sessionmaker  # noqa: E402
+from sqlalchemy.pool import NullPool  # noqa: E402
 
 from app.db.tenant_context import TenantContext, tenant_scoped_session_for  # noqa: E402
 from app.evaluation import evaluation_run_store as store  # noqa: E402
@@ -74,10 +75,31 @@ def _preflight_query() -> str:
     return body
 
 
-def _listed(engine: Any) -> list[Any]:
-    """The block as an operator runs it: its statements in order on one session (the
-    `SET row_security = off;` guard, then the query); the ids the query lists."""
-    *guards, query = (part.strip() for part in _preflight_query().split(";\n") if part.strip())
+def _statements() -> list[str]:
+    """The block's statements in order: the role guard (a DO block, F1B-A1), then each `;`
+    statement after it (`SET row_security = off;`, the query)."""
+    role_guard, found, rest = _preflight_query().partition("$$;\n")
+    if not found:  # a block without a role guard: its `;` statements only
+        role_guard, rest = "", role_guard
+    head = [f"{role_guard}$$"] if found else []
+    return head + [part.strip() for part in rest.split(";\n") if part.strip()]
+
+
+def _listed(engine: Any, *, separate: bool = False) -> list[Any]:
+    """The block as an operator runs it: its statements in order on one session, or (`separate`)
+    each on its own connection, as a client that drops session state would; the ids listed."""
+    *guards, query = _statements()
+    if separate:
+        # a NEW connection per statement (no pool): nothing a statement set survives to the next
+        apart = create_engine(engine.url, poolclass=NullPool)
+        try:
+            for statement in guards:
+                with apart.begin() as conn:
+                    conn.execute(text(statement))
+            with apart.connect() as conn:
+                return [row.id for row in conn.execute(text(query))]
+        finally:
+            apart.dispose()
     with engine.connect() as conn:
         for statement in guards:
             conn.execute(text(statement))
@@ -416,15 +438,31 @@ def main() -> None:
         restricted = create_engine(
             source.set(database=scratch_name, username=owner_role, password="f1b-ci-only")
         )
+        outcomes = []
+        for separate in (False, True):
+            try:
+                outcomes.append(f"listed {_listed(restricted, separate=separate)}")
+            except DBAPIError as exc:
+                outcomes.append(str(exc.orig).splitlines()[0])
         try:
-            got_rows = _listed(restricted)
-            outcome = f"listed {got_rows}"
+            # F1B-A1: the session guard alone, the role guard skipped: the query itself refuses
+            *_, set_off, query = _statements()
+            with restricted.connect() as conn:
+                conn.execute(text(set_off))
+                outcomes.append(f"listed {[row.id for row in conn.execute(text(query))]}")
         except DBAPIError as exc:
-            outcome = str(exc.orig).splitlines()[0]
+            outcomes.append(str(exc.orig).splitlines()[0])
         restricted.dispose()
         check(
-            f"... as a table owner that cannot bypass row-level security the block fails, never an empty all-clear ({outcome})",
-            "row-level security" in outcome,
+            f"... as a table owner that cannot bypass row-level security the block fails in one session and statement by statement (the role guard), and without the role guard the query itself refuses: never an empty all-clear ({outcomes})",
+            "upgrade preflight: run as a superuser or a BYPASSRLS role" in outcomes[0]
+            and "upgrade preflight: run as a superuser or a BYPASSRLS role" in outcomes[1]
+            and "row-level security" in outcomes[2],
+        )
+        listed_apart = _listed(scratch_owner, separate=True)
+        check(
+            f"... while a superuser running it statement by statement still lists exactly that row ({listed_apart})",
+            listed_apart == [row_ids[c1]],
         )
         with scratch_owner.connect() as conn:
             stored = conn.execute(

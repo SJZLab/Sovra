@@ -1519,6 +1519,12 @@ def pod_codes_closed() -> None:
         | set(re.findall(r'return "([a-z_]+)"', pod_source))
         | set(re.findall(r'ProbeResult\(\s*False,\s*"([a-z_]+)",\s*unsafe=True', probe_source))
     )
+    # FTF-1006-P2b-A2 (Law 15): a startup that never gets ready ends with
+    # `startup_failure_code(probe)` -- `startup_timeout`, or a tool deployment's round-trip code
+    if "return startup_failure_code(probe)" in pod_source:
+        from workers.deploy.adapters.vllm_adapter import tool_call_compatibility_validation as tcv
+
+        ended |= {"startup_timeout"} | set(tcv.READINESS_CODES)
     check(
         f"termination message: every code the pod ends with is in the closed set ({sorted(ended)})",
         {"startup_timeout", "authentication_not_enforced", "termination_unverified"} <= ended

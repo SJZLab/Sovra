@@ -20,6 +20,10 @@ I4  a request counter on the S3 client shows exactly one GET of the session's ow
 I5  an object the verified size does not match (truncated in storage) and a mid-stream
     stop of the S3 service both surface as `UploadStorageUnavailableError`, and a
     ChunkReader over them is `blocked` / `source_unavailable`, never completed or failed
+I8  (FTF-0502-F1) a 9 MiB object stored by one PUT -- SeaweedFS 3.99 answers 412 to If-Match
+    with its own ETag -- imports with the right sha; the switch is logged once, key hashed
+I9  a 24 MiB one-PUT object overwritten after the read switched to unconditional windows: the
+    third window raises source changed (the per-window ETag check), never spliced to the end
 
 Requires SOVRA_DATABASE_URL (migration owner) and SOVRA_APP_DB_PASSWORD, and an S3
 endpoint as in test_ftf_0501_direct_upload_s3.py (this file boots the compose `s3`
@@ -550,6 +554,75 @@ def main() -> None:
         mid_verdict is not None
         and (mid_verdict.state, mid_verdict.failure_code) == ("failed", "source_changed"),
     )
+
+    # ---- I8/I9 (FTF-0502-F1): SeaweedFS 3.99 answers 412 to If-Match with an object's own
+    # ETag when the object was stored by one PUT of 8 MiB or more. Same bytes re-stored by one
+    # PUT, so the verified hash still holds.
+    import logging
+
+    switches: list[logging.LogRecord] = []
+
+    class _Capture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            switches.append(record)
+
+    window_log = logging.getLogger("sovra.storage.windows")
+    window_log.addHandler(capture := _Capture())
+    window_log.setLevel(logging.INFO)
+    nine = (line(2) * (MIB // len(line(2)) + 1))[:MIB] * 9
+    nine_dataset, nine_key = make_dataset(
+        "org1", p1_id, conn1, nine, "single-put-9", store_bytes=nine
+    )
+    nine_src = open_source(ctx1, p1_id, nine_dataset.id)
+    nine_reader = ic.ChunkReader(
+        nine_src.chunks,
+        expected_size=nine_src.expected_size,
+        expected_sha256=nine_src.expected_sha256,
+    )
+    nine_error: BaseException | None = None
+    nine_total = 0
+    try:
+        for piece in nine_reader:
+            nine_total += len(piece)
+    except BaseException as exc:  # noqa: BLE001 - the test inspects the type
+        nine_error = exc
+    check(
+        f"I8 a 9 MiB object stored by one PUT imports with the right sha ({nine_error})",
+        nine_error is None and nine_total == len(nine) and nine_reader.sha256 == sha(nine),
+    )
+    object_hash = hashlib.sha256(f"{bucket}/{nine_key}".encode()).hexdigest()
+    check(
+        f"I8 the switch to unconditional windows: logged once, INFO, key hashed ({len(switches)})",
+        len(switches) == 1
+        and switches[0].levelno == logging.INFO
+        and getattr(switches[0], "object", "") == object_hash
+        and nine_key not in switches[0].getMessage(),
+    )
+    late = (line(3) * (MIB // len(line(3)) + 1))[:MIB] * 24
+    late_dataset, late_key = make_dataset(
+        "org1", p1_id, conn1, late, "single-put-24", store_bytes=late
+    )
+    late_src = open_source(ctx1, p1_id, late_dataset.id)
+    late_chunks = late_src.chunks  # the raw stream: the verdict must come from a window,
+    late_read = 0  # not from the importer's whole-object hash at the end
+    late_error: BaseException | None = None
+    try:
+        for _ in range(16):  # the first window and the whole second one, now unconditional
+            late_read += len(next(late_chunks))
+        # between windows 2 and 3, no response open: same size, other bytes, one PUT
+        client.put_object(bucket, late_key, late[::-1])
+        for piece in late_chunks:
+            late_read += len(piece)
+    except BaseException as exc:  # noqa: BLE001 - the test inspects the type
+        late_error = exc
+    check(
+        f"I9 overwritten after the unconditional switch: the third window raises source changed "
+        f"({type(late_error).__name__}, {late_read // MIB} MiB read)",
+        len(switches) == 2
+        and getattr(late_error, "source_changed", False) is True
+        and late_read == 16 * MIB,
+    )
+    window_log.removeHandler(capture)
 
     raw = open_source(ctx1, p1_id, large_a.id)
     via_reader_src = open_source(ctx1, p1_id, large_b.id)

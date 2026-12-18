@@ -118,7 +118,7 @@ import {
   isRbacCode,
   mayTakeFocus,
   serverFailureText,
-  isDatabaseBusy,
+  isServerFailure,
 } from "../ui";
 import { dirFor, resolveLocale, t0602, type Locale } from "./strings_0602";
 
@@ -391,7 +391,7 @@ async function readFailure(response: Response, locale: Locale | string = "en"): 
   const access = rbacText(detail, locale);
   // FTF-LOOP-2-T-W: a busy database (503 database_busy) gets the shared busy text, which names its
   // own next step -- never the raw code. Every other answer keeps this screen's wording.
-  const server = !access && !key && isDatabaseBusy(response.status, detail);
+  const server = !access && !key && isServerFailure(response.status);
   const message = access
     ? access
     : key

@@ -96,7 +96,9 @@ function JourneyForm({ journey: j, locale }: { journey: Journey; locale: Locale 
 
 // FTF-LOOP-2-T-F3: the `login` values the API's sign-in callback sends the browser back with. A
 // closed list: any other value shows nothing and is never echoed onto the page.
-const LOGIN_NOTICES: readonly string[] = [DATABASE_BUSY];
+// FTF-LOOP0-F2: a database the API cannot reach has its own value; the banner shows the shared
+// server text for whichever value came back.
+const LOGIN_NOTICES: readonly string[] = [DATABASE_BUSY, "database_unavailable"];
 const LOGIN_PARAM = "login";
 
 // Front door (CLAUDE.md Law 6): "/" is where a user starts. Each journey is a form here.
@@ -153,7 +155,7 @@ export default function Home(): ReactElement {
         <h2>{phrase("shellSignIn", locale)}</h2>
         {loginNotice ? (
           <Banner kind="error" locale={locale}>
-            {serverFailureText(503, DATABASE_BUSY, locale)}
+            {serverFailureText(503, loginNotice, locale)}
           </Banner>
         ) : null}
         {apiBaseUrl ? (

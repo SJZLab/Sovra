@@ -73,7 +73,7 @@ import {
   rbacText,
   useFocusNext,
   serverFailureText,
-  isDatabaseBusy,
+  isServerFailure,
 } from "../ui";
 import { dirFor, phrase, resolveLocale, type Locale } from "../ui/phrases";
 import {
@@ -272,8 +272,8 @@ async function readErrorDetail(response: Response, locale: Locale): Promise<stri
       if (locale !== "ar" && body.detail === "project_not_found") {
         return phrase("detailProjectNotFound", "en");
       }
-      // FTF-LOOP-2-T-W: a busy database is the shared busy text, never the raw code.
-      if (isDatabaseBusy(response.status, body.detail)) {
+      // FTF-LOOP-2-T-W2: a server-side failure is the shared server text, never the raw code.
+      if (isServerFailure(response.status)) {
         return serverFailureText(response.status, body.detail, locale);
       }
       return locale === "ar" ? translateServerDetailToArabic(body.detail) : body.detail;
@@ -281,6 +281,8 @@ async function readErrorDetail(response: Response, locale: Locale): Promise<stri
   } catch {
     // fall through to the generic message below
   }
+  // FTF-LOOP-2-T-W2: a 5xx with no readable detail is the shared server text too.
+  if (isServerFailure(response.status)) return serverFailureText(response.status, null, locale);
   // FTF-UX02 round-2 pre-review round 1 (ERRORS-NOT-ANNOUNCED-0500A): a 5xx (or any failure with
   // no server-supplied `detail`) used to render the raw, untranslated `request failed (${status})`
   // -- never in Arabic, and with no retry affordance.

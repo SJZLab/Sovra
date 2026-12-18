@@ -44,6 +44,13 @@ address has at least two colons. */ -}}
 {{- $octet := "(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])" -}}
 {{- $ip := printf "^(%s(\\.%s){3}|[0-9a-fA-F]{0,4}(:[0-9a-fA-F]{0,4}){2,7})$" $octet $octet -}}
 {{- range $servers }}{{ if not (regexMatch $ip (toString .)) }}{{ fail (printf "clusterDns.nameservers must be IP addresses, not %s" (toString .)) }}{{ end }}{{ end -}}
+{{- /* FTF-H027-J2: never the unspecified (wildcard) address, in any spelling: 0.0.0.0, or an IPv6
+address of zeros and colons only (::, ::0, 0::, 0:0:0:0:0:0:0:0). */ -}}
+{{- range $servers }}{{ if regexMatch "^([0:]+|0\\.0\\.0\\.0)$" (toString .) }}{{ fail (printf "clusterDns.nameservers must not be an unspecified address (%s): a resolver needs a real address" (toString .)) }}{{ end }}{{ end -}}
+{{- /* FTF-H027-J2-F1: never an IPv4-mapped address (a zeros-and-colons prefix, then ffff:), in any
+spelling: ::ffff:0:0 reaches the local host on a dual-stack node. Every mapped resolver is refused,
+not a list of spellings; write the plain IPv4 address. (A dotted form fails the shape check.) */ -}}
+{{- range $servers }}{{ if regexMatch "^[0:]*:[fF]{4}:" (toString .) }}{{ fail (printf "clusterDns.nameservers must not be an IPv4-mapped address (%s): give the plain IPv4 address" (toString .)) }}{{ end }}{{ end -}}
 dnsPolicy: None
 dnsConfig:
   nameservers: {{ toJson $servers }}
@@ -187,6 +194,13 @@ them contains it. Two CIDRs overlap when their addresses agree on the shorter pr
 {{- $o := splitList "." (index $parts 0) -}}
 {{- $ip := add (mul (atoi (index $o 0)) 16777216) (mul (atoi (index $o 1)) 65536) (mul (atoi (index $o 2)) 256) (atoi (index $o 3)) -}}
 {{- $p := atoi (index $parts 1) -}}
+{{- /* FTF-H027-J2 / J2-F1: never a network inside 0.0.0.0/8 ("this network": the unspecified
+address 0.0.0.0 and the rest of the block, never a destination), as the boundary parser refuses it.
+Every prefix is /8 or longer, so a network overlaps 0.0.0.0/8 exactly when its address is below
+1.0.0.0. */ -}}
+{{- if lt $ip 16777216 -}}
+{{- fail (printf "%s must not overlap 0.0.0.0/8 (this network, never a destination)" .what) -}}
+{{- end -}}
 {{- range $meta := list (list 2851995648 16 "169.254.0.0/16 (link-local, cloud metadata)" "169.254.0.0/16") (list 1684301000 32 "100.100.100.200 (cloud metadata)" "100.100.100.200") (list 2822734096 32 "168.63.129.16 (Azure WireServer)" "168.63.129.16") -}}
 {{- $m := min $p (index $meta 1) -}}
 {{- $unit := 1 -}}

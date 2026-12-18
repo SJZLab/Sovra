@@ -11,8 +11,10 @@ W  the wiring in apps/api/app/main.py: the one engine is created with
 H  the handlers, through FastAPI's TestClient: a lock wait past the bound (SQLSTATE 55P03) and a
    pool with no free connection (`sqlalchemy.exc.TimeoutError`) answer 503 `database_busy` with
    `Retry-After: 5`, and so does a statement cancelled at `statement_timeout` (57014,
-   FTF-LOOP-2-T-F1); any other database error (another SQLSTATE, an IntegrityError, a driver
-   error without a SQLSTATE) and any other exception are still a 500, re-raised as themselves.
+   FTF-LOOP-2-T-F1); a database the API cannot reach (no SQLSTATE, 08006, 57P01) answers 503
+   `database_unavailable`, logged by type and SQLSTATE only (FTF-LOOP0-F2); any other database
+   error (another SQLSTATE, an IntegrityError) and any other exception are still a 500,
+   re-raised as themselves.
 
 M  FTF-LOOP-2-T-F2: `claim_model_import_job` maps a refused claim update to
    `job_already_claimed`, but a lock or statement timeout propagates as itself (a busy database,
@@ -30,6 +32,12 @@ F  FTF-LOOP-2-T-F3: the OIDC sign-in callback (the real router, behind the app's
    cookie); the helper and the configuration refuse a post-login path that is not same-origin
    (an absolute URL, "//host", a backslash, whitespace or a control character); and a rejected
    ID token is still refused (401) before the lookup.
+
+C  FTF-LOOP0-F2: the real commit-outcome listeners on a real (sqlite, in-memory) engine: a driver
+   error raised by COMMIT is tagged outcome-unknown; the same error raised by a statement, by a
+   rollback after a successful commit, or by a commit on a connection whose commit already
+   finished is not; a non-driver error raised by COMMIT (a cancellation) surfaces as itself,
+   untouched; and the app handler logs the outcome-unknown answer.
 
 The live behaviour (a real row lock, the real create_app() engine, an exhausted pool) is
 tests/integration/test_ftf_loop2t_database_busy.py.
@@ -50,7 +58,7 @@ sys.path.insert(0, str(ROOT / "apps" / "api"))
 from fastapi import FastAPI  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 from packages.security import boundary_database  # noqa: E402
-from sqlalchemy.exc import IntegrityError, OperationalError  # noqa: E402
+from sqlalchemy.exc import IntegrityError, OperationalError, ProgrammingError  # noqa: E402
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError  # noqa: E402
 
 from app.db import database_busy as busy  # noqa: E402
@@ -74,6 +82,24 @@ class _Driver(Exception):
 
 def _operational(sqlstate: str | None) -> OperationalError:
     return OperationalError("UPDATE t SET x = 1", {}, _Driver(sqlstate))
+
+
+def _refused() -> OperationalError:
+    """A connection the pool could not open: SQLAlchemy raises it with no statement."""
+    return OperationalError(None, None, _Driver(None))
+
+
+def _tagged(exc: Any) -> Any:
+    exc.sovra_commit_outcome_unknown = True
+    return exc
+
+
+def _lost_at_commit(sqlstate: str | None) -> OperationalError:
+    """A driver error SQLAlchemy raised during COMMIT on a connection it then invalidated, tagged
+    as database_busy's handle_error listener tags it."""
+    exc = OperationalError(None, None, _Driver(sqlstate), connection_invalidated=True)
+    exc.sovra_commit_outcome_unknown = True  # type: ignore[attr-defined]
+    return exc
 
 
 def part_a() -> None:
@@ -210,10 +236,87 @@ def part_h() -> None:
     strict = TestClient(app, raise_server_exceptions=True)
     other_cases: tuple[tuple[str, BaseException], ...] = (
         ("another SQLSTATE (40001)", _operational("40001")),
-        ("a driver error without a SQLSTATE", _operational(None)),
         ("an IntegrityError (23505)", IntegrityError("INSERT", {}, _Driver("23505"))),
+        # FTF-LOOP0-F2 (A2): no SQLSTATE from a statement on a live connection is a bug.
+        ("a no-SQLSTATE error from a statement on a live connection", _operational(None)),
+        # Only an OperationalError can mean "could not connect": a client-side ProgrammingError
+        # with neither a statement nor a SQLSTATE is still a bug.
+        (
+            "a client-side ProgrammingError with no statement or SQLSTATE",
+            ProgrammingError(None, None, _Driver(None)),
+        ),
+        # A commit that failed with its connection up has a known outcome (not committed).
+        (
+            "a deferred constraint failing at COMMIT, connection up (23505)",
+            _tagged(IntegrityError(None, None, _Driver("23505"))),
+        ),
         ("a non-database error", RuntimeError("boom")),
     )
+    # FTF-LOOP0-F2 (A6): a connection lost during COMMIT -- the write may have landed: 503
+    # database_outcome_unknown with NO Retry-After (a retry could duplicate it), logged.
+    for label, exc in (
+        ("a backend terminated during COMMIT (57P01)", _lost_at_commit("57P01")),
+        ("a connection dropped during COMMIT (no SQLSTATE)", _lost_at_commit(None)),
+    ):
+        raised["exc"] = exc
+        got = client.get("/boom")
+        check(
+            "H",
+            f"{label} answers {got.status_code} {got.text} Retry-After="
+            f"{got.headers.get('retry-after')}",
+            got.status_code == 503
+            and got.json() == {"detail": "database_outcome_unknown"}
+            and "retry-after" not in got.headers,
+        )
+    # The same loss before COMMIT (an invalidated connection on a statement) is unavailable, with
+    # Retry-After: nothing was written.
+    before = OperationalError("UPDATE t", {}, _Driver("57P01"), connection_invalidated=True)
+    raised["exc"] = before
+    got = client.get("/boom")
+    check(
+        "H",
+        f"the same loss on a statement before COMMIT answers {got.status_code} {got.text} "
+        f"Retry-After={got.headers.get('retry-after')}",
+        got.status_code == 503
+        and got.json() == {"detail": "database_unavailable"}
+        and got.headers.get("retry-after") == "5",
+    )
+    # FTF-LOOP0-F2: a database the API cannot reach answers 503 database_unavailable app-wide,
+    # logged with the driver error's type and SQLSTATE only (never its message).
+    import logging
+
+    records: list[logging.LogRecord] = []
+
+    class _Keep(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record)
+
+    keep = _Keep()
+    logging.getLogger("app.db.database_busy").addHandler(keep)
+    try:
+        for label, exc in (
+            ("a driver error without a SQLSTATE while connecting (refused)", _refused()),
+            ("a lost connection (08006)", _operational("08006")),
+            ("an administrator shutdown (57P01)", _operational("57P01")),
+        ):
+            records.clear()
+            raised["exc"] = exc
+            got = client.get("/boom")
+            logged = [r.getMessage() for r in records]
+            check(
+                "H",
+                f"{label} answers {got.status_code} {got.text} Retry-After="
+                f"{got.headers.get('retry-after')}, logged {logged}",
+                got.status_code == 503
+                and got.json() == {"detail": "database_unavailable"}
+                and got.headers.get("retry-after") == "5"
+                and len(records) == 1
+                and records[0].levelno == logging.WARNING
+                and "_Driver" in logged[0]
+                and "driver error text" not in logged[0],
+            )
+    finally:
+        logging.getLogger("app.db.database_busy").removeHandler(keep)
     for label, exc in other_cases:
         raised["exc"] = exc
         got = client.get("/boom")
@@ -393,6 +496,23 @@ def part_f() -> None:
                 )
                 and not any(c.startswith("sovra_session=") for c in set_cookies),
             )
+        # FTF-LOOP0-F2: a database the API cannot reach lands on its own front-door notice.
+        for label, exc in (
+            ("a driver error without a SQLSTATE while connecting (refused)", _refused()),
+            ("a lost connection (08006)", _operational("08006")),
+        ):
+            state["raise"] = exc
+            got = sign_in(strict=True)
+            set_cookies = cookies(got)
+            check(
+                "F",
+                f"{label}: {got.status_code} -> {got.headers.get('location')}",
+                got.status_code == 303
+                and got.headers.get("location")
+                == "http://localhost:3000/?login=database_unavailable"
+                and any(c.startswith('sovra_oidc_txn=""') for c in set_cookies)
+                and not any(c.startswith("sovra_session=") for c in set_cookies),
+            )
         slash = oidc.web_front_door_url(
             dataclasses.replace(settings, allowed_origin="https://factory.example/"),
             oidc.LOGIN_DATABASE_BUSY_PATH,
@@ -453,7 +573,6 @@ def part_f() -> None:
             )
         other_cases: tuple[tuple[str, BaseException], ...] = (
             ("another SQLSTATE (40001)", _operational("40001")),
-            ("a driver error without a SQLSTATE", _operational(None)),
             ("an IntegrityError (23505)", IntegrityError("SELECT", {}, _Driver("23505"))),
             ("a non-database error", RuntimeError("boom")),
         )
@@ -496,12 +615,150 @@ def part_f() -> None:
             setattr(oidc, n, v)
 
 
+def part_c() -> None:
+    import sqlite3
+
+    from sqlalchemy import create_engine, text
+
+    engine = create_engine("sqlite://")
+    dialect: Any = engine.dialect
+    real_commit, real_rollback = dialect.do_commit, dialect.do_rollback
+    state: dict[str, Any] = {}
+
+    def failing_commit(dbapi_conn: Any) -> None:
+        if "commit" in state:
+            raise state["commit"]
+        real_commit(dbapi_conn)
+
+    def failing_rollback(dbapi_conn: Any) -> None:
+        if "rollback" in state:
+            raise state["rollback"]
+        real_rollback(dbapi_conn)
+
+    dialect.do_commit, dialect.do_rollback = failing_commit, failing_rollback
+
+    def outcome(run: Any) -> Any:
+        try:
+            run()
+            return "returned"
+        except BaseException as caught:  # noqa: BLE001
+            return caught
+
+    def commit_once() -> None:
+        with engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+            conn.commit()
+
+    state.clear()
+    state["commit"] = sqlite3.OperationalError("the connection went away during COMMIT")
+    got = outcome(commit_once)
+    check(
+        "C",
+        f"a driver error raised by COMMIT is tagged outcome-unknown ({type(got).__name__}, "
+        f"{busy.is_commit_outcome_unknown(got)})",
+        busy.is_commit_outcome_unknown(got)
+        and busy.database_outage(got) is not None
+        and busy.database_outage(got).detail == "database_outcome_unknown",  # type: ignore[union-attr]
+    )
+    state.clear()
+
+    def statement_error() -> None:
+        with engine.connect() as conn:
+            conn.execute(text("SELECT * FROM no_such_table"))
+
+    got = outcome(statement_error)
+    check(
+        "C",
+        f"the same kind of error raised by a statement is not tagged ({type(got).__name__})",
+        not busy.is_commit_outcome_unknown(got)
+        and getattr(got, "sovra_commit_outcome_unknown", False) is False,
+    )
+
+    def rollback_after_commit() -> None:
+        with engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+            conn.commit()
+            state["rollback"] = sqlite3.OperationalError("lost during ROLLBACK")
+            conn.execute(text("SELECT 1"))
+            conn.rollback()
+
+    got = outcome(rollback_after_commit)
+    state.clear()
+    check(
+        "C",
+        f"a rollback that fails after a successful commit is not tagged ({type(got).__name__})",
+        isinstance(got, Exception) and getattr(got, "sovra_commit_outcome_unknown", False) is False,
+    )
+
+    def second_commit_ok_then_fail() -> None:
+        with engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+            conn.commit()
+            conn.execute(text("SELECT 2"))
+            state["commit"] = sqlite3.OperationalError("lost during the second COMMIT")
+            conn.commit()
+
+    got = outcome(second_commit_ok_then_fail)
+    state.clear()
+    check(
+        "C",
+        f"a later COMMIT on the same connection that fails is tagged ({type(got).__name__})",
+        busy.is_commit_outcome_unknown(got),
+    )
+
+    class _Cancelled(BaseException):
+        pass
+
+    cancelled = _Cancelled()
+    state["commit"] = cancelled
+    got = outcome(commit_once)
+    state.clear()
+    check(
+        "C",
+        f"a non-driver error raised by COMMIT surfaces as itself ({type(got).__name__})",
+        got is cancelled,
+    )
+    dialect.do_commit, dialect.do_rollback = real_commit, real_rollback
+
+    # The app handler logs its outcome-unknown answer.
+    import logging
+
+    records: list[logging.LogRecord] = []
+
+    class _Keep(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record)
+
+    app = FastAPI()
+    busy.install_database_busy_handler(app)
+    lost = OperationalError(None, None, _Driver("57P01"), connection_invalidated=True)
+    lost.sovra_commit_outcome_unknown = True  # type: ignore[attr-defined]
+
+    @app.get("/lost")
+    def lost_route() -> Any:
+        raise lost
+
+    keep = _Keep()
+    logging.getLogger("app.db.database_busy").addHandler(keep)
+    try:
+        answered = TestClient(app, raise_server_exceptions=False).get("/lost")
+    finally:
+        logging.getLogger("app.db.database_busy").removeHandler(keep)
+    check(
+        "C",
+        f"the app handler logs its outcome-unknown answer ({answered.status_code}, "
+        f"{len(records)} record)",
+        answered.status_code == 503 and len(records) == 1,
+    )
+
+
 def main() -> int:
     part_a()
     part_w()
     part_h()
     part_m()
     part_f()
+    part_c()
     if FAILURES:
         print(f"{CID} task proof: {len(FAILURES)} failed")
         return 1

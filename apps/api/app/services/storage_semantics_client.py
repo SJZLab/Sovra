@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import logging
 import urllib.error
 import urllib.request
 from collections.abc import Mapping
@@ -39,6 +40,9 @@ from packages.security.privacy_boundary import (
     runtime_private_boundary,
     urlopen_in_boundary,
 )
+
+# FTF-0502-F1: the windowed read's switch to unconditional windows (key hashed, never raw)
+_window_log = logging.getLogger("sovra.storage.windows")
 
 _ALGORITHM = "AWS4-HMAC-SHA256"
 # FTF-H012-P3-F1: the Factory's own object store moves bodies of any size (dataset objects up
@@ -683,15 +687,24 @@ class S3Client:
         total size, so a window of another object version is never spliced onto
         the first: that raises `S3ObjectChanged`. A missing ETag, an answer that
         is not a 206 for exactly the requested start, or a window that ends
-        short raises instead of being guessed at."""
+        short raises instead of being guessed at.
+
+        FTF-0502-F1: SeaweedFS 3.99 answers 412 to `If-Match` carrying the
+        object's own ETag on a single-PUT object of 8 MiB or more. On a 412 the
+        object is checked once with HEAD: an ETag or size other than the pinned
+        one is a change (`S3ObjectChanged`); the same ETag and size switch the
+        rest of the read to windows without `If-Match`, each still required to
+        answer with the pinned ETag and total size, so an overwrite between
+        windows is caught by the comparison instead of the precondition."""
         if chunk_size <= 0 or window_bytes <= 0:
             raise ValueError("window_bytes and chunk_size must be positive")
         offset = 0
         total: int | None = None
         etag = ""
+        conditional = True
         while total is None or offset < total:
             headers = {"range": f"bytes={offset}-{offset + window_bytes - 1}"}
-            if total is not None:
+            if total is not None and conditional:
                 headers["if-match"] = etag
             signed = sign_request(
                 method="GET",
@@ -707,7 +720,17 @@ class S3Client:
                 resp = self._open(request)
             except urllib.error.HTTPError as exc:
                 if exc.code == 412:
-                    raise S3ObjectChanged from None
+                    if not conditional or total is None:
+                        raise S3ObjectChanged from None
+                    current = self.head_object(bucket, key)
+                    if current.get("etag") != etag or current.get("content-length") != str(total):
+                        raise S3ObjectChanged from None
+                    conditional = False
+                    _window_log.info(
+                        "if-match refused with the object's own etag; unconditional windows",
+                        extra={"object": hashlib.sha256(f"{bucket}/{key}".encode()).hexdigest()},
+                    )
+                    continue
                 if (
                     exc.code == 416
                     and total is None

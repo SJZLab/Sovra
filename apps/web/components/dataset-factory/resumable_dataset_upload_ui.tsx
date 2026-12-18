@@ -76,7 +76,7 @@
 
 import { useEffect, useRef, useState, type ReactNode } from "react";
 
-import { Button, Dialog, useRequestAnnouncer } from "../ui";
+import { Button, Dialog, isServerFailure, serverFailureText, useRequestAnnouncer } from "../ui";
 import { dirFor, type Locale, phrase, resolveLocale } from "../ui/phrases";
 import { rbacText } from "../ui/rbac";
 import { journeyHref } from "./journey_href";
@@ -684,6 +684,15 @@ function accessRecovery(detail: string | null): Txt | null {
 function describeText(status: number, detail: string | null): Txt {
   const known = detail === null ? null : (codeText(detail) ?? accessRecovery(detail));
   if (known) return known;
+  // FTF-LOOP-2-T-W2: a 5xx whose code this screen does not map (or that carries none) is the shared
+  // server text (busy, unavailable or generic), never the raw code. Only the wording: the
+  // failure's kind (retry, resume) is decided by classifyFailure as before.
+  if (isServerFailure(status)) {
+    return {
+      en: serverFailureText(status, detail, "en"),
+      ar: serverFailureText(status, detail, "ar"),
+    };
+  }
   const base = txt("requestFailed", { status });
   return detail === null
     ? base

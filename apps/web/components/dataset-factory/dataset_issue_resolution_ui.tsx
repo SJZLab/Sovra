@@ -44,7 +44,7 @@ import {
   Button,
   EmptyState,
   rbacText,
-  isDatabaseBusy,
+  isServerFailure,
   serverFailureText,
   useFocusNext,
   useRequestAnnouncer,
@@ -167,8 +167,8 @@ export function resolveUrl(base: string): string {
 // `cause` (network errors only): what kind of failure it was, said in words in both languages --
 // never the browser's or the JSON parser's own text (FTF-0516-F2 r1: English as well as Arabic).
 type ErrorView =
-  // FTF-LOOP-2-T-W: `status` is kept for a busy database (5xx database_busy), which renders the
-  // shared busy text rather than the code.
+  // FTF-LOOP-2-T-W2: `status` is kept for a server-side failure (5xx), which renders the shared
+  // server text rather than the code ("" when the reply carried none).
   | { code: string; status?: number }
   | {
       key: M0516Key;
@@ -180,13 +180,15 @@ async function readErrorDetail(response: Response): Promise<ErrorView> {
   try {
     const body: unknown = await response.json();
     if (isRecord(body) && typeof body.detail === "string") {
-      return isDatabaseBusy(response.status, body.detail)
+      return isServerFailure(response.status)
         ? { code: body.detail, status: response.status }
         : { code: body.detail };
     }
   } catch {
     // fall through to the generic message
   }
+  // FTF-LOOP-2-T-W2: a 5xx with no readable code is the shared server text too.
+  if (isServerFailure(response.status)) return { code: "", status: response.status };
   return { key: "requestFailed", vars: { status: String(response.status) } };
 }
 
@@ -562,13 +564,14 @@ export function DatasetIssueResolutionUI({
     value === null || value === undefined || value === "" ? tr("notRecorded") : data(String(value));
   const renderError = (e: ErrorView): ReactNode => {
     if ("code" in e) {
-      // FTF-LOOP-2-T-W: a busy database is the shared busy text (wait a few seconds, retry).
-      if (e.status !== undefined) return serverFailureText(e.status, e.code, lang);
-      const known = error0516(e.code, lang);
+      const known = e.code ? error0516(e.code, lang) : null;
       if (known !== null) return known;
       // FTF-UX07 (N1): an access refusal names its recovery from the shared map, never "retry".
-      const access = rbacText(e.code, lang);
+      const access = e.code ? rbacText(e.code, lang) : null;
       if (access !== null) return access;
+      // FTF-LOOP-2-T-W2: a 5xx whose code this screen does not map (or that carries none) is the
+      // shared server text and its next step; the screen's own codes are mapped first.
+      if (e.status !== undefined) return serverFailureText(e.status, e.code || null, lang);
       // FTF-0516-F2: a code this screen does not know gets a lead sentence, in both languages,
       // with the code once as data (English used to show the bare code).
       return (

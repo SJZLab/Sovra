@@ -25,7 +25,20 @@ C  FTF-LOOP-2-T-F3: the real OIDC sign-in callback (its router behind the databa
    stubbed): with the table locked by another transaction past the lock bound, and with the only
    pooled connection taken, the callback answers 303 to the web origin's `/?login=database_busy`
    (`allowed_origin`) with no session
-   cookie; once both are released the same sign-in succeeds (302 with a session cookie).
+   cookie; once both are released the same sign-in succeeds (302 with a session cookie); with
+   the database unreachable (FTF-LOOP0-F2) it answers 303 to `/?login=database_unavailable`.
+
+R  FTF-LOOP-0-F1: database outages during `require_role`'s role lookup, on the real target
+   connection router with the real `build_role_lookup` and NO app-level database handler (so a
+   typed answer is the guard's own): a refused connection (nothing listening) and a backend
+   terminated mid-lookup (57P01) answer 503 `database_unavailable`; `memberships` locked past
+   the lock bound (55P03), a lookup cancelled at the statement bound (57014, bounds swapped as in
+   S) and an exhausted pool answer 503 `database_busy`; all with `Retry-After: 5`. A programming
+   error (the lookup's table missing from the search path, 42P01) is still a 500; once released
+   the same request succeeds. FTF-LOOP0-F2: outside the guards, the app-level handler answers a
+   refused connection as the same 503 `database_unavailable`; a backend terminated during COMMIT
+   (a deferred trigger holds it) answers 503 `database_outcome_unknown` with no Retry-After, and
+   the same termination on the INSERT before COMMIT answers `database_unavailable` with it.
 
 Requires SOVRA_DATABASE_URL (migration owner) and SOVRA_APP_DB_PASSWORD.
 Run: python3 tests/integration/test_ftf_loop2t_database_busy.py
@@ -73,6 +86,7 @@ EXERCISES = (
     "apps.api.app.db.database_busy",
     "apps.api.app.main",
     "apps.api.app.auth.oidc_login",
+    "apps.api.app.auth.rbac_middleware",
 )
 FAILURES: list[str] = []
 HERE = Path(__file__).resolve().parent
@@ -209,6 +223,7 @@ def main() -> None:
         part_m(app_url)
         _run(migration_url, app_url)
         part_c(migration_url, app_url)
+        part_r(migration_url, app_url)
     _finish()
 
 
@@ -323,11 +338,330 @@ def part_c(migration_url: str, app_url: str) -> None:
             and got.headers.get("location") == "http://localhost:3000/"
             and session_set(got),
         )
+        # FTF-LOOP0-F2: a database the API cannot reach (nothing listens on its port) lands on
+        # the front door's own unavailable notice, with no session.
+        import socket
+
+        from sqlalchemy.engine import make_url
+
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            dead_port = probe.getsockname()[1]
+        dead = create_platform_engine(
+            make_url(app_url).set(host="127.0.0.1", port=dead_port).render_as_string(False),
+            connect_args=api_engine_connect_args(),
+        )
+        try:
+            dead_app = FastAPI()
+            install_database_busy_handler(dead_app)
+            dead_app.include_router(
+                oidc.build_oidc_login_router(
+                    settings,
+                    client_secret="s",
+                    signing_key=b"k" * 32,
+                    membership_lookup=build_membership_status_lookup(sessionmaker(bind=dead)),
+                )
+            )
+            client = TestClient(
+                dead_app, base_url="https://testserver", raise_server_exceptions=False
+            )
+            got, _elapsed = sign_in()
+        finally:
+            dead.dispose()
+        check(
+            f"C with the database unreachable the callback answers {got.status_code} -> "
+            f"{got.headers.get('location')}, session cookie {session_set(got)}",
+            got.status_code == 303
+            and got.headers.get("location") == "http://localhost:3000/?login=database_unavailable"
+            and not session_set(got),
+        )
     finally:
         for n, v in saved.items():
             setattr(oidc, n, v)
         small.dispose()
         owner.dispose()
+
+
+def _commit_loss(owner: Any, app_url: str) -> None:
+    from fastapi.testclient import TestClient
+
+    table = f"loop0f2_commit_probe_{uuid.uuid4().hex[:8]}"
+    with owner.begin() as conn:
+        conn.execute(text(f"CREATE TABLE {table} (x int)"))
+        conn.execute(
+            text(
+                f"CREATE FUNCTION {table}_slow() RETURNS trigger LANGUAGE plpgsql AS "
+                "$$ BEGIN PERFORM pg_sleep(4); RETURN NULL; END $$"
+            )
+        )
+        conn.execute(
+            text(
+                f"CREATE CONSTRAINT TRIGGER slow AFTER INSERT ON {table} DEFERRABLE INITIALLY "
+                f"DEFERRED FOR EACH ROW EXECUTE FUNCTION {table}_slow()"
+            )
+        )
+        conn.execute(text(f"GRANT INSERT ON {table} TO sovra_app"))
+    engine = create_platform_engine(app_url, connect_args=api_engine_connect_args())
+    # Autocommit: pg_stat_activity is a per-transaction snapshot, so each poll must be fresh.
+    signaller = create_engine(app_url, isolation_level="AUTOCOMMIT").connect()
+    app = FastAPI()
+    install_database_busy_handler(app)
+    factory = sessionmaker(bind=engine)
+
+    @app.post("/write")
+    def write() -> dict[str, bool]:
+        with factory() as session:
+            session.execute(text(f"INSERT INTO {table} VALUES (1)"))
+            session.commit()
+        return {"ok": True}
+
+    def terminate_when(query: str) -> Any:
+        for _ in range(60):
+            pid = signaller.execute(
+                text(
+                    "SELECT pid FROM pg_stat_activity WHERE usename = current_user "
+                    "AND query = :q AND state = 'active' AND pid <> pg_backend_pid()"
+                ),
+                {"q": query},
+            ).scalar()
+            if pid is not None:
+                signaller.execute(text("SELECT pg_terminate_backend(:p)"), {"p": pid})
+                return pid
+            time.sleep(0.1)
+        return None
+
+    client = TestClient(app, raise_server_exceptions=False)
+    try:
+        with ThreadPoolExecutor(1) as pool:
+            killer = pool.submit(terminate_when, "COMMIT")
+            got = client.post("/write")
+            pid = killer.result(timeout=30)
+        check(
+            f"R a backend terminated during COMMIT (pid {pid}) answers {got.status_code} "
+            f"{got.text} Retry-After={got.headers.get('retry-after')}",
+            pid is not None
+            and got.status_code == 503
+            and got.json() == {"detail": "database_outcome_unknown"}
+            and "retry-after" not in got.headers,
+        )
+        with owner.begin() as conn:
+            conn.execute(text(f"DROP TRIGGER slow ON {table}"))
+            conn.execute(
+                text(
+                    f"CREATE OR REPLACE FUNCTION {table}_slow() RETURNS trigger LANGUAGE "
+                    "plpgsql AS $$ BEGIN RETURN NULL; END $$"
+                )
+            )
+            conn.execute(
+                text(
+                    f"CREATE FUNCTION {table}_hold() RETURNS trigger LANGUAGE plpgsql AS "
+                    "$$ BEGIN PERFORM pg_sleep(4); RETURN NEW; END $$"
+                )
+            )
+            conn.execute(
+                text(
+                    f"CREATE TRIGGER hold BEFORE INSERT ON {table} FOR EACH ROW "
+                    f"EXECUTE FUNCTION {table}_hold()"
+                )
+            )
+        with ThreadPoolExecutor(1) as pool:
+            killer = pool.submit(terminate_when, f"INSERT INTO {table} VALUES (1)")
+            got = client.post("/write")
+            pid = killer.result(timeout=30)
+        check(
+            f"R the same termination on the INSERT, before COMMIT (pid {pid}), answers "
+            f"{got.status_code} {got.text} Retry-After={got.headers.get('retry-after')}",
+            pid is not None
+            and got.status_code == 503
+            and got.json() == {"detail": "database_unavailable"}
+            and got.headers.get("retry-after") == "5",
+        )
+    finally:
+        signaller.close()
+        engine.dispose()
+        with owner.begin() as conn:
+            conn.execute(text(f"DROP TABLE IF EXISTS {table}"))
+            conn.execute(text(f"DROP FUNCTION IF EXISTS {table}_slow()"))
+            conn.execute(text(f"DROP FUNCTION IF EXISTS {table}_hold()"))
+
+
+def part_r(migration_url: str, app_url: str) -> None:
+    import socket
+
+    from sqlalchemy.engine import make_url
+
+    import app.db.database_busy as busy_module
+
+    owner = create_engine(migration_url)
+    suffix = uuid.uuid4().hex[:8]
+    org_id, project_id, admin = _seed(owner, f"r{suffix}")
+    targets = f"/api/v1/organizations/{org_id}/projects/{project_id}/target-connections"
+
+    def guarded(engine: Any) -> Any:
+        return p1._running_app(_app(sessionmaker(bind=engine), app_handlers=False))
+
+    def answer(port: int) -> tuple[Any, Any, dict[str, str], float]:
+        return request(port, "GET", targets, subject=admin)
+
+    def typed(code: str, got: tuple[Any, Any, dict[str, str], float]) -> bool:
+        status, payload, headers, _elapsed = got
+        return status == 503 and payload == {"detail": code} and headers.get("retry-after") == "5"
+
+    def locked_memberships() -> tuple[Any, Any]:
+        conn = owner.connect()
+        tx = conn.begin()
+        conn.execute(text("LOCK TABLE memberships IN ACCESS EXCLUSIVE MODE"))
+        return conn, tx
+
+    # A refused connection: nothing listens on the port the engine points at.
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        dead_port = probe.getsockname()[1]
+    dead = create_platform_engine(
+        make_url(app_url).set(host="127.0.0.1", port=dead_port).render_as_string(False),
+        connect_args=api_engine_connect_args(),
+    )
+    with guarded(dead) as base:
+        got = answer(int(base.rsplit(":", 1)[1]))
+    dead.dispose()
+    check(
+        f"R a refused connection answers {got[0]} {got[1]} Retry-After={got[2].get('retry-after')}",
+        typed("database_unavailable", got),
+    )
+
+    # FTF-LOOP0-F2 (A6): a backend terminated while its COMMIT is in flight (a deferred trigger
+    # holds the commit) -- the real handle_error tag -- answers 503 database_outcome_unknown with
+    # no Retry-After; the same termination on a statement before COMMIT is database_unavailable
+    # with Retry-After.
+    _commit_loss(owner, app_url)
+
+    # FTF-LOOP0-F2: outside the role guards, the app-level handler answers the same outage: a
+    # route that reads the database through the API's own handlers (no guard) on the dead engine.
+    from fastapi.testclient import TestClient
+
+    plain = FastAPI()
+    install_database_busy_handler(plain)
+    dead_factory = sessionmaker(bind=dead)
+
+    @plain.get("/read")
+    def read() -> dict[str, int]:
+        with dead_factory() as session:
+            return {"one": int(session.execute(text("SELECT 1")).scalar_one())}
+
+    answered = TestClient(plain, raise_server_exceptions=False).get("/read")
+    check(
+        f"R outside the guards a refused connection answers {answered.status_code} "
+        f"{answered.text} Retry-After={answered.headers.get('retry-after')}",
+        answered.status_code == 503
+        and answered.json() == {"detail": "database_unavailable"}
+        and answered.headers.get("retry-after") == "5",
+    )
+
+    api_engine = create_platform_engine(app_url, connect_args=api_engine_connect_args())
+    with guarded(api_engine) as base:
+        port = int(base.rsplit(":", 1)[1])
+        # memberships locked past the lock bound (55P03).
+        conn, tx = locked_memberships()
+        try:
+            got = answer(port)
+        finally:
+            tx.rollback()
+            conn.close()
+        check(
+            f"R memberships locked past the lock bound answers {got[0]} {got[1]} in "
+            f"{got[3]:.1f}s",
+            typed("database_busy", got) and 4.5 <= got[3] < 8.0,
+        )
+        # A backend terminated while its lookup waits (57P01). The app role finds and signals its
+        # own backend (a role may see and terminate its own sessions; no superuser needed).
+        conn, tx = locked_memberships()
+        signaller = create_engine(app_url).connect()
+        try:
+            with ThreadPoolExecutor(1) as pool:
+                waiting = pool.submit(answer, port)
+                pid = None
+                for _ in range(40):
+                    pid = signaller.execute(
+                        text(
+                            "SELECT pid FROM pg_stat_activity WHERE wait_event_type = 'Lock' "
+                            "AND datname = current_database() AND pid <> pg_backend_pid()"
+                        )
+                    ).scalar()
+                    if pid is not None:
+                        break
+                    time.sleep(0.1)
+                if pid is not None:
+                    signaller.execute(text("SELECT pg_terminate_backend(:p)"), {"p": pid})
+                got = waiting.result(timeout=30)
+        finally:
+            signaller.close()
+            tx.rollback()
+            conn.close()
+        check(
+            f"R a backend terminated mid-lookup (pid {pid}) answers {got[0]} {got[1]} in "
+            f"{got[3]:.1f}s",
+            pid is not None and typed("database_unavailable", got) and got[3] < 4.5,
+        )
+        got = answer(port)
+        check(f"R once released the same request succeeds ({got[0]})", got[0] == 200)
+    api_engine.dispose()
+
+    # A lookup cancelled at the statement bound (57014): the bounds swapped as in S.
+    saved = (busy_module.API_LOCK_TIMEOUT_MS, busy_module.API_STATEMENT_TIMEOUT_MS)
+    busy_module.API_LOCK_TIMEOUT_MS = 60000  # type: ignore[misc]
+    busy_module.API_STATEMENT_TIMEOUT_MS = 2000  # type: ignore[misc]
+    try:
+        short = create_platform_engine(app_url, connect_args=busy_module.api_engine_connect_args())
+    finally:
+        busy_module.API_LOCK_TIMEOUT_MS, busy_module.API_STATEMENT_TIMEOUT_MS = saved  # type: ignore[misc]
+    with guarded(short) as base:
+        conn, tx = locked_memberships()
+        try:
+            got = answer(int(base.rsplit(":", 1)[1]))
+        finally:
+            tx.rollback()
+            conn.close()
+    short.dispose()
+    check(
+        f"R a lookup cancelled at the statement bound (2 s here, lock 60 s) answers {got[0]} "
+        f"{got[1]} in {got[3]:.1f}s",
+        typed("database_busy", got) and 1.5 <= got[3] < 4.5,
+    )
+
+    # An exhausted pool: one connection, a 2 s bound, held by the test.
+    small = create_platform_engine(
+        app_url,
+        connect_args=api_engine_connect_args(),
+        pool_size=1,
+        max_overflow=0,
+        pool_timeout=2,
+    )
+    with guarded(small) as base:
+        port = int(base.rsplit(":", 1)[1])
+        held = small.connect()
+        try:
+            got = answer(port)
+        finally:
+            held.close()
+        check(
+            f"R with the only pooled connection taken the lookup answers {got[0]} {got[1]} in "
+            f"{got[3]:.1f}s",
+            typed("database_busy", got) and 1.5 <= got[3] < 4.5,
+        )
+        got = answer(port)
+        check(f"R once the connection is back the same request succeeds ({got[0]})", got[0] == 200)
+    small.dispose()
+
+    # A programming error: the lookup's table is not on the search path (42P01).
+    broken = create_platform_engine(app_url, connect_args={"options": "-c search_path=pg_catalog"})
+    with guarded(broken) as base:
+        got = answer(int(base.rsplit(":", 1)[1]))
+    broken.dispose()
+    check(
+        f"R a programming error in the lookup still surfaces as a 500 ({got[0]} {got[1]!r})",
+        got[0] == 500,
+    )
+    owner.dispose()
 
 
 def _seed(owner: Any, suffix: str) -> tuple[uuid.UUID, uuid.UUID, str]:
@@ -361,9 +695,10 @@ def _seed(owner: Any, suffix: str) -> tuple[uuid.UUID, uuid.UUID, str]:
         return org.id, project.id, f"admin-{suffix}"
 
 
-def _app(factory: Any) -> FastAPI:
+def _app(factory: Any, *, app_handlers: bool = True) -> FastAPI:
     app = FastAPI()
-    install_database_busy_handler(app)
+    if app_handlers:
+        install_database_busy_handler(app)
     app.include_router(
         build_target_application_connection_router(
             factory,
