@@ -511,6 +511,14 @@ class _Backend:
     def deletes(self) -> list[str]:
         return [r for r in self.requests if r.startswith("DELETE /v1/secret/metadata/")]
 
+    def own_path(self) -> str | None:
+        """The KV path this create read or wrote first (its own fresh path), if it reached one."""
+        for request in self.requests:
+            method, _, path = request.partition(" ")
+            if method in ("GET", "POST") and path.startswith("/v1/secret/data/"):
+                return path.removeprefix("/v1/secret/data/")
+        return None
+
 
 def _kv(fail_post_from: int | None = None, delete: int = 204) -> Callable[[str, str, int], int]:
     """A KV v2 backend: an absent path reads 404, a data write answers 200 until the
@@ -531,6 +539,24 @@ def _kv(fail_post_from: int | None = None, delete: int = 204) -> Callable[[str, 
 class _FailingFlush(_Session):
     def flush(self) -> None:
         raise RuntimeError("the row write failed")
+
+
+class _FailingAuditFlush(_Session):
+    """The row flush passes; the next one (the audit row's) fails."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.flushes = 0
+
+    def flush(self) -> None:
+        self.flushes += 1
+        if self.flushes > 1:
+            raise RuntimeError("the audit write failed")
+
+
+class _InterruptedFlush(_Session):
+    def flush(self) -> None:
+        raise KeyboardInterrupt
 
 
 UNAVAILABLE = (503, {"detail": "secret_manager_unavailable"})
@@ -597,6 +623,30 @@ def outage_problems() -> list[str]:
             {"connection_config": None},
         ),
         (
+            "the config alone stored, the row write failing",
+            _kv(),
+            _FailingFlush(),
+            (500, None),
+            True,
+            {"credential": None},
+        ),
+        (
+            "both stored, the row write failing, the clean-up refused (the 500 stands)",
+            _kv(delete=500),
+            _FailingFlush(),
+            (500, None),
+            True,
+            {},
+        ),
+        (
+            "both stored, the audit row's write failing",
+            _kv(),
+            _FailingAuditFlush(),
+            (500, None),
+            True,
+            {},
+        ),
+        (
             "nothing to store, the row write failing (no delete: nothing was written)",
             _kv(),
             _FailingFlush(),
@@ -634,11 +684,22 @@ def outage_problems() -> list[str]:
                 body = None  # an untyped server error is not JSON
             if (reply.status_code, body) != expected:
                 found.append(f"backend {label}: {reply.status_code} {reply.text[:120]}")
-            if written or (session.added and type(session) is _Session):
+            # a session whose flush fails is rolled back by its caller: only a plain one stays empty
+            if type(session) is _Session and (written or session.added):
                 found.append(f"backend {label}: wrote {len(session.added)} row(s), {written}")
             deletes = backend.deletes()
-            if cleaned and not (deletes and all(d.startswith(prefix) for d in deletes)):
-                found.append(f"backend {label}: its stored secret was not deleted ({deletes})")
+            own = backend.own_path()
+            exact = f"DELETE /v1/secret/metadata/{own}"
+            if cleaned and not (
+                deletes
+                and own
+                and own.startswith(prefix[len("DELETE /v1/secret/metadata/") :])
+                and all(d == exact for d in deletes)
+            ):
+                found.append(
+                    f"backend {label}: its own stored path ({own}) was not the one deleted "
+                    f"({deletes})"
+                )
             if not cleaned and deletes:
                 found.append(f"backend {label}: a delete with nothing stored ({deletes})")
             if answer is not None and not backend.requests and change.get("credential", 1):
@@ -675,6 +736,31 @@ def outage_problems() -> list[str]:
             found.append(
                 f"backend up: {created.display_name} {sorted(stored)} {written} {backend.deletes()}"
             )
+        # an interrupt (not an Exception) mid-create: its own path deleted, the interrupt re-raised
+        backend = _Backend(_kv())
+        sessions.append(_InterruptedFlush())
+        interrupted = False
+        try:
+            crud.create_dataset_source_connection(
+                sessions[-1],  # type: ignore[arg-type]
+                _Context(),  # type: ignore[arg-type]
+                project_id=project,
+                source_type="s3",
+                display_name="h012-f2",
+                allowed_purposes=["training"],
+                security_classification="internal",
+                credential=S3_CREDENTIAL,
+                connection_config=S3_CONFIG,
+                secret_manager_config=backend.config(),
+                actor=crud.ActorInfo(actor_type="user", actor_id="u", request_id="r"),
+            )
+        except KeyboardInterrupt:
+            interrupted = True
+        finally:
+            backend.close()
+        own = backend.own_path()
+        if not interrupted or backend.deletes() != [f"DELETE /v1/secret/metadata/{own}"]:
+            found.append(f"an interrupted create: {interrupted} {backend.deletes()}")
     finally:
         for restore in restores:
             restore()
