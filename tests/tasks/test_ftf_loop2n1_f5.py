@@ -270,6 +270,30 @@ def main() -> int:
                 tg.start_soon(probe, org_e, "own_cap")
                 await anyio.sleep(WAIT_S / 2)
                 out["own_cap_waiting"] = at._BULK.borrowed_tokens
+                out["own_cap_gate"] = at._GATE.borrowed_tokens
+                await anyio.sleep(WAIT_S)
+                release.set()
+            release.clear()
+
+            # Q0: org G holds its two bulk calls; its third waits on G's own bulk cap holding no
+            # global bulk token, so org H's bulk call, started meanwhile, is served at once.
+            org_g, org_h = uuid.UUID(int=60), uuid.UUID(int=61)
+
+            async def hold_bulk(org: uuid.UUID) -> None:
+                try:
+                    await at.run_argilla_off_loop(held, org=org, bulk=True)
+                except HTTPException:
+                    out.setdefault("holders_refused", []).append(org)
+                    started.release()
+
+            async with anyio.create_task_group() as tg:
+                for _ in range(at.ARGILLA_ORG_BULK_LIMIT):
+                    tg.start_soon(hold_bulk, org_g)
+                await wait_started(at.ARGILLA_ORG_BULK_LIMIT)
+                tg.start_soon(probe, org_g, "third_bulk")
+                await anyio.sleep(WAIT_S / 4)
+                out["third_waiting_bulk"] = at._BULK.borrowed_tokens
+                tg.start_soon(probe, org_h, "other_bulk")
                 await anyio.sleep(WAIT_S)
                 release.set()
             release.clear()
@@ -308,10 +332,23 @@ def main() -> int:
             f"the full bulk limiter holds {dq.get('bulk_full_org_tokens')} of its organization's "
             f"tokens, refused {dq.get('bulk_full')}; after {dq.get('after')}",
             dq.get("own_cap_waiting") == 1
+            and dq.get("own_cap_gate") == at.ARGILLA_ORG_LIMIT
             and dq.get("own_cap", (None,))[0] == 503
             and dq.get("bulk_full_org_tokens") == 0
             and dq.get("bulk_full", (None,))[0] == 503
             and dq.get("after") == clean,
+        )
+
+        third, other = dq.get("third_bulk", (None, 0.0)), dq.get("other_bulk", (None, 0.0))
+        check(
+            "B",
+            f"org G's third bulk call waits on G's own bulk cap holding no global bulk token "
+            f"({dq.get('third_waiting_bulk')} borrowed) and is refused {third}; org H's bulk call "
+            f"started meanwhile is {other}",
+            dq.get("third_waiting_bulk") == at.ARGILLA_ORG_BULK_LIMIT
+            and third[0] == 503
+            and other[0] == "served"
+            and other[1] < WAIT_S / 4,
         )
 
         async def errors() -> dict[bool, Any]:
