@@ -43,10 +43,25 @@ def leftovers() -> list[str]:
     return [path for path in _made if os.path.lexists(path)]
 
 
+def _writable(function: object, path: str, _exc: BaseException) -> None:
+    """rmtree could not remove `path`: give its directory back write permission and retry once
+    (a suite may leave a read-only directory; a non-root runner could not remove it otherwise)."""
+    try:
+        os.chmod(os.path.dirname(path), 0o700)
+        if os.path.isdir(path) and not os.path.islink(path):
+            os.chmod(path, 0o700)
+            shutil.rmtree(path, ignore_errors=True)
+        else:
+            os.unlink(path)
+    except OSError:
+        pass
+
+
 def cleanup() -> list[str]:
     """Remove every recorded directory; return the ones that could not be removed."""
     for path in reversed(_made):
-        shutil.rmtree(path, ignore_errors=True)
+        if os.path.lexists(path):
+            shutil.rmtree(path, onexc=_writable)
     return leftovers()
 
 
