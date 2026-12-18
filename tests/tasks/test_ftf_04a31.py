@@ -26,8 +26,8 @@ GitHub App credentials. This proof shows, without them and without a network:
             grant, checks `private` on the listing's own entry, and builds every router with its
             production defaults (no GitHub base-URL or policy override)
 
-Criterion ids FTF-04A31-F2-CIGATE, FTF-04A31-P1-BLOCKED, -HOST, -READONLY, -PRIVATE, -JWT, -WALK, -WIRING. Every fault
-(in-memory) must turn it RED. Run: uv run python3 tests/tasks/test_ftf_04a31.py
+Criterion ids FTF-04A31-F2-CIGATE, FTF-04A31-P1-BLOCKED, -HOST, -READONLY, -PRIVATE, -JWT, -WALK,
+-WIRING. Every fault (in-memory) must turn it RED. Run: uv run python3 tests/tasks/test_ftf_04a31.py
 """
 
 from __future__ import annotations
