@@ -15,6 +15,9 @@ security). Proves:
     `result_sha256` rewritten from `result_document` in the same transaction) is refused by this
     CHECK, and the run still reads as recorded; every pair outside the table is refused, every
     pair in it accepted;
+  - FTF-0615-F1-B: the runbook's pre-upgrade query (docs/operations/upgrade_preflight.md), as
+    the migration owner, lists nothing where the check holds, and in the scratch copy below lists
+    exactly the committed row the check refuses, which blocks adding the check;
   - with the constraint dropped in a scratch copy of the database (CREATE DATABASE ... TEMPLATE),
     the same probe commits there and the engine-evidence view, as `sovra_app`, refuses the
     self-consistent row (`evaluation_run_integrity_failed`), never serving it.
@@ -55,6 +58,23 @@ DOWN_REVISION = "0062_tool_call_parser"
 CHECK_NAME = "ck_evaluation_case_results_status_reason"
 WORKER = store.EvaluationRunActor("worker", "evaluation-worker", "evaluator", "req-0615-f1")
 Term = store.CaseTermination
+
+
+PREFLIGHT_DOC = ROOT / "docs" / "operations" / "upgrade_preflight.md"
+PREFLIGHT_MARKER = "<!-- preflight: 0063_case_status_reason_pair -->"
+
+
+def _preflight_query() -> str:
+    """FTF-0615-F1-B: the runbook's 0063 query, the sql block right after its marker (the task
+    proof pins it to the migration's condition; here it runs on PostgreSQL 16)."""
+    doc = PREFLIGHT_DOC.read_text(encoding="utf-8")
+    rest = doc[doc.index(PREFLIGHT_MARKER) + len(PREFLIGHT_MARKER) :].lstrip("\n")
+    return rest.removeprefix("```sql\n").partition("\n```")[0]
+
+
+def _listed(engine: Any) -> list[Any]:
+    with engine.connect() as conn:
+        return [row.id for row in conn.execute(text(_preflight_query()))]
 
 
 def check(description: str, condition: bool) -> None:
@@ -325,6 +345,12 @@ def main() -> None:
         _refused_by(owner_pair("pass", "tool_policy_violation")) == f"check:{CHECK_NAME}",
     )
 
+    listed = _listed(owner)
+    check(
+        f"the runbook's pre-upgrade query, as the migration owner, lists nothing where the check holds ({listed})",
+        listed == [],
+    )
+
     # ---- scratch copy without the constraint: the read side alone refuses ---------------------
     app_engine.dispose()
     owner.dispose()
@@ -341,6 +367,32 @@ def main() -> None:
             conn.execute(text(f"ALTER TABLE evaluation_case_results DROP CONSTRAINT {CHECK_NAME}"))
         got = _refused_by(lambda: _committed_probe(scratch_owner, row_ids[c1], run_id))
         check(f"in the scratch copy without the constraint the probe commits ({got})", got is None)
+        listed = _listed(scratch_owner)
+        check(
+            f"... the runbook's pre-upgrade query lists exactly that stored row ({listed})",
+            listed == [row_ids[c1]],
+        )
+        spec = importlib.util.spec_from_file_location(
+            "m0063_for_preflight", API_ROOT / "alembic" / "versions" / f"{REVISION}.py"
+        )
+        m63 = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m63)
+        with scratch_owner.connect() as conn, conn.begin() as tx:
+            try:
+                conn.execute(
+                    text(
+                        f"ALTER TABLE evaluation_case_results ADD CONSTRAINT {CHECK_NAME} "
+                        f"CHECK ({m63.condition()})"
+                    )
+                )
+                added = True
+            except DBAPIError:
+                added = False
+            tx.rollback()
+        check(
+            "... and while it is stored, 0063's check cannot be added (what the upgrade would do)",
+            added is False,
+        )
         with scratch_owner.connect() as conn:
             stored = conn.execute(
                 text(

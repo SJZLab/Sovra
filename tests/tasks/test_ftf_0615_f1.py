@@ -12,6 +12,9 @@ engine-evidence view serving it. This proof:
   revision id fits `alembic_version.version_num` (varchar(32)) and follows 0062; its CHECK
   condition, evaluated by a real SQL engine (SQLite) over every status x reason (plus an unknown
   and a NULL status, and no termination), admits exactly the mapping's pairs;
+* PREFLIGHT (FTF-0615-F1-B): the pre-upgrade query in docs/operations/upgrade_preflight.md lists
+  exactly the rows 0063's CHECK refuses, run by SQLite over every status x reason in a table
+  without the check, and its filter is the negation of the migration's own condition;
 * READ: a self-consistent row (hash rewritten with it) holding a pair outside the table is refused
   `evaluation_run_integrity_failed` on read, never served (Law 17); a self-consistent rewrite to a
   pair the status admits, and a run without terminations, still read;
@@ -49,6 +52,8 @@ CID = "FTF-0615-F1"
 FAILURES: list[str] = []
 CHECKS = [0]
 VERSIONS = ROOT / "apps" / "api" / "alembic" / "versions"
+PREFLIGHT_DOC = ROOT / "docs" / "operations" / "upgrade_preflight.md"
+PREFLIGHT_MARKER = "<!-- preflight: 0063_case_status_reason_pair -->"
 
 
 def check(area: str, description: str, condition: bool) -> None:
@@ -202,6 +207,109 @@ def part_migration() -> None:
             )
         ],
     )
+
+
+# ------------------------------------------------------------------------------------- PREFLIGHT
+
+
+def preflight_query(doc: str) -> str | None:
+    """The 0063 query in the upgrade preflight runbook: the sql block right after its marker."""
+    at = doc.find(PREFLIGHT_MARKER)
+    if at < 0:
+        return None
+    rest = doc[at + len(PREFLIGHT_MARKER) :].lstrip("\n")
+    if not rest.startswith("```sql\n"):
+        return None
+    body, fence, _ = rest[len("```sql\n") :].partition("\n```")
+    return body if fence else None
+
+
+def _normal(sql: str) -> str:
+    return " ".join(sql.split()).replace("( ", "(").replace(" )", ")")
+
+
+def preflight_problems(doc: str) -> list[str]:
+    """FTF-0615-F1-B: the runbook's pre-upgrade query lists exactly the rows 0063's CHECK
+    refuses. Run by a real SQL engine (SQLite) over every status x reason (plus an unknown and a
+    NULL status, and no termination) in a table without the check; and its filter is the
+    negation of the migration's own condition, text for text (whitespace aside)."""
+    query = preflight_query(doc)
+    if query is None:
+        return ["the runbook has no sql block after the 0063 marker"]
+    found: list[str] = []
+    where = _normal(query).partition(" WHERE ")[2].partition(" ORDER BY ")[0]
+    if where != f"NOT ({m63.condition()})":
+        found.append("its filter is not NOT (<0063's condition>)")
+    engine = create_engine("sqlite://")
+    statuses = (*store.CATEGORIES, "unknown", None)
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "CREATE TABLE evaluation_case_results (id INTEGER PRIMARY KEY, "
+                "organization_id INTEGER, project_id INTEGER, evaluation_run_id INTEGER, "
+                "case_id INTEGER, status VARCHAR(32), termination_reason VARCHAR(32))"
+            )
+        )
+        for status in statuses:
+            for reason in (*store.TERMINATION_REASONS, None):
+                conn.execute(
+                    text(
+                        "INSERT INTO evaluation_case_results (organization_id, project_id, "
+                        "evaluation_run_id, case_id, status, termination_reason) "
+                        "VALUES (1, 1, 1, 1, :s, :r)"
+                    ),
+                    {"s": status, "r": reason},
+                )
+        try:
+            listed: set[tuple[Any, Any]] | None = {
+                (row.status, row.termination_reason) for row in conn.execute(text(query))
+            }
+        except Exception:  # noqa: BLE001 -- a query that does not run is the finding
+            listed = None
+    engine.dispose()
+    if listed is None:
+        return [*found, "the query does not run"]
+    admitted = {(s, r) for s, reasons in store._REASONS_BY_STATUS.items() for r in reasons} | {
+        (s, None) for s in statuses
+    }
+    refused = {(s, r) for s in statuses for r in (*store.TERMINATION_REASONS, None)} - admitted
+    if listed != refused:
+        found.append(
+            f"it lists {len(listed)} pair(s), the check refuses {len(refused)} "
+            f"({sorted(map(str, listed ^ refused))[:4]})"
+        )
+    return found
+
+
+PREFLIGHT_FAULTS: list[tuple[str, str, str]] = [
+    ("a pair dropped from the query", "OR (status = 'timeout'", "OR (status = 'timeoutx'"),
+    ("the negation dropped", "WHERE NOT (", "WHERE ("),
+    ("the COALESCE dropped (a NULL status missed)", "OR COALESCE(", "OR ("),
+    (
+        "a runaway admitted for tool_fail",
+        "IN ('completed', 'error'",
+        "IN ('loop_detected', 'completed', 'error'",
+    ),
+    ("the marker renamed", PREFLIGHT_MARKER, "<!-- preflight: 0063 -->"),
+]
+
+
+def part_preflight() -> None:
+    doc = PREFLIGHT_DOC.read_text(encoding="utf-8")
+    found = preflight_problems(doc)
+    check(
+        "PREFLIGHT",
+        f"the runbook's pre-upgrade query lists exactly the rows 0063's check refuses ({found})",
+        not found,
+    )
+    for label, old, new in PREFLIGHT_FAULTS:
+        count = doc.count(old)
+        reported = preflight_problems(doc.replace(old, new, 1)) if count else []
+        check(
+            "PREFLIGHT",
+            f"fault -> RED: {label} ({count} match; {reported[:1]})",
+            count >= 1 and bool(reported),
+        )
 
 
 # ------------------------------------------------------------------------------------------ READ
@@ -581,6 +689,7 @@ def part_order() -> None:
 
 def main() -> None:
     part_migration()
+    part_preflight()
     part_read()
     part_runner()
     part_order()
