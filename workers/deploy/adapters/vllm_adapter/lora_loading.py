@@ -96,6 +96,11 @@ _ADAPTER_FILES: Final = frozenset(
         "chat_template.json",
     }
 )
+# FTF-0716-P3 (ruled 2026-12-18): tokenizer files an adapter directory may also carry, but only
+# when each is sha256-identical to the same-named file of the served base's verified directory (a
+# factory package carries the base's own tokenizer, FTF-0715): identical files cannot change what
+# the engine tokenizes. A base without the file, or any difference, is refused as before.
+_BASE_IDENTICAL_FILES: Final = ("tokenizer.json", "tokenizer_config.json")
 _TOKENIZER_CONFIG_ADDITIONS: Final = frozenset(
     {"added_tokens_decoder", "additional_special_tokens", "extra_special_tokens"}
 )
@@ -181,6 +186,27 @@ def _lora_tensor_ranks(weights: Path) -> set[int]:
     return ranks
 
 
+def _file_sha256(path: Path) -> str | None:
+    """sha256 of a file, or None when there is none to read (absent, a directory): both
+    directories are FTF-0304-verified, so there are no links in them."""
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def _identical_to_base(directory: Path, base_directory: Path) -> frozenset[str]:
+    """The `_BASE_IDENTICAL_FILES` the adapter directory carries that are byte-identical to the
+    served base's own verified files of the same name (compared with the BASE's copy, never the
+    adapter's own)."""
+    same = set()
+    for name in _BASE_IDENTICAL_FILES:
+        mine, base = _file_sha256(directory / name), _file_sha256(base_directory / name)
+        if mine is not None and base is not None and hmac.compare_digest(mine, base):
+            same.add(name)
+    return frozenset(same)
+
+
 def verify_lora_loading(
     request: Mapping[str, Any],
     *,
@@ -242,11 +268,14 @@ def verify_lora_loading(
         listed = targets if type(targets) is list else [targets]
         if any(type(t) is str and t.rsplit(".", 1)[-1] in _REFUSED_TARGETS for t in listed):
             raise _fail("adapter_config_invalid", "adapter_targets_embeddings")
-        if {entry.name for entry in directory.iterdir()} - _ADAPTER_FILES:
+        identical = _identical_to_base(directory, base_directory)
+        if {entry.name for entry in directory.iterdir()} - _ADAPTER_FILES - identical:
             raise _fail("adapter_tokenizer_additions_refused", "adapter_carries_unlisted_files")
         tokenizer_config = directory / "tokenizer_config.json"
-        if tokenizer_config.is_file() and not _TOKENIZER_CONFIG_ADDITIONS.isdisjoint(
-            _read_json(tokenizer_config)
+        if (
+            tokenizer_config.is_file()
+            and "tokenizer_config.json" not in identical
+            and not _TOKENIZER_CONFIG_ADDITIONS.isdisjoint(_read_json(tokenizer_config))
         ):
             raise _fail("adapter_tokenizer_additions_refused", "adapter_adds_tokens")
         if _lora_tensor_ranks(directory / "adapter_model.safetensors") != {rank}:

@@ -55,7 +55,7 @@ import json
 import re
 import secrets
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Final
 from urllib.parse import urlsplit
@@ -417,19 +417,23 @@ class ToolCallReadinessProbe:
     """FTF-1006-P2: the `EngineProbe` of a deployment whose compiled configuration carries a
     tool-call parser. The deployment's own probe (base, or base and adapters) comes first; once
     it reads ready, one tool-call round trip through the same serving address must pass before
-    this probe ever reads ready. The configuration is immutable for the process, so a passed
-    round trip is not repeated on later rounds; a failed one is retried and the deployment is
-    never ready while it fails (its code is the probe's code)."""
+    this probe ever reads ready: on the served model and (FTF-0716-P3) on every adapter route the
+    deployment serves (`routes`), each of which answers tool requests through the same engine
+    parser and its own weights. The configuration is immutable for the process, so a passed round
+    trip is not repeated on later rounds; a failed one is retried and the deployment is never
+    ready while any route fails (the first failing route's code is the probe's code)."""
 
     def __init__(
         self,
         inner: EngineProbe,
         max_output_tokens: int,
         check: ToolCallCompatibility | None = None,
+        routes: Sequence[str] = (),
     ) -> None:
         self._inner = inner
         self._max_tokens = max_output_tokens
         self._check = check if check is not None else ToolCallCompatibility()
+        self._routes = tuple(routes)
         self._passed = False
 
     def probe(
@@ -438,13 +442,14 @@ class ToolCallReadinessProbe:
         result = self._inner.probe(endpoint, served_model_name, api_key, engine=engine)
         if not result.ready or self._passed:
             return result
-        report = self._check.check_serving(
-            serving_endpoint=endpoint,
-            served_model_name=served_model_name,
-            serving_api_key=api_key,
-            max_tokens=self._max_tokens,
-        )
-        if not report.ok:
-            return ProbeResult(False, report.code)
+        for route in (served_model_name, *self._routes):
+            report = self._check.check_serving(
+                serving_endpoint=endpoint,
+                served_model_name=route,
+                serving_api_key=api_key,
+                max_tokens=self._max_tokens,
+            )
+            if not report.ok:
+                return ProbeResult(False, report.code)
         self._passed = True
         return result

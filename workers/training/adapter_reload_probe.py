@@ -76,9 +76,11 @@ __all__ = [
     "SERVING_PROFILE",
     "ChildAnswers",
     "ReloadProbe",
+    "REFERENCE_ERROR_CODES",
     "ReloadProbeError",
     "probe_reload",
     "probe_reload_version",
+    "reference_for_profile",
 ]
 
 RELOAD_PROBE_ERROR_CODES: Final = (
@@ -92,6 +94,12 @@ RELOAD_PROBE_ERROR_CODES: Final = (
     "reload_failed",
     "reload_timed_out",
     "serving_root_invalid",
+)
+# FTF-0716-P3: refusals of a reference answer for a comparison it cannot serve (FTF-1004-F1's rule).
+REFERENCE_ERROR_CODES: Final = (
+    "reference_profile_differs",
+    "reference_simulated",
+    "served_answer_simulated",
 )
 PROBE_CHILD: Final = Path(sv.__file__).resolve().with_name("reload_probe.py")
 RELOAD_PROBE_SECONDS: Final = 600
@@ -450,3 +458,22 @@ def probe_reload_version(
     except SQLAlchemyError:
         raise ReloadProbeError("registry_unavailable", "audit_event_not_written") from None
     return probe
+
+
+def reference_for_profile(
+    reference: ReloadProbe, *, serving_profile: str, simulated: bool
+) -> ReloadProbe:
+    """The recorded reference answer, handed out only for a comparison on EXACTLY its own serving
+    profile (FTF-1004-F1, ruled 2026-12-09: exact equality on the same profile, another profile
+    refused until requalified). A served answer from another profile (vLLM on a GPU against this
+    CPU PEFT reference, say) is `reference_profile_differs`: the answers of two engines are not
+    expected to be equal, so neither equality nor its absence would mean anything. Simulated
+    evidence never qualifies (FTF-0716 amendment 2): a simulated reference is `reference_simulated`
+    and a simulated served answer `served_answer_simulated`, whatever the profiles."""
+    if reference.simulated is not False:
+        raise ReloadProbeError("reference_simulated", "a_simulated_reference_never_qualifies")
+    if simulated is not False:
+        raise ReloadProbeError("served_answer_simulated", "a_simulated_answer_never_qualifies")
+    if type(serving_profile) is not str or serving_profile != reference.serving_profile:
+        raise ReloadProbeError("reference_profile_differs", "reference_is_another_serving_profile")
+    return reference

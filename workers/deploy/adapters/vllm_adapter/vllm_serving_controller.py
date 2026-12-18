@@ -287,7 +287,7 @@ def readiness_probe(
     """The one readiness probe of a compiled deployment, in every placement: the base probe, or
     with adapters the probe that also needs every adapter route listed and answering as itself
     (FTF-1004); and, when a tool-call parser is compiled in, a tool-call round trip on top
-    (FTF-1006-P2)."""
+    (FTF-1006-P2), on the base and on every adapter route (FTF-0716-P3)."""
     # imported here: both modules import this one
     from workers.deploy.adapters.vllm_adapter.lora_loading import (
         LoraEngineProbe,
@@ -306,7 +306,10 @@ def readiness_probe(
             else LoraEngineProbe(LoraLoadingPlan(served, names))
         )
     if compiled.tool_call_parser is not None:
-        probe = ToolCallReadinessProbe(probe, compiled.front_limits["max_output_tokens"])
+        # every adapter route answers tool requests too: each must pass the round trip
+        probe = ToolCallReadinessProbe(
+            probe, compiled.front_limits["max_output_tokens"], routes=names
+        )
     return probe
 
 

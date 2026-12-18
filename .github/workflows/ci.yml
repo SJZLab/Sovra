@@ -4474,6 +4474,8 @@ jobs:
         run: uv run --no-sync python3 tests/tasks/test_ftf_0716_p1.py
       - name: Prove the final adapter reloaded on CPU over its verified base, changing the model (FTF-0716-P2)
         run: uv run --no-sync python3 tests/tasks/test_ftf_0716_p2.py
+      - name: Tool round trip per adapter route (FTF-0716-P3)
+        run: uv run --no-sync python3 tests/tasks/test_ftf_0716_p3.py
       - name: Prove training-job run (inputs digest, lease refusals, resume, idempotence, lost lease) (FTF-R003-P4)
         run: uv run --no-sync python3 tests/tasks/test_ftf_r003_p4.py
       - name: Prove the real CPU run, resume and re-run started by training-job run (FTF-R003-P4)
@@ -4647,6 +4649,10 @@ jobs:
         run: uv run --no-sync python3 tests/integration/test_ftf_1004_p2_lora_serving.py
       - name: Prove tool-call compatibility validation in the real serving command on live Postgres; every Factory parser name against the pinned engine's own registry and serve parser (FTF-1006-P2b)
         run: uv run --no-sync python3 tests/integration/test_ftf_1006_p2b_tool_serving.py
+      - name: Install the axolotl extra (FTF-0716-P3)
+        run: uv sync --all-packages --frozen --extra axolotl
+      - name: Factory adapter served with tools (FTF-0716-P3)
+        run: uv run --no-sync python3 tests/integration/test_ftf_0716_p3_serving.py
 
   base-artifact-loading-integration:
     # FTF-0706: the training worker's base artifact load against the live
