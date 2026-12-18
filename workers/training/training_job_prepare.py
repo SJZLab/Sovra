@@ -24,6 +24,8 @@ organization, the project and the launch gate) and prints the job directory and 
      LoRA job (`cpu_proof_not_eligible`), `cuda` only on the worker's stored SUPPORTED profile
      for the leased GPU (`profile_missing`);
   2. the job directory, all-or-none (see "The job directory" below);
+     the compile records the template and quantization fingerprint (FTF-H014-P2,
+     `template_quantization_fingerprint.py`) that `run` and every resume recompute;
   3. the work, in its own thread: the base artifact and its chat template (FTF-0706 / FTF-0707:
      an unverified base never sees data), then the first `starting` beat -- sent only when the
      mount is about to begin; it binds the lease to this project, job and worker or is refused --
@@ -611,6 +613,8 @@ def prepare_job(
                 project_id=request.project_id,
                 launch_gate=gate_inputs_of(config.doc, prepared.base),
                 base_facts=_base_facts(config, inputs.artifact, prepared.base),
+                # FTF-H014-P2: the template and quantization fingerprint, recorded for `run`.
+                tokenizer_revision=config.doc["tokenizer"]["revision"],
             )
             return inputs_sha256(compiled)
         except BaseException:

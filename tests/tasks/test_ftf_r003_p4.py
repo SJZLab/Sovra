@@ -910,6 +910,9 @@ def edges_suite() -> None:
         inputs=comp, max_wall_clock_seconds=60.0, organization_id=None,
         project_id=PROJECT.upper(),
         base_manifest_sha256=cc.load_compiled_inputs(job, digest).base_manifest_sha256,
+        template_quantization_fingerprint=cc.load_compiled_inputs(
+            job, digest
+        ).template_quantization_fingerprint,  # FTF-H014-P2
     )  # fmt: skip
     with unittest.mock.patch.object(tj, "load_compiled_inputs", return_value=upper):
         check(
@@ -1348,6 +1351,7 @@ def owned_job(organization_id: str | None, project_id: str | None) -> tuple[Path
         splits=case.splits(),
         organization_id=organization_id,
         project_id=project_id,
+        tokenizer_revision=case.config.doc["tokenizer"]["revision"],  # FTF-H014-P2
     )
     return prepared.job_directory, cc.inputs_sha256(comp)
 
@@ -1376,6 +1380,7 @@ def gated_job(
         renderer=prepared.chat_renderer,
         splits=case.splits(),
         launch_gate=gate_inputs_of(case.config.doc, prepared.base) if gate else None,
+        tokenizer_revision=case.config.doc["tokenizer"]["revision"],  # FTF-H014-P2
     )
     return prepared.job_directory, cc.inputs_sha256(comp), comp
 
