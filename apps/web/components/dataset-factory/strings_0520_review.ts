@@ -378,6 +378,12 @@ export const REVIEW_ERRORS: Record<
     next_en: "Wait a few seconds, then try again.",
     next_ar: "انتظر بضع ثوانٍ ثم حاول مرة أخرى.",
   },
+  argilla_binding_changed: {
+    en: "The Argilla connection settings changed while this was being sent. Nothing was saved.",
+    ar: "تغيّرت إعدادات الاتصال بـ Argilla أثناء الإرسال. لم يُحفظ شيء.",
+    next_en: "Try again; it will use the new settings.",
+    next_ar: "حاول مرة أخرى؛ ستُستخدم الإعدادات الجديدة.",
+  },
   reviewer_identity_orphaned: {
     en: "Your reviewer account in Argilla could not be linked. Nothing was saved.",
     ar: "تعذّر ربط حساب المراجع الخاص بك في Argilla. لم يُحفظ شيء.",

@@ -59,7 +59,8 @@ import async_handler_check as ahc  # noqa: E402
 CID = "FTF-LOOP2N-1"
 FAILURES: list[str] = []
 MODULE = "app/reviews/review_queue_routes.py"
-NETWORK = frozenset({"scope_endpoint", "_converge_reviewer", "submit_review_response"})
+# FTF-LOOP2N-1-F2: the endpoint is resolved (and the binding re-read) by resolve_for_write.
+NETWORK = frozenset({"resolve_for_write", "_converge_reviewer", "submit_review_response"})
 
 
 def check(part: str, label: str, ok: object) -> None:
@@ -405,7 +406,10 @@ def part_r() -> None:
         ),
         "_item_exists": lambda *_a, **_k: state.get("exists", True),
         "dataset_visibility": visibility,
-        "resolve_scope_endpoint": endpoint,
+        # FTF-LOOP2N-1-F2: read in the session, resolved after it, re-read before writing.
+        "read_scope_binding": lambda *_a, **_k: SimpleNamespace(scope_id=scope_id),
+        "endpoint_of": endpoint,
+        "require_binding_unchanged": lambda *_a: None,
         "_scope_record": lambda *_a, **_k: "scope-record",
         "_owner_client": lambda _e: "owner-client",
         "_converge_reviewer": converge,

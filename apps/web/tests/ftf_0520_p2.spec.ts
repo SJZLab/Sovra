@@ -441,6 +441,7 @@ test("LOOP2N1-F4 the gate's 503 and an orphaned reviewer account show their own 
   for (const [status, code] of [
     [503, "argilla_capacity_exhausted"],
     [409, "reviewer_identity_orphaned"],
+    [409, "argilla_binding_changed"],
   ] as const) {
     for (const locale of ["en", "ar"] as const) {
       install(readyRoutes(), { [RESPONSES(QUEUE)]: [[status, { detail: code }]] });
