@@ -175,3 +175,62 @@ def test_conftest_fails_a_pytest_test_on_a_foreign_failure(tmp_path: Path) -> No
     assert "FAILED test_driver.py::test_drives_a_failing_foreign_check" in out
     assert "PASSED test_driver.py::test_drives_a_passing_foreign_check" in out
     assert "test_foreign.py FAILURES: FAIL [F-1] the foreign helper's check" in out
+
+
+def test_guard_also_reads_tests_integration_modules(tmp_path: Path) -> None:
+    # tests/integration proofs load each other the same way (test_ftf_0703_estimate drives
+    # test_ftf_0702_p2_auto_inputs): a guard in tests/tasks reads its sibling integration dir too.
+    tasks, integration = tmp_path / "tasks", tmp_path / "integration"
+    tasks.mkdir()
+    integration.mkdir()
+    shutil.copyfile(GUARD, tasks / "collectors_guard.py")
+    (integration / "test_integ_helper.py").write_text(
+        textwrap.dedent(MODULES["test_foreign.py"]), encoding="utf-8"
+    )
+    (integration / "test_integ_caller.py").write_text(
+        "FAILURES: list[str] = []\n", encoding="utf-8"
+    )
+    driver = textwrap.dedent(
+        """
+        import json, sys
+        sys.path[:0] = ["../tasks", "."]
+        import collectors_guard, test_integ_caller, test_integ_helper
+        guard = collectors_guard.start(test_integ_caller.__file__)
+        test_integ_helper.run(False)
+        print(json.dumps(guard.foreign_failures()))
+        """
+    )
+    (integration / "driver.py").write_text(driver, encoding="utf-8")
+    run = subprocess.run(
+        [sys.executable, "driver.py"],
+        cwd=integration,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=True,
+    )
+    assert json.loads(run.stdout.strip().splitlines()[-1]) == [
+        "test_integ_helper.py FAILURES: FAIL [F-1] the foreign helper's check"
+    ]
+
+
+#: The files whose foreign recordings were dropped (the PR's sweep), and how each wires the guard.
+WIRED = {
+    "tests/tasks/test_ftf_1006_p3a_f1.py": "guard.foreign_failures()",
+    "tests/tasks/test_ftf_0804.py": "guard.foreign_failures()",
+    "tests/tasks/test_ftf_1006_p2a.py": "guard.foreign_failures()",
+    "tests/tasks/test_ftf_r006_p4.py": "guard.foreign_failures()",
+    "tests/integration/test_ftf_0703_estimate.py": "_GUARD.foreign_failures()",
+    "tests/integration/test_ftf_0703_p2_calibrations.py": "_GUARD.foreign_failures()",
+}
+
+
+def test_each_swept_file_wires_the_guard() -> None:
+    # Removing the wiring from a file the sweep found would silently bring its false green back.
+    for path, reads in WIRED.items():
+        text = (ROOT / path).read_text(encoding="utf-8")
+        assert "collectors_guard.start(__file__)" in text, path
+        assert reads in text, path
+    assert "collectors_guard.track(mod)" in (ROOT / "tests/tasks/test_ftf_0804.py").read_text(
+        encoding="utf-8"
+    )

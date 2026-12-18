@@ -1,11 +1,13 @@
-"""FTF-TESTXMOD-F1: run one tests/tasks file as a script and report cross-module recording.
+"""FTF-TESTXMOD-F1: run one tests/tasks or tests/integration file as a script and report
+cross-module recording.
 
     python tools/collectors_sweep.py tests/tasks/test_ftf_1006_p3a_f1.py
 
 Runs the file as `__main__` under a profiler and prints one `XMOD_REPORT {json}` line:
 - `exit`: the script's exit code (or the exception it raised);
-- `foreign_recorder_calls`: functions of OTHER tests/tasks/test_*.py modules that reference a
-  failure collector (FAILURES, _failures, failures, RESULTS) and were called during the run;
+- `foreign_recorder_calls`: functions of OTHER tests/tasks or tests/integration test_*.py modules
+  that reference a failure collector (FAILURES, _failures, failures, RESULTS) and were called
+  during the run;
 - `foreign_left`: failure entries left in those modules' collectors at exit -- modules found in
   `sys.modules`, plus the globals of every foreign recorder that ran (which covers modules loaded
   by file location, never registered in `sys.modules`).
@@ -55,8 +57,9 @@ def failures_in(namespace: dict[str, Any]) -> list[str]:
 
 def main() -> None:
     target = Path(sys.argv[1]).resolve()
-    tasks = target.parent
-    prefix = str(tasks) + os.sep
+    tests_root = target.parent.parent
+    # tests/tasks and tests/integration modules record the same way and load each other.
+    prefixes = tuple(str(tests_root / d) + os.sep for d in ("tasks", "integration"))
     cache: dict[str, set[str]] = {}
     calls: dict[str, set[str]] = {}
     held: dict[int, tuple[str, dict[str, Any]]] = {}
@@ -65,7 +68,7 @@ def main() -> None:
         if event != "call":
             return
         file = frame.f_code.co_filename
-        if not file.startswith(prefix) or file == str(target):
+        if not file.startswith(prefixes) or file == str(target):
             return
         if not os.path.basename(file).startswith("test_"):
             return
@@ -76,7 +79,7 @@ def main() -> None:
             held.setdefault(id(frame.f_globals), (os.path.basename(file), frame.f_globals))
 
     sys.argv = [str(target), *sys.argv[2:]]
-    sys.path.insert(0, str(tasks))
+    sys.path.insert(0, str(target.parent))
     sys.setprofile(profile)
     threading.setprofile(profile)
     exit_code: int | str = 0
@@ -94,7 +97,11 @@ def main() -> None:
     for module in list(sys.modules.values()):
         file = getattr(module, "__file__", None) or ""
         name = os.path.basename(file)
-        if file.startswith(prefix) and name.startswith("test_") and Path(file).resolve() != target:
+        if (
+            file.startswith(prefixes)
+            and name.startswith("test_")
+            and Path(file).resolve() != target
+        ):
             if entries := failures_in(vars(module)):
                 left.setdefault(name, []).extend(entries)
     for name, namespace in held.values():

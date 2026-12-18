@@ -33,6 +33,8 @@ from types import ModuleType
 from typing import Any
 
 TASKS_DIR = Path(__file__).resolve().parent
+#: tests/tasks and tests/integration task modules record the same way and load each other.
+SCAN_DIRS = (TASKS_DIR, TASKS_DIR.parent / "integration")
 FAILURE_LISTS = ("FAILURES", "_failures", "failures")
 BOOLEAN_RESULTS = ("RESULTS",)
 COLLECTORS = FAILURE_LISTS + BOOLEAN_RESULTS
@@ -46,7 +48,8 @@ def track(module: ModuleType) -> ModuleType:
 
 
 def task_modules() -> list[tuple[Path, ModuleType]]:
-    """Every loaded module whose file is a tests/tasks/test_*.py (any module name)."""
+    """Every loaded module whose file is a tests/tasks or tests/integration test_*.py (any module
+    name)."""
     found: list[tuple[Path, ModuleType]] = []
     seen: set[int] = set()
     for module in [*sys.modules.values(), *_TRACKED]:
@@ -57,7 +60,7 @@ def task_modules() -> list[tuple[Path, ModuleType]]:
         if not isinstance(file, str):
             continue
         path = Path(file).resolve()
-        if path.parent == TASKS_DIR and path.name.startswith("test_") and path.suffix == ".py":
+        if path.parent in SCAN_DIRS and path.name.startswith("test_") and path.suffix == ".py":
             found.append((path, module))
     return found
 

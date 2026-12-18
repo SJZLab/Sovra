@@ -55,6 +55,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "apps" / "api"))
 sys.path.insert(0, str(ROOT / "tests" / "tasks"))
 
+import collectors_guard  # noqa: E402  (FTF-TESTXMOD-F1)
 import test_ftf_r006_p3 as P3T  # noqa: E402 -- the P3 SQLite + fake-Argilla export world
 import yaml  # noqa: E402
 from fastapi import FastAPI  # noqa: E402
@@ -1968,6 +1969,9 @@ def test_i_route_edges() -> None:
 
 
 def main() -> None:
+    # FTF-TESTXMOD-F1: the tests drive test_ftf_r006_p3 / test_ftf_r006_p2 helpers whose checks
+    # record into those modules' collectors; the guard fails this run on any of them.
+    guard = collectors_guard.start(__file__)
     for test in (
         test_a_wiring,
         test_b_contract,
@@ -1988,6 +1992,7 @@ def main() -> None:
             test()
         except Exception as exc:  # noqa: BLE001 - a crash is a failure, never a pass
             FAILURES.append(f"FAIL [{CID}] {test.__name__} crashed: {type(exc).__name__}: {exc}")
+    FAILURES.extend(guard.foreign_failures())
     if FAILURES:
         print("\n".join(FAILURES))
         print(f"{len(FAILURES)} failure(s) of {CHECKS} checks")
