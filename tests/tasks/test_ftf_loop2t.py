@@ -58,7 +58,7 @@ sys.path.insert(0, str(ROOT / "apps" / "api"))
 from fastapi import FastAPI  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 from packages.security import boundary_database  # noqa: E402
-from sqlalchemy.exc import IntegrityError, OperationalError  # noqa: E402
+from sqlalchemy.exc import IntegrityError, OperationalError, ProgrammingError  # noqa: E402
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError  # noqa: E402
 
 from app.db import database_busy as busy  # noqa: E402
@@ -239,6 +239,12 @@ def part_h() -> None:
         ("an IntegrityError (23505)", IntegrityError("INSERT", {}, _Driver("23505"))),
         # FTF-LOOP0-F2 (A2): no SQLSTATE from a statement on a live connection is a bug.
         ("a no-SQLSTATE error from a statement on a live connection", _operational(None)),
+        # Only an OperationalError can mean "could not connect": a client-side ProgrammingError
+        # with neither a statement nor a SQLSTATE is still a bug.
+        (
+            "a client-side ProgrammingError with no statement or SQLSTATE",
+            ProgrammingError(None, None, _Driver(None)),
+        ),
         # A commit that failed with its connection up has a known outcome (not committed).
         (
             "a deferred constraint failing at COMMIT, connection up (23505)",
