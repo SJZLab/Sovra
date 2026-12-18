@@ -583,3 +583,45 @@ Everything else is per request: the session (`tenant_scoped_session_for`, a fres
   - H: a held lock per handler, while another organization is answered within 2 s;
   - C1-C7: the races;
   - S1-S2: saturation.
+
+## FTF-LOOP2N-1: review `respond`, a network peer, on its own bounded threads
+
+**Change.**
+- Review `respond` reads and type-checks the body on the loop, then makes one call, `await run_argilla_off_loop(_respond_off_loop, ...)`. That plain `def` holds the old tail unchanged.
+- `app/reviews/argilla_threads.py` (the same shape as FTF-LOOP1B3's GitHub threads):
+  - 8 threads of its own (`ARGILLA_THREAD_LIMIT`), never the shared default limiter's 40 tokens;
+  - a request past the bound waits on the loop, holding no thread, for at most `ARGILLA_CAPACITY_WAIT_S` (30 s), then answers a typed 503 `argilla_capacity_exhausted`.
+- Why its own bound: one `respond` can hold a worker for a DNS lookup, a 5 s OpenBao read and several 30 s Argilla calls. On the shared limiter, 40 of them would leave no worker for any other off-loop handler.
+
+**The handler check now files a network peer as one.**
+- `tests/security/async_handler_check.py` has a fifth class, `awaits_then_net`: an `async def` that awaits, then makes an unawaited `NET_CALLS` call, directly or through a router-closure function it calls.
+- `awaits_then_blocks` now means database only. A handler listed `awaits_then_blocks` whose body reaches the network is a reported problem, so the batch-0 miss (a network peer filed with the database-only rows) now reddens.
+- `NET_CALLS` also names the helpers that hide a peer behind their own name: `submit_review_response`, `resolve_scope_endpoint`, `resolve_org_endpoint`, `ensure_reviewer_identity`, `resolve_secret_ref`, `store_secret_ref`, `resolve_and_validate`, `getaddrinfo`. Adding them flipped no listed row.
+- Counts:
+  - 151 routes, 131 `async def` handlers;
+  - 33 `awaits_then_blocks` (all database-only), 0 `awaits_then_net`, 70 `no_await_db`, 0 `no_await_net`, 28 `truly_async`.
+
+**Shared mutable state sweep.** `respond` and what it calls:
+- the gate's two limiters are process-wide by design;
+- the router's factories are called per request (`openbao_factory`, the Argilla policy);
+- the Argilla and OpenBao clients and the session are per request;
+- the session principal resolver's revocation set is already behind a lock (FTF-0101);
+- no module-level mutable object, `app.state`, `functools` cache, `ContextVar`, `threading.local` or `request.state` is reachable.
+- beyond Python state: on the loop, one process ran `respond` one at a time. On threads, two responds now run at once, and the stores' own race handling covers them:
+  - two responds on the same item queue on `submit_review_response`'s FOR UPDATE, which is held across its Argilla write. The second answers 503 `database_busy` after `lock_timeout` if the first is still writing: typed, never a 500;
+  - two first responds by a reviewer not yet provisioned both enter `ensure_reviewer_identity`. The loser's Argilla create conflicts and it polls the database for 1 s (20 × 0.05 s), while the winner writes the key to OpenBao (5 s client timeout) before its INSERT. A slow OpenBao write can make the loser answer 403 `reviewer_not_authorized` to an entitled reviewer: follow-up F3.
+
+**Proofs.**
+- `tests/tasks/test_ftf_loop2n1.py`:
+  - S: the move and the counts;
+  - N: the class split, with a self-test on demo handlers and the reported problem;
+  - K: the gate (a ninth past eight answers 503 at the wait, the shared limiter untouched, slots released, including on error);
+  - R: the respond contract through TestClient, every typed outcome on a gate thread.
+- `tests/integration/test_ftf_loop2n1_off_loop.py`, real uvicorn and PostgreSQL 16:
+  - H: OpenBao held, while another organization is answered in about 0.02 s, then the typed 503;
+  - K: eight held fill the threads, and the ninth answers 503 `argilla_capacity_exhausted` at the (test-shortened) wait, while a shared-limiter project create still answers 201.
+
+**Follow-ups.**
+- FTF-LOOP2N-1-F1: route every Argilla-reaching review handler through the same gate, so one stuck Argilla cannot drain the shared limiter. That covers `create_queue` and `create_export` (FTF-LOOP1B2, shared limiter) and the plain-`def` review handlers (sync_reviewers, reconcile, revoke, and the three from LOOP1A).
+- FTF-LOOP2N-1-F3 (found by the pre-review): `ensure_reviewer_identity`'s conflict poll (1 s) is shorter than the winner's OpenBao write (5 s timeout), so a concurrent first respond can be refused 403. Fix: make the poll window cover the write, or answer an exhausted poll with a transient 503. Separately, and not caused by the move: a failed OpenBao write after Argilla's `create_user` leaves an orphan Argilla user, and that reviewer's later responds answer 403.
+- FTF-LOOP2N-1-F2: `respond` keeps its database session, and one PostgreSQL connection idle in a transaction (measured in H), open across the scope's DNS lookup and OpenBao read inside `scope_endpoint`. Moving those calls after the session closes changes the read order, so it is a separate decision.
