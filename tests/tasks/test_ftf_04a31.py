@@ -10,7 +10,9 @@ GitHub App credentials. This proof shows, without them and without a network:
             ones (FTF-04A31-F2)
   CIGATE    (FTF-04A31-F2) the CI job's first step, run as GitHub runs it: none set -> exit 0
             and BLOCKED_EXTERNAL in the job summary; some set -> the job fails; all four -> on;
-            the step has no gate and cannot fail softly; every working step needs all four
+            under both `bash -e` and `bash -eo pipefail`; the step has only name/id/run (no gate,
+            env, shell or soft failure); the job env maps each input to its own secret; every
+            working step needs all four
   HOST      only https://api.github.com, spelled exactly, is accepted (`github_host_refused`)
   READONLY  the token's grant from GitHub is accepted only when it is exactly the requested
             contents:read and metadata:read (`write_scoped_token_refused`); a refused mint is a
@@ -122,6 +124,7 @@ def blocked_problems(script: Path = LIVE) -> list[str]:
     return found
 
 
+_NOTICE = "Without the owner's GitHub App secrets the real run is BLOCKED_EXTERNAL"
 _ALL_SET = " && ".join(f"env.{n} != ''" for n in live.GITHUB_INPUTS)
 
 
@@ -131,8 +134,9 @@ def _job(ci: str) -> dict[str, Any]:
     return dict(yaml.safe_load(ci)["jobs"]["private-github-integration"])
 
 
-def _run_check_step(script: str, extra: dict[str, str]) -> tuple[int, str]:
-    """Run the check step's own `run:` script the way GitHub runs it (bash -e -o pipefail)."""
+def _run_check_step(script: str, extra: dict[str, str], flags: str) -> tuple[int, str]:
+    """Run the check step's own `run:` script the way GitHub runs it: a step with no `shell:`
+    runs as `bash -e {0}`; `shell: bash` adds `-o pipefail`. The proof runs both."""
     import tempfile
 
     env = {k: v for k, v in os.environ.items() if not k.startswith("SOVRA_04A31_")}
@@ -140,7 +144,7 @@ def _run_check_step(script: str, extra: dict[str, str]) -> tuple[int, str]:
         summary = Path(d) / "summary.md"
         summary.touch()
         run = subprocess.run(
-            ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
+            ["bash", "--noprofile", "--norc", *flags.split(), "-c", script],
             env={**env, "GITHUB_STEP_SUMMARY": str(summary), **extra},
             capture_output=True,
             text=True,
@@ -164,8 +168,13 @@ def ci_gate_problems(ci: str) -> list[str]:
     if not steps or steps[0].get("id") != "github-app-secrets":
         return ["the secrets check is not the job's first step"]
     check = steps[0]
-    if "if" in check or "continue-on-error" in check or "continue-on-error" in job:
-        found.append("the secrets check is gated or allowed to fail")
+    if not set(check) <= {"name", "id", "run"} or "continue-on-error" in job:
+        # no gate, env override, shell override or soft failure on the check
+        found.append(f"the secrets check carries keys beyond name/id/run: {sorted(check)}")
+    env = dict(job.get("env") or {})
+    for name in live.GITHUB_INPUTS:
+        if str(env.get(name, "")).replace(" ", "") != "${{secrets." + name + "}}":
+            found.append(f"the job env does not map {name} to its own secret")
     script = str(check.get("run") or "")
     names = live.GITHUB_INPUTS
     for label, extra, want_ok, want_blocked in (
@@ -177,12 +186,13 @@ def ci_gate_problems(ci: str) -> list[str]:
         ("only the last", {names[3]: "x"}, False, False),
         ("all four", {n: "x" for n in names}, True, False),
     ):
-        code, summary = _run_check_step(script, extra)
-        blocked = "BLOCKED_EXTERNAL" in summary and "did not run" in summary
-        if (code == 0) != want_ok or blocked != want_blocked:
-            found.append(f"{label}: the check exits {code}, summary BLOCKED={blocked}")
+        for flags in ("-e", "-eo pipefail"):
+            code, summary = _run_check_step(script, extra, flags)
+            blocked = "BLOCKED_EXTERNAL" in summary and "did not run" in summary
+            if (code == 0) != want_ok or blocked != want_blocked:
+                found.append(f"{label} (bash {flags}): exits {code}, summary BLOCKED={blocked}")
     for step in steps[1:]:
-        if "BLOCKED_EXTERNAL" in str(step.get("name", "")):
+        if step.get("name") == _NOTICE and str(step.get("run", "")).startswith("echo "):
             continue  # the notice step only echoes; it does no work
         if str(step.get("if", "")).strip() != _ALL_SET:
             found.append(
@@ -711,6 +721,48 @@ FAULTS: list[tuple[str, Callable[[], list[str]]]] = [
             _in_job(
                 "        id: github-app-secrets\n",
                 "        id: github-app-secrets\n        continue-on-error: true\n",
+            )
+        ),
+    ),
+    (
+        "the CI check's env blanks the secrets (F2)",
+        lambda: ci_gate_problems(
+            _in_job(
+                "        id: github-app-secrets\n",
+                "        id: github-app-secrets\n        env:\n"
+                + "".join(f"          {n}: ''\n" for n in live.GITHUB_INPUTS),
+            )
+        ),
+    ),
+    (
+        "the CI check's shell is overridden (F2)",
+        lambda: ci_gate_problems(
+            _in_job(
+                "        id: github-app-secrets\n",
+                "        id: github-app-secrets\n        shell: bash -c true {0}\n",
+            )
+        ),
+    ),
+    (
+        "the CI check's failure is piped away (F2, passes under bash -e)",
+        lambda: ci_gate_problems(_in_job("            exit 1\n", "            exit 1 | cat\n")),
+    ),
+    (
+        "an ungated working step hides behind a BLOCKED_EXTERNAL name (F2)",
+        lambda: ci_gate_problems(
+            _in_job(
+                f"      - name: Install Python dependencies\n        if: {_ALL_SET}\n",
+                "      - name: Install Python dependencies BLOCKED_EXTERNAL\n"
+                "        if: always()\n",
+            )
+        ),
+    ),
+    (
+        "the job env hardcodes one input (F2)",
+        lambda: ci_gate_problems(
+            _in_job(
+                "SOVRA_04A31_GITHUB_REPOSITORY: ${{ secrets.SOVRA_04A31_GITHUB_REPOSITORY }}",
+                "SOVRA_04A31_GITHUB_REPOSITORY: ''",
             )
         ),
     ),
