@@ -1006,11 +1006,9 @@ def part_b() -> None:
         )
     )
     paused_fetch = outcome(
-        lambda: (
-            pb.boundary_fetch(
-                declared, "source", f"{BASE}/pause", timeout=3.0, deadline=0.6, **PROFILES
-            ).body
-        )
+        lambda: pb.boundary_fetch(
+            declared, "source", f"{BASE}/pause", timeout=3.0, deadline=0.6, **PROFILES
+        ).body
     )
     check(
         cid,

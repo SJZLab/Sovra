@@ -568,10 +568,8 @@ def ma5_browser() -> None:
         ),
         (
             "a CSP console message while uploading",
-            lambda o: (
-                o["console"].insert(0, "error: Refused to connect to x")
-                or o.update(console_during=2)
-            ),
+            lambda o: o["console"].insert(0, "error: Refused to connect to x")
+            or o.update(console_during=2),
         ),
         (
             "a part PUT through the API's origin, not the upload origin",

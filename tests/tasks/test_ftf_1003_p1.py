@@ -1438,7 +1438,9 @@ class StandIn:
             f"sys.exit({code})\n"
         )
         (self.dir / "recorder.py").write_text(recorder)
-        self.path.write_text(f'#!/bin/sh\nexec {sys.executable} {self.dir / "recorder.py"} "$@"\n')
+        self.path.write_text(
+            f"#!/bin/sh\nexec {sys.executable} {self.dir / 'recorder.py'} \"$@\"\n"
+        )
         self.path.chmod(self.path.stat().st_mode | stat.S_IXUSR)
 
     def seen(self) -> dict[str, Any]:

@@ -1935,10 +1935,10 @@ def fault_suite() -> None:
     )
     _red(
         "engine seed hard-coded",
-        lambda: (
-            default_findings(engine_src.replace('seed = RULE_TABLE["seed"]', "seed = 3407"), "e")
-            == []
-        ),
+        lambda: default_findings(
+            engine_src.replace('seed = RULE_TABLE["seed"]', "seed = 3407"), "e"
+        )
+        == [],
     )
     _red(
         "store defaults a learning rate",
@@ -2011,7 +2011,7 @@ def fault_suite() -> None:
             )
         ],
     )
-    _red("full_sft admitted as a candidate", lambda: method_suite_ok(reserved))
+    _red("full_sft admitted as a candidate", lambda: (method_suite_ok(reserved)))
 
     over = load_copy(
         ENGINE_PATH, "ftf0702_over", [("    if over > 0:\n", "    if over > 10**9:\n")]
@@ -2077,10 +2077,8 @@ def fault_suite() -> None:
     )
     _red(
         "a non-deterministic digest",
-        lambda: (
-            outcome(lambda: run(inputs(), mod=nondeterministic))
-            == outcome(lambda: run(inputs(), mod=nondeterministic))
-        ),
+        lambda: outcome(lambda: run(inputs(), mod=nondeterministic))
+        == outcome(lambda: run(inputs(), mod=nondeterministic)),
     )
     for label, patches in {
         "LoRA chosen regardless of memory": [

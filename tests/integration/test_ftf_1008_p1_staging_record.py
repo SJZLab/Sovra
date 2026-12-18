@@ -966,12 +966,10 @@ def section_faults(w: World) -> None:
         (
             "identity-column UPDATE granted to sovra_app",
             f'GRANT UPDATE ON {TABLE} TO "sovra_app"',
-            lambda conn: (
-                not conn.execute(
-                    text("SELECT has_column_privilege('sovra_app', :t, 'alias', 'UPDATE')"),
-                    {"t": TABLE},
-                ).scalar()
-            ),
+            lambda conn: not conn.execute(
+                text("SELECT has_column_privilege('sovra_app', :t, 'alias', 'UPDATE')"),
+                {"t": TABLE},
+            ).scalar(),
         ),
         (
             "smoke evidence immutability removed",

@@ -3798,7 +3798,8 @@ FAULTS: list[tuple[str, str, str, int]] = [
     (
         "F1r6-MY12 segment lookup covers only key/code/pass/session",
         "    if raw_segments and raw_segments[-1].lower() in _QUERY_PARAM_NAMES:\n",
-        '    if raw_segments and raw_segments[-1].lower() in {"key", "code", "pass", "session"}:\n',
+        "    if raw_segments and raw_segments[-1].lower() in "
+        '{"key", "code", "pass", "session"}:\n',
         1,
     ),
 ]

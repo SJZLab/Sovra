@@ -913,11 +913,9 @@ def main() -> None:
     def release_local(holder: str, epoch: int) -> Any:
         return in_tenant(
             org_a,
-            lambda s: (
-                release_device_lease(
-                    s, TenantContext(org_a), ACTOR, b3_id, holder_ref=holder, fencing_epoch=epoch
-                ).already_released
-            ),
+            lambda s: release_device_lease(
+                s, TenantContext(org_a), ACTOR, b3_id, holder_ref=holder, fencing_epoch=epoch
+            ).already_released,
         )
 
     check(
@@ -958,11 +956,9 @@ def main() -> None:
     def release_job(holder: str, epoch: int) -> Any:
         return in_tenant(
             org_a,
-            lambda s: (
-                release_job_lease(
-                    s, TenantContext(org_a), ACTOR, bj_id, holder_ref=holder, fencing_epoch=epoch
-                ).already_released
-            ),
+            lambda s: release_job_lease(
+                s, TenantContext(org_a), ACTOR, bj_id, holder_ref=holder, fencing_epoch=epoch
+            ).already_released,
         )
 
     check(

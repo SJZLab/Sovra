@@ -39,7 +39,7 @@ Not in P1 (ruling): the FTF-H007 analysis of the snapshot's code (FTF-04A31-P2, 
 GitHub-snapshot source acquisition path exists), and the listing, ref and snapshot routes reading
 the connection's stored reference instead of taking the token per request (FTF-04A31-F1).
 
-Run directly: python3 tests/integration/test_ftf_04a31_private_github.py [--inputs-only]
+Run directly: python3 tests/integration/test_ftf_04a31_private_github.py
 """
 
 from __future__ import annotations
@@ -713,11 +713,9 @@ def _walk(
     check(f"a credential GitHub did not issue is refused ({status})", status == 401)
 
 
-def main(argv: list[str] | None = None) -> int:
+def main() -> int:
     """Exit 2 BLOCKED_EXTERNAL when none of the four inputs is set; exit 1 MISCONFIGURED when
-    some but not all are (FTF-04A31-F2: a partial configuration is a failure, never BLOCKED).
-    `--inputs-only` stops after that check (exit 0 when all four are set; stdlib only, no call)."""
-    args = sys.argv[1:] if argv is None else argv
+    some but not all are (FTF-04A31-F2: a partial configuration is a failure, never BLOCKED)."""
     env = dict(os.environ)
     missing = missing_github_inputs(env)
     if len(missing) == len(GITHUB_INPUTS):
@@ -731,9 +729,6 @@ def main(argv: list[str] | None = None) -> int:
             f"missing: {', '.join(missing)}"
         )
         return 1
-    if args == ["--inputs-only"]:
-        print("FTF-04A31-P1: all four GitHub App inputs are set")
-        return 0
     code = run(env)
     if FAILURES:
         print(f"FTF-04A31-P1: {len(FAILURES)} failure(s)")

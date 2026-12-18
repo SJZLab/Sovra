@@ -3283,9 +3283,8 @@ jobs:
     # (04A04) -> the snapshot records the real commit and tree (04A05) -> nothing selected
     # automatically (04A18), against https://api.github.com with a read-only GitHub App
     # installation token minted in the run, live PostgreSQL 16 (sovra_app) and live OpenBao.
-    # It runs only when all four of the owner's GitHub App secrets exist. With none, nothing else
-    # runs and the job summary says BLOCKED_EXTERNAL; with some but not all, the job fails
-    # (FTF-04A31-F2; tests/tasks/test_ftf_04a31.py proves both paths and this gating).
+    # It runs only when the owner's GitHub App secrets exist; without them the step does not run
+    # and the job says BLOCKED_EXTERNAL (tests/tasks/test_ftf_04a31.py proves the exit-2 path).
     needs: classify
     if: needs.classify.outputs.scope == 'full' || contains(needs.classify.outputs.focus, ' private-github-integration ')
     runs-on: ubuntu-24.04
@@ -3311,35 +3310,38 @@ jobs:
       SOVRA_04A31_GITHUB_PRIVATE_KEY: ${{ secrets.SOVRA_04A31_GITHUB_PRIVATE_KEY }}
       SOVRA_04A31_GITHUB_REPOSITORY: ${{ secrets.SOVRA_04A31_GITHUB_REPOSITORY }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      # FTF-04A31-F2: none of the four secrets -> BLOCKED_EXTERNAL in the job summary and nothing
-      # else runs; some but not all -> the job fails (MISCONFIGURED); all four -> the real run.
       - name: Check the owner's GitHub App secrets (none = BLOCKED_EXTERNAL, some = failure)
-        id: inputs
+        id: github-app-secrets
+        # FTF-04A31-F2: none of the four secrets -> BLOCKED_EXTERNAL in the job summary (the
+        # later steps' own gates skip them); some but not all -> this step fails the job.
         run: |
-          set +e
-          python3 tests/integration/test_ftf_04a31_private_github.py --inputs-only
-          code=$?
-          if [ "$code" = 0 ]; then
-            echo "run=true" >> "$GITHUB_OUTPUT"
-          elif [ "$code" = 2 ]; then
-            echo "::notice::BLOCKED_EXTERNAL FTF-04A31-P1 -- the owner's GitHub App secrets are not configured; the real private-repository run did not run (QUEUE.md Owner actions)."
-            echo "run=false" >> "$GITHUB_OUTPUT"
-          else
-            exit "$code"
+          set=0
+          for value in "$SOVRA_04A31_GITHUB_APP_ID" "$SOVRA_04A31_GITHUB_INSTALLATION_ID" "$SOVRA_04A31_GITHUB_PRIVATE_KEY" "$SOVRA_04A31_GITHUB_REPOSITORY"; do
+            if [ -n "$value" ]; then set=$((set + 1)); fi
+          done
+          if [ "$set" -eq 0 ]; then
+            echo "**BLOCKED_EXTERNAL** FTF-04A31-P1: did not run -- none of the four SOVRA_04A31_GITHUB_* secrets is configured (QUEUE.md Owner actions)." >> "$GITHUB_STEP_SUMMARY"
+          elif [ "$set" -ne 4 ]; then
+            echo "::error::MISCONFIGURED FTF-04A31-P1 -- $set of the four SOVRA_04A31_GITHUB_* secrets are set; set all four or none."
+            exit 1
           fi
+      - name: Without the owner's GitHub App secrets the real run is BLOCKED_EXTERNAL
+        if: env.SOVRA_04A31_GITHUB_APP_ID == '' || env.SOVRA_04A31_GITHUB_INSTALLATION_ID == '' || env.SOVRA_04A31_GITHUB_PRIVATE_KEY == '' || env.SOVRA_04A31_GITHUB_REPOSITORY == ''
+        run: echo "::notice::BLOCKED_EXTERNAL FTF-04A31-P1 -- the owner's GitHub App secrets are not configured; the real private-repository run did not run (QUEUE.md Owner actions)."
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        if: env.SOVRA_04A31_GITHUB_APP_ID != '' && env.SOVRA_04A31_GITHUB_INSTALLATION_ID != '' && env.SOVRA_04A31_GITHUB_PRIVATE_KEY != '' && env.SOVRA_04A31_GITHUB_REPOSITORY != ''
       - name: Install uv
-        if: steps.inputs.outputs.run == 'true'
+        if: env.SOVRA_04A31_GITHUB_APP_ID != '' && env.SOVRA_04A31_GITHUB_INSTALLATION_ID != '' && env.SOVRA_04A31_GITHUB_PRIVATE_KEY != '' && env.SOVRA_04A31_GITHUB_REPOSITORY != ''
         uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
       - name: Install Python dependencies
-        if: steps.inputs.outputs.run == 'true'
+        if: env.SOVRA_04A31_GITHUB_APP_ID != '' && env.SOVRA_04A31_GITHUB_INSTALLATION_ID != '' && env.SOVRA_04A31_GITHUB_PRIVATE_KEY != '' && env.SOVRA_04A31_GITHUB_REPOSITORY != ''
         run: uv sync --all-packages
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
-        if: steps.inputs.outputs.run == 'true'
+        if: env.SOVRA_04A31_GITHUB_APP_ID != '' && env.SOVRA_04A31_GITHUB_INSTALLATION_ID != '' && env.SOVRA_04A31_GITHUB_PRIVATE_KEY != '' && env.SOVRA_04A31_GITHUB_REPOSITORY != ''
         with:
           go-version: '1.23'
       - name: Build the real OpenBao binary (pinned commit, the owner-selected secret backend)
-        if: steps.inputs.outputs.run == 'true'
+        if: env.SOVRA_04A31_GITHUB_APP_ID != '' && env.SOVRA_04A31_GITHUB_INSTALLATION_ID != '' && env.SOVRA_04A31_GITHUB_PRIVATE_KEY != '' && env.SOVRA_04A31_GITHUB_REPOSITORY != ''
         run: |
           git clone --filter=blob:none https://github.com/openbao/openbao.git /tmp/openbao-src
           cd /tmp/openbao-src
@@ -3347,7 +3349,7 @@ jobs:
           go build -o /usr/local/bin/bao .
           bao version
       - name: Qualify the real private repository through the Factory's routes
-        if: steps.inputs.outputs.run == 'true'
+        if: env.SOVRA_04A31_GITHUB_APP_ID != '' && env.SOVRA_04A31_GITHUB_INSTALLATION_ID != '' && env.SOVRA_04A31_GITHUB_PRIVATE_KEY != '' && env.SOVRA_04A31_GITHUB_REPOSITORY != ''
         run: uv run python3 tests/integration/test_ftf_04a31_private_github.py
 
   argilla-identity-scope-integration:

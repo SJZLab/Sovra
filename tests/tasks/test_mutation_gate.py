@@ -1394,7 +1394,8 @@ def test_no_normalization_mutant_on_an_already_normalized_module_constant() -> N
         ),
         (
             "rebound through global",
-            'C = "a"\n\n\ndef g():\n    global C\n    C = "B"\n\n\ndef f(p):\n    return p == C\n',
+            'C = "a"\n\n\ndef g():\n    global C\n    C = "B"\n\n\n'
+            "def f(p):\n    return p == C\n",
             both,
         ),
         (

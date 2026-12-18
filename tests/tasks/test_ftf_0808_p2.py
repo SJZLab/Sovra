@@ -2008,7 +2008,7 @@ def section_g() -> None:
         blocked = t4.provider(k0).provision_now(t4.request())
         check(
             "G2",
-            "kube-system unreadable at provision: BLOCKED cluster_unreachable, no lease, no Job",
+            "kube-system unreadable at provision: BLOCKED cluster_unreachable, no lease, " "no Job",
             (blocked.status, blocked.code) == ("BLOCKED", "cluster_unreachable")
             and not t4.leases_of(k0).rows
             and not k0.jobs,

@@ -364,12 +364,10 @@ def part_g() -> None:
             "G-OK",
             f"{label} parses",
             code_of(
-                lambda source_type=source_type, changes=changes, credential=credential: (
-                    rest.parse_rest_source_grant(
-                        traced({**CONFIG, **changes}, source_type),
-                        credential,
-                        source_type=source_type,
-                    )
+                lambda source_type=source_type,
+                changes=changes,
+                credential=credential: rest.parse_rest_source_grant(
+                    traced({**CONFIG, **changes}, source_type), credential, source_type=source_type
                 )
             )
             is None,

@@ -570,7 +570,7 @@ def assistant_mask_suite() -> None:
     # The template never renders assistant turns: the mask is absent (all zero).
     silent = (
         chatml_variant(
-            "<|im_start|>assistant\n{{ m.content }}{% for c in m.tool_calls or [] %}",
+            "<|im_start|>assistant\n{{ m.content }}" "{% for c in m.tool_calls or [] %}",
             "{% for c in [] %}",
         )
         .replace(

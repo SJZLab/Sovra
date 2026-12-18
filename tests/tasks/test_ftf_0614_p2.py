@@ -246,8 +246,8 @@ class Harness:
 
         jr._load_suite, jr.record_bridge_run = load, record
         # a callable `replay` is called with the lookup's arguments (it may raise)
-        jr._find_replay = lambda *a, **k: (
-            self.replay(*a, **k) if callable(self.replay) else self.replay
+        jr._find_replay = (
+            lambda *a, **k: self.replay(*a, **k) if callable(self.replay) else self.replay
         )
         CaseArtifactStorage.client = lambda _self: self.s3
         registry = adapters or {

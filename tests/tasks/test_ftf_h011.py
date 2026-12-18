@@ -2692,11 +2692,9 @@ def part_s_requests() -> None:
                 "S-RECORD",
                 f"{label} is refused as {wanted}",
                 refusal_of(
-                    lambda p=patch: (
-                        record(idempotency_key="request-key-0010", **p)
-                        if "idempotency_key" not in p
-                        else record(**p)
-                    )
+                    lambda p=patch: record(idempotency_key="request-key-0010", **p)
+                    if "idempotency_key" not in p
+                    else record(**p)
                 )
                 == wanted,
             )
@@ -2750,8 +2748,10 @@ def part_s_store_reads() -> None:
         held = w.dataset("held", "held_out_evaluation", conn)
         orig = store.get_dataset_source_connection
         classes = {conn: "internal"}
-        store.get_dataset_source_connection = lambda session, context, project_id, connection_id: (
-            SimpleNamespace(security_classification=classes[connection_id])
+        store.get_dataset_source_connection = (
+            lambda session, context, project_id, connection_id: SimpleNamespace(
+                security_classification=classes[connection_id]
+            )
         )
         try:
 
@@ -4640,9 +4640,9 @@ def part_u2() -> None:
     mid = uuid.uuid4()
     asked: list[str] = []
     original = mod.find_mapping_request_by_action
-    mod.find_mapping_request_by_action = lambda session, tenant, **kw: (
-        asked.append(kw["action"]) or ("decision", kw["mapping_id"])
-    )
+    mod.find_mapping_request_by_action = lambda session, tenant, **kw: asked.append(
+        kw["action"]
+    ) or ("decision", kw["mapping_id"])
     try:
         for status, wanted in (
             ("approved", "approve"),
@@ -4671,8 +4671,10 @@ def part_u2() -> None:
         conn = w.connection("all", ALL_PURPOSES)
         ds = w.dataset("alpha", "training", conn)
         orig = store.get_dataset_source_connection
-        store.get_dataset_source_connection = lambda session, context, project_id, connection_id: (
-            SimpleNamespace(security_classification="internal")
+        store.get_dataset_source_connection = (
+            lambda session, context, project_id, connection_id: SimpleNamespace(
+                security_classification="internal"
+            )
         )
         try:
             for role in (
@@ -4702,9 +4704,11 @@ def part_u2() -> None:
             ):
                 orig_conn = store.get_dataset_source_connection
                 store.get_dataset_source_connection = (
-                    lambda session, context, project_id, connection_id, c=classification: (
-                        SimpleNamespace(security_classification=c)
-                    )
+                    lambda session,
+                    context,
+                    project_id,
+                    connection_id,
+                    c=classification: SimpleNamespace(security_classification=c)
                 )
                 try:
                     got = store.dataset_visibility(
@@ -4733,9 +4737,9 @@ def part_u2() -> None:
             csv_ds = w.dataset("csv", "training", conn, content_type="text/csv")
             seen: list[Any] = []
             orig_probe = store.probe_dataset_source
-            store.probe_dataset_source = lambda session, context, **kw: (
-                seen.append(kw["probe_mapping"]) or ProbeResult("completed", None, None, (), True)
-            )
+            store.probe_dataset_source = lambda session, context, **kw: seen.append(
+                kw["probe_mapping"]
+            ) or ProbeResult("completed", None, None, (), True)
             try:
                 store.review_probe(
                     w.session,

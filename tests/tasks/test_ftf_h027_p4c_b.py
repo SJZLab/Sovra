@@ -364,7 +364,8 @@ def test_surfaces() -> None:
                     events = pb.refusal_events()[events_before:]
                 check(
                     cid,
-                    f"{label}: {what} is the module's typed refusal with no request ({refused!r})",
+                    f"{label}: {what} is the module's typed refusal with no request "
+                    f"({refused!r})",
                     refused_by(refused) and SERVER.requests == before,
                 )
                 check(
@@ -1323,7 +1324,8 @@ def test_bindings_and_entry_points() -> None:
         values = held(built) if not isinstance(built, Exception) else []
         check(
             cid,
-            f"{label}: built through the pin, it keeps its organization and request id ({built!r})",
+            f"{label}: built through the pin, it keeps its organization and request id "
+            f"({built!r})",
             "r-1" in values and org in values,
         )
     for label, factory in factories.items():
@@ -1836,7 +1838,8 @@ def test_sweep() -> None:
     )
     check(
         cid,
-        f"every raw outbound transport in product code is routed or a named exclusion: {unlisted}",
+        "every raw outbound transport in product code is routed or a named exclusion: "
+        f"{unlisted}",
         not unlisted,
     )
     stale = sorted(key for key in SWEEP_ALLOWED if (key[0], key[1]) not in {s[:2] for s in sites})
@@ -2478,7 +2481,8 @@ def test_boundary_deadline_edges() -> None:
             )
         check(
             cid,
-            f"the caller's policy shapes the URL first: {label} is refused, no request ({exc!r})",
+            f"the caller's policy shapes the URL first: {label} is refused, no request "
+            f"({exc!r})",
             type(exc) is OutboundPolicyError and SERVER.requests == before,
         )
 

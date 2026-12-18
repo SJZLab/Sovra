@@ -154,7 +154,7 @@ WORKER_FAULTS = [
     ),
     # the sweeper given table-level SELECT on a table whose policy allows every row
     (
-        _ensure(SWEEPER) + _SWAP + f"USING (true OR ({{u}})); GRANT SELECT ON {{t}} TO {SWEEPER}",
+        _ensure(SWEEPER) + _SWAP + "USING (true OR ({u})); " f"GRANT SELECT ON {{t}} TO {SWEEPER}",
         f"{{t}}: readable by the application role {SWEEPER} with no row filter in its plan",
     ),
     # a SELECT on a system column alone reads every row: it is probed like any column grant
@@ -191,7 +191,8 @@ WORKER_FAULTS = [
         f"the application role {WORKER} owns schema end_state_own",
     ),
     (
-        _ensure(WORKER) + f"SELECT lo_create(424242); ALTER LARGE OBJECT 424242 OWNER TO {WORKER}",
+        _ensure(WORKER) + "SELECT lo_create(424242); "
+        f"ALTER LARGE OBJECT 424242 OWNER TO {WORKER}",
         f"the application role {WORKER} owns large object 424242",
     ),
     (

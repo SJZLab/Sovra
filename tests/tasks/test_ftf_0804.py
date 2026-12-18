@@ -2864,14 +2864,14 @@ def section_q() -> None:
         (
             "Q16",
             "project label removed",
-            lambda k: lambda: k.namespace["metadata"]["labels"].pop(bk.PROJECT_LABEL),
+            lambda k: (lambda: k.namespace["metadata"]["labels"].pop(bk.PROJECT_LABEL)),
         ),
         (
             "Q17",
             "deleted and recreated (new uid)",
-            lambda k: lambda: k.namespace["metadata"].update({"uid": "ns-uid-2"}),
+            lambda k: (lambda: k.namespace["metadata"].update({"uid": "ns-uid-2"})),
         ),
-        ("Q18", "deleted", lambda k: lambda: setattr(k, "namespace", None)),
+        ("Q18", "deleted", lambda k: (lambda: setattr(k, "namespace", None))),
     ):
         k = FakeK8s()
         r = provider(k, Admit(during=during(k))).provision_now(request())

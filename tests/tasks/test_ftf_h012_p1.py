@@ -646,7 +646,7 @@ class FakeS3:
         for key, v in page:
             tag = "DeleteMarker" if v["marker"] else "Version"
             body.append(
-                f'<{tag}><Key>{key}</Key><VersionId>{v["id"]}</VersionId><IsLatest>{"true" if v["latest"] else "false"}</IsLatest><LastModified>2026-12-01T00:00:00Z</LastModified><ETag>"{v["etag"]}"</ETag><Size>{len(v["data"])}</Size></{tag}>'
+                f"<{tag}><Key>{key}</Key><VersionId>{v['id']}</VersionId><IsLatest>{'true' if v['latest'] else 'false'}</IsLatest><LastModified>2026-12-01T00:00:00Z</LastModified><ETag>\"{v['etag']}\"</ETag><Size>{len(v['data'])}</Size></{tag}>"
             )
         body.append("</ListVersionsResult>")
         return 200, {}, "".join(body).encode()
@@ -2183,21 +2183,21 @@ def part_d() -> None:
             before = len(w.rows())
             with w.scoped(None, w.ctx) as session:
                 outcome = code_of(
-                    lambda purpose=purpose, project=project, session=session: (
-                        store.create_ingestion(
-                            session,
-                            w.ctx,
-                            project_id=project,
-                            connection_id=cid,
-                            purpose=purpose,
-                            dataset_name="ds",
-                            idempotency_key="k-9",
-                            request_sha256="f" * 64,
-                            snapshot=snapshot_record(),
-                            part_size_bytes=PART,
-                            now=NOW,
-                            actor=ACTOR,
-                        )
+                    lambda purpose=purpose,
+                    project=project,
+                    session=session: store.create_ingestion(
+                        session,
+                        w.ctx,
+                        project_id=project,
+                        connection_id=cid,
+                        purpose=purpose,
+                        dataset_name="ds",
+                        idempotency_key="k-9",
+                        request_sha256="f" * 64,
+                        snapshot=snapshot_record(),
+                        part_size_bytes=PART,
+                        now=NOW,
+                        actor=ACTOR,
                     )
                 )
             check(

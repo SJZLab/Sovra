@@ -685,12 +685,13 @@ def other_commands_suite() -> None:
     ]  # fmt: skip
     doubles = {
         "tenant_scoped_session_for": _session,
-        "get_training_experiment": lambda session, context, project_id, experiment_id: (
-            SimpleNamespace(
-                config_json=case.config.doc,
-                config_sha256=case.config.config_sha256,
-                trainable_artifact_id="artifact",
-            )
+        "get_training_experiment": lambda session,
+        context,
+        project_id,
+        experiment_id: SimpleNamespace(
+            config_json=case.config.doc,
+            config_sha256=case.config.config_sha256,
+            trainable_artifact_id="artifact",
         ),
         "get_artifact": lambda session, context, artifact_id: case.artifact,
         "validate_nvidia_environment": lambda requirements, access: profile,

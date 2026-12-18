@@ -427,7 +427,8 @@ def test_write() -> None:
         out = _write(kind, http, None)
         check(
             cid,
-            f"{kind}: http with no boundary -> refused by the https-only rule, as before ({out!r})",
+            f"{kind}: http with no boundary -> refused by the https-only rule, as before "
+            f"({out!r})",
             type(out) is schema.ComponentBindingValidationError and "is not permitted" in str(out),
         )
         for suffix in ("/", "/api", "?x=1", "#frag"):

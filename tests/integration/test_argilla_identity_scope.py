@@ -1078,7 +1078,8 @@ def section_migration_hardening(world: World) -> None:
         try:
             raw.execute(
                 text(
-                    "UPDATE argilla_reviewer_identities SET argilla_user_id = :fake WHERE id = :id"
+                    "UPDATE argilla_reviewer_identities SET argilla_user_id = :fake "
+                    "WHERE id = :id"
                 ),
                 {"id": str(identity.id), "fake": str(uuid.uuid4())},
             )
