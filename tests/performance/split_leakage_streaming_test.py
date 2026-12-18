@@ -66,9 +66,11 @@ WORKER_SLACK_BYTES = 8 << 20  # declared: a worker process may peak this much hi
 # Per-record bounds on the scan's phases, where the worker read-ahead window (the noise in the
 # whole-scan peak) is not in play, tight enough that a compact O(N) array (4 B per record) fails:
 # what pass 1 leaves allocated when pass 2 starts, and pass 3's peak above its entry, whose only
-# declared O(N) term is the 4-byte partner counter per record.
+# declared O(N) term is the partner counter: a 4-byte array per record built from a 4-byte zero
+# buffer (`array("I", bytes(4 * total))`), so 8 B per record at its peak (measured 6.5 B per added
+# record at 10k vs 200k; a second compact array in pass 3 measured 10.8 B and fails).
 PASS1_RETAINED_BYTES_PER_RECORD = 1.0
-SEMANTIC_BYTES_PER_RECORD = 4.0 + 1.0
+SEMANTIC_BYTES_PER_RECORD = 8.0 + 1.0
 BUCKET_MEMBER_BYTES = 620  # declared: the scan's memory per member of the current bucket
 TIME_RATIO_LIMIT = 1.2  # declared: time per record at 10x the records may grow at most 20%
 FAILURES: list[str] = []
@@ -526,7 +528,8 @@ def memory(sizes: tuple[int, int], processes: int, work: Path) -> dict[str, Any]
             (
                 "semantic_peak_above_entry_bytes",
                 SEMANTIC_BYTES_PER_RECORD,
-                "pass 3's peak above its entry (declared: a 4-byte partner counter per record)",
+                "pass 3's peak above its entry (declared: the partner counter, 8 B per record "
+                "at its allocation)",
             ),
         ):
             per_record = (large[key] - small[key]) / added
