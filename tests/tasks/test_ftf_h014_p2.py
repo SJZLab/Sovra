@@ -259,6 +259,14 @@ def _compile_problems() -> list[str]:
         found.append(
             f"base facts of another tokenizer revision: {getattr(other, 'code', 'compiled')}"
         )
+    # compared exactly: a revision that differs only in case or spacing is another revision
+    for given, recorded in (("Rev-A", "rev-a"), (" rev-a", "rev-a")):
+        folded = _compile(given, base_facts={"tokenizer_revision": recorded})
+        if (
+            not isinstance(folded, cc.AxolotlConfigError)
+            or folded.code != "base_facts_not_this_base"
+        ):
+            found.append(f"base facts {recorded!r} accepted for revision {given!r}")
     same = _compile("rev-a", base_facts={"tokenizer_revision": "rev-a"})
     if isinstance(same, cc.AxolotlConfigError):
         found.append(f"base facts of the same revision are refused: {same.code} {same.reason}")
