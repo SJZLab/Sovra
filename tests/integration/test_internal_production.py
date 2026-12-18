@@ -6973,6 +6973,34 @@ def node_of(labels: dict[str, str]) -> str:
     return out.stdout.strip() if out.returncode == 0 else ""
 
 
+def argv_control(argument: str) -> str:
+    """The sampler's control step (FTF-R008-P2a2b-F3; the same as test_internal_placement.py's): a process whose command line carries
+    `argument` stays alive until the sampler has finished two full passes after its command line
+    is in place -- so one whole pass runs while it is there -- or 5 s, whichever comes first (a
+    sampler that never advances then shows no hit and the control fails loudly). A fixed 30 ms life
+    could fall between two passes: 189 samples, 0 hits, on #1467's run."""
+    return (
+        f'python3 -c "import time; time.sleep(30)" {argument} & c=$!; i=0; '
+        # The fork shows the shell's own command line until it has exec'd python3: wait for the
+        # first argument to be python3 itself, not for text the shell's script also contains.
+        'until tr "\\000" "\\n" < /proc/$c/cmdline 2>/dev/null | head -n 1 | grep -qx python3 '
+        "|| [ $i -ge 200 ]; do sleep 0.005; i=$((i + 1)); done; "
+        # The sampler rewrites its pass counter each pass (the file is empty for an instant), so a
+        # read that is not a number is read again: never taken as 0, which would end the wait.
+        "passes() { v=; j=0; while :; do v=$(cat /tmp/.sovra-n 2>/dev/null); "
+        "case $v in ''|*[!0-9]*) [ $j -ge 100 ] && v=0 && break; j=$((j + 1)); sleep 0.001;; "
+        "*) break;; esac; done; echo $v; }; "
+        "n0=$(passes); i=0; "
+        'while [ "$(passes)" -lt $((n0 + 2)) ] '
+        "&& [ $i -lt 500 ]; do sleep 0.01; i=$((i + 1)); done; "
+        "kill $c 2>/dev/null; wait $c 2>/dev/null"
+    )
+
+
+ARGV_CONTROL_SECRET = '"$(cat /run/secrets/sovra_db_temporal)"'
+ARGV_CONTROL_PLAIN = '"not-a-mounted-secret"'
+
+
 def argv_copy(kind: str, name: str, container: str, step: str) -> str:
     """Run `step` under the sampler in a copy of the workload's pod template: one container, its
     labels (so the NetworkPolicies treat it as the workload), never Ready (so no Service sends it
@@ -7055,17 +7083,20 @@ def argv_live() -> None:
     the Temporal schema tool, OpenSearch's password hashing, Argilla's owner creation, MLflow's
     URL encoding) no process's command line holds a mounted secret's value; a step that does put
     one there is caught."""
-    control = argv_copy(
-        "job",
-        "temporal-schema",
-        "schema",
-        'python3 -c "import time; time.sleep(0.03)" "$(cat /run/secrets/sovra_db_temporal)"',
-    )
+    control = argv_copy("job", "temporal-schema", "schema", argv_control(ARGV_CONTROL_SECRET))
     live_check(
         "L17",
         "the command-line sampler catches a secret placed on a command line (control)",
         re.search(r"argv_samples=[1-9]\d* argv_hits=[1-9]", control),
         control,
+    )
+    # The same control without the secret is not counted: the check above cannot pass vacuously.
+    plain = argv_copy("job", "temporal-schema", "schema", argv_control(ARGV_CONTROL_PLAIN))
+    live_check(
+        "L17",
+        "the same control without a secret on its command line counts no hit",
+        re.search(r"argv_samples=[1-9]\d* argv_hits=0\b", plain),
+        plain,
     )
     for kind, name, container, step in ARGV_STEPS:
         passed, detail = sampler_verdict(name, argv_copy(kind, name, container, step))
