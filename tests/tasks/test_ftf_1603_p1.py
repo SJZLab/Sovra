@@ -31,6 +31,7 @@ import uuid
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT), str(ROOT / "apps" / "api"), str(ROOT / "scripts")]
@@ -483,7 +484,7 @@ def section_e() -> None:
         )
         check(
             "E: the statement is scoped to this organisation and to `held`",
-            str(ORG) in sql and "state = 'held'" in sql and seen[0][0] == ORG,
+            f"organization_id = '{ORG}'" in sql and "state = 'held'" in sql and seen[0][0] == ORG,
         )
         store.execute_tenant_scoped = lambda s, o, st: FakeResult([])
         check(
@@ -613,8 +614,192 @@ def section_f() -> None:
     )
 
 
+def section_g() -> None:
+    """`_read_gate` end to end against doubles for the engine, the tenant session and the gate."""
+    import packages.security.boundary_database as boundary
+    import sqlalchemy.orm as orm
+
+    import app.auth.tenant_isolation_query_guards as guards
+    import app.db.tenant_context as tenant_context
+
+    calls: list[Any] = []
+    engines: list[Any] = []
+
+    class Engine:
+        def dispose(self) -> None:
+            calls.append(("dispose",))
+
+    def run(outcome: BaseException | None) -> BaseException | None:
+        calls.clear()
+        engine = Engine()
+        engines[:] = [engine]
+
+        @contextlib.contextmanager
+        def scoped(factory: Any, context: Any) -> Any:
+            calls.append(("session", factory, context))
+            yield "session"
+
+        def gate(session: Any, context: Any) -> None:
+            calls.append(("gate", session, context))
+            if outcome is not None:
+                raise outcome
+
+        def make_engine(url: str, **kw: Any) -> Engine:
+            calls.append(("engine", url, kw))
+            return engine
+
+        with contextlib.ExitStack() as stack:
+            for target, name, value in (
+                (boundary, "create_platform_engine", make_engine),
+                (guards, "install_tenant_pool_reset_guard", lambda e: calls.append(("guard", e))),
+                (orm, "sessionmaker", lambda bind: ("factory", bind)),
+                (tenant_context, "tenant_scoped_session_for", scoped),
+                (store, "assert_effects_released", gate),
+            ):
+                stack.enter_context(mock.patch.object(target, name, value))
+            try:
+                effect_gate._read_gate({"SOVRA_DATABASE_URL": "postgresql+psycopg://u:p@h/d"}, ORG)
+            except BaseException as exc:  # noqa: BLE001
+                return exc
+        return None
+
+    err = run(None)
+    kinds = [c[0] for c in calls]
+    check(
+        "G: the gate engine is built from the url with a 5 s connect and statement bound",
+        err is None
+        and calls[0][1] == "postgresql+psycopg://u:p@h/d"
+        and calls[0][2]
+        == {"connect_args": {"connect_timeout": 5, "options": "-c statement_timeout=5000"}},
+    )
+    check(
+        "G: engine, guard, tenant session, gate, dispose - in that order",
+        kinds == ["engine", "guard", "session", "gate", "dispose"],
+    )
+    check(
+        "G: the guard and the session factory are bound to the gate engine",
+        calls[1][1] is engines[0] and calls[2][1] == ("factory", engines[0]),
+    )
+    check(
+        "G: the session is scoped to this organisation and the gate is given that session and context",
+        calls[2][2].organization_id == ORG
+        and calls[3][1] == "session"
+        and calls[3][2] is calls[2][2],
+    )
+    err = run(store.EffectsPausedAfterRestore([RID]))
+    check(
+        "G: a held organisation raises out of the gate and the engine is still disposed",
+        isinstance(err, store.EffectsPausedAfterRestore) and calls[-1] == ("dispose",),
+    )
+
+
+def section_h() -> None:
+    """The psql helpers against a recorded `postgres_backup._run`."""
+    commands: list[list[str]] = []
+
+    def fake(stdout: str, returncode: int = 0, stderr: str = ""):
+        def run(cmd: list[str], **kw: Any) -> Any:
+            commands.append(cmd)
+            return SimpleNamespace(
+                returncode=returncode, stdout=stdout.encode(), stderr=stderr.encode()
+            )
+
+        return mock.patch.object(ra.pgb, "_run", run)
+
+    dsn = "postgresql+psycopg://u:p@h/d"
+    with fake("\nx|y\n z|w\n\n"):
+        rows = ra._psql(dsn, "SELECT 1")
+    check(
+        "H: _psql runs psql with the libpq url, ON_ERROR_STOP and -tAc, and splits rows on `|`, trimming only newlines",
+        rows == [["x", "y"], [" z", "w"]]
+        and commands[-1]
+        == ["psql", "postgresql://u:p@h/d", "-q", "-v", "ON_ERROR_STOP=1", "-tAc", "SELECT 1"],
+    )
+    with fake(""):
+        check("H: no output is no rows", ra._psql(dsn, "SELECT 1") == [])
+    with fake("", returncode=2, stderr="  boom \n"):
+        try:
+            ra._psql(dsn, "SELECT 1")
+            check("H: a failing psql is refused", False)
+        except ra.RestoreAutomationError as exc:
+            check(
+                "H: a failing psql is `restore_sql_failed` with its trimmed error",
+                exc.code == "restore_sql_failed" and str(exc) == "restore_sql_failed: boom",
+            )
+
+    def refused(fn: Any, out: str) -> str | None:
+        with fake(out):
+            try:
+                fn(dsn)
+            except ra.RestoreAutomationError as exc:
+                return exc.code
+        return None
+
+    with fake("true\n"):
+        check("H: a bypass-RLS role passes", ra.assert_restore_role(dsn) is None)
+    check(
+        "H: a role that cannot bypass RLS is refused",
+        refused(ra.assert_restore_role, "false\n") == "restore_role_cannot_bypass_rls",
+    )
+    check(
+        "H: an unknown role is refused",
+        refused(ra.assert_restore_role, "") == "restore_role_cannot_bypass_rls",
+    )
+    with fake("0\n"):
+        check("H: an empty database is clean", ra.assert_clean_target(dsn) is None)
+    check(
+        "H: a database with tables is refused",
+        refused(ra.assert_clean_target, "3\n") == "target_not_clean",
+    )
+    check(
+        "H: an unreadable table count is refused",
+        refused(ra.assert_clean_target, "") == "target_not_clean",
+    )
+    with fake("2\n"):
+        count = ra.hold_every_organization(dsn, RID)
+    sql = commands[-1][-1]
+    check(
+        "H: hold_every_organization is one INSERT ... SELECT of every organisation as `held` for this restore id, returning the count",
+        count == 2
+        and sql.count("INSERT INTO restore_effect_holds") == 1
+        and "FROM organizations" in sql
+        and f"'{RID}'::uuid" in sql
+        and "'held'" in sql
+        and f"'{ra.HOLD_ACTOR}'" in sql
+        and "RETURNING" in sql,
+    )
+    with fake("5\n"):
+        check("H: organization_count reads the count", ra.organization_count(dsn) == 5)
+    with fake("o1|held\no2|released\n"):
+        holds = ra.read_holds(dsn, RID)
+    check(
+        "H: read_holds returns each organisation and state of this restore id, ordered",
+        holds
+        == [
+            {"organization_id": "o1", "state": "held"},
+            {"organization_id": "o2", "state": "released"},
+        ]
+        and f"restore_id = '{RID}'::uuid" in commands[-1][-1]
+        and "ORDER BY organization_id" in commands[-1][-1],
+    )
+    with fake("a\nb\n"):
+        check(
+            "H: organization_ids lists every organisation id",
+            ra.organization_ids(dsn) == ["a", "b"],
+        )
+
+
 def main() -> None:
-    for section in (section_a, section_b, section_c, section_d, section_e, section_f):
+    for section in (
+        section_a,
+        section_b,
+        section_c,
+        section_d,
+        section_e,
+        section_f,
+        section_g,
+        section_h,
+    ):
         section()
     if FAILURES:
         print(f"FTF-1603-P1: {len(FAILURES)} failed")

@@ -130,11 +130,11 @@ def parse_object_backups(raw: str) -> dict[str, dict[str, str]]:
     parsed: dict[str, dict[str, str]] = {}
     for organization, entry in loaded.items():
         try:
-            canonical = str(uuid.UUID(organization))
+            canonical_form = str(uuid.UUID(organization)) == organization
         except (ValueError, TypeError, AttributeError):
             raise RestoreAutomationError("object_backups_malformed") from None
         if (
-            canonical != organization
+            not canonical_form
             or not isinstance(entry, dict)
             or not isinstance(entry.get("backup_id"), str)
             or not entry["backup_id"]
