@@ -4808,6 +4808,8 @@ jobs:
         run: uv run python3 tests/integration/test_ftf_0615_s3_termination.py
       - name: Prove the status/reason pair (migration 0063) against PostgreSQL 16 -- the certifier's probe refused by the CHECK, and refused on read in a scratch copy without it
         run: uv run python3 tests/integration/test_ftf_0615_f1_status_reason.py
+      - name: Prove the evaluation model route on PostgreSQL 16 under row-level security -- own target resolves, other project or organisation not found, mismatch decided before any secret read, one recorded run carries the route (FTF-0614-F1)
+        run: uv run python3 tests/integration/test_ftf_0614_f1_route_pg.py
 
   evaluation-run-integration:
     # FTF-R004-P5: migration 0041 (evaluation_runs + evaluation_case_results) on real Postgres --
