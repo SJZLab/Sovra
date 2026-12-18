@@ -78,6 +78,10 @@ describe("[LOOP2TW2-MANDATE] project / budget failures on a 5xx", () => {
       );
       expect(mandateFailureMessage(other, area, locale)).toBe(serverFailureText(500, null, locale));
       expect(mandateFailureMessage(other, area, locale)).not.toContain("w2_unmapped_code");
+      // Another 5xx status (the default branch) hands its code on too.
+      expect(
+        mandateFailureMessage({ kind: "http", status: 500, detail: DATABASE_BUSY }, area, locale),
+      ).toBe(serverFailureText(500, DATABASE_BUSY, locale));
     }
   });
 });
