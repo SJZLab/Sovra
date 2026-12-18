@@ -628,6 +628,11 @@ def probe_suite() -> None:
             "startup_timeout",
         ),
         ("a probe whose last_code is empty", type("P", (), {"last_code": ""})(), "startup_timeout"),
+        (
+            "a probe whose last_code is a look-alike (case, spaces)",
+            type("P", (), {"last_code": " Tool_Call_In_Text "})(),
+            "startup_timeout",
+        ),
     ):
         got = vc.startup_failure_code(probe_obj)  # type: ignore[arg-type]
         check(f"A2: startup_failure_code, {label} -> {want} ({got})", got == want)
