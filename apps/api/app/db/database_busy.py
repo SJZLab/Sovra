@@ -27,7 +27,7 @@ it; a statement that would exceed it fails visibly (Law 17) instead of pinning a
 from __future__ import annotations
 
 import logging
-import weakref
+import re
 from typing import Any, Final
 
 from fastapi import FastAPI, HTTPException, Request
@@ -140,41 +140,84 @@ def is_database_unavailable(exc: BaseException) -> bool:
 #: landed, so no Retry-After is sent (a client following it could duplicate a committed write).
 DATABASE_OUTCOME_UNKNOWN: Final = "database_outcome_unknown"
 _OUTCOME_UNKNOWN = "sovra_commit_outcome_unknown"
-#: Connections between SQLAlchemy's `commit` event and the end of that commit.
-_COMMITTING: weakref.WeakSet[Connection] = weakref.WeakSet()
+#: FTF-LOOP0-F3: per-connection flags in `Connection.info` (they live with the pooled DBAPI
+#: connection, so every `begin` clears them): the transaction sent a statement that may have
+#: written, and the connection is between SQLAlchemy's `commit` event and the end of that commit.
+_WROTE = "sovra_wrote"
+_COMMITTING = "sovra_committing"
+#: Statements that never write table data: reads, session/transaction-local context (`SET LOCAL`,
+#: `set_config` via SELECT, `RESET`) and transaction control (savepoints, `BEGIN`). Anything else
+#: counts as a possible write (a WITH query, DDL, raw INSERT/UPDATE/DELETE text, an ORM flush):
+#: misreading a write as a read would send Retry-After on a write that may have landed, so the
+#: default is "wrote". No SELECT in this codebase calls a function that writes table data.
+_NON_WRITE_WORDS: Final = frozenset(
+    {"SELECT", "SHOW", "SET", "RESET", "SAVEPOINT", "RELEASE", "BEGIN"}
+)
+_LEADING_NOISE = re.compile(r"(?:\s+|--[^\n]*(?:\n|\Z)|/\*.*?\*/)*", re.S)
+_FIRST_WORDS = re.compile(r"([A-Za-z]+)(?:\s+([A-Za-z]+))?")
+
+
+def statement_may_write(statement: str) -> bool:
+    """FTF-LOOP0-F3: False only for a statement whose first word (after leading whitespace and
+    SQL comments, any case) is a known non-write, or for `ROLLBACK TO`."""
+    rest = _LEADING_NOISE.sub("", statement, count=1)  # the leftmost match is at 0
+    words = _FIRST_WORDS.match(rest)
+    if words is None:
+        return True
+    first, second = words.group(1).upper(), (words.group(2) or "").upper()
+    if first in _NON_WRITE_WORDS:
+        return False
+    return not (first == "ROLLBACK" and second == "TO")
+
+
+@event.listens_for(Engine, "begin")
+def _transaction_began(conn: Connection) -> None:
+    # Every later statement, and every rollback, follows a new begin on the connection: marks
+    # left by a finished transaction are cleared before anything else can fail on it.
+    conn.info.pop(_WROTE, None)
+    conn.info.pop(_COMMITTING, None)
+
+
+@event.listens_for(Engine, "before_cursor_execute")
+def _note_write(
+    conn: Connection, _cursor: Any, statement: str, _params: Any, _context: Any, _many: bool
+) -> None:
+    if statement_may_write(statement):
+        conn.info[_WROTE] = True
 
 
 @event.listens_for(Engine, "commit")
 def _commit_started(conn: Connection) -> None:
-    _COMMITTING.add(conn)
-
-
-@event.listens_for(Engine, "begin")
-def _commit_over(conn: Connection) -> None:
-    # Every later statement, and every rollback, follows a new begin on the connection: a mark
-    # left by a finished commit is cleared before anything else can fail on it.
-    _COMMITTING.discard(conn)
+    conn.info[_COMMITTING] = True
 
 
 @event.listens_for(Engine, "handle_error")
 def _tag_commit_failure(context: Any) -> None:
-    """A driver error on a connection that is committing is tagged, so the classifiers can tell a
-    lost COMMIT from a lost statement."""
+    """A driver error on a connection that is committing a transaction that may have written is
+    tagged, so the classifiers can tell a lost write COMMIT from a lost statement or a lost
+    read-only COMMIT (which changed nothing, so a retry is safe)."""
     conn = context.connection
     wrapped = context.sqlalchemy_exception
     # A non-driver error (a cancellation, an interpreter exit, a bug in the driver's Python code)
     # has no SQLAlchemy wrapper: never touch it -- it must surface exactly as raised.
     if wrapped is None or conn is None:
         return
-    if conn in _COMMITTING:
+    # An already-invalidated connection (a failed reconnect) is never a COMMIT in flight, and
+    # reading its `info` would try to reconnect again from inside this handler.
+    if conn.invalidated:
+        return
+    # Both marks stay until the next `begin` clears them (a failed COMMIT invalidates the
+    # connection, so nothing else can fail on it before then).
+    if conn.info.get(_COMMITTING, False) and conn.info.get(_WROTE, False):
         setattr(wrapped, _OUTCOME_UNKNOWN, True)
-        _COMMITTING.discard(conn)
 
 
 def is_commit_outcome_unknown(exc: BaseException) -> bool:
     """FTF-LOOP0-F2: True for a connection lost while its COMMIT was in flight -- the server may
-    have committed before the connection went. A commit that failed with the connection still up
-    (a deferred constraint, a serialization failure) has a known outcome and is not this."""
+    have committed before the connection went. FTF-LOOP0-F3: only for a transaction that may have
+    written; a lost read-only COMMIT changed nothing and is plain `database_unavailable`. A
+    commit that failed with the connection still up (a deferred constraint, a serialization
+    failure) has a known outcome and is not this."""
     return getattr(exc, _OUTCOME_UNKNOWN, False) is True and is_database_unavailable(exc)
 
 
