@@ -497,8 +497,6 @@ def _endpoint_host(value: object, network: Network, what: str) -> str:
     if literal is not None:
         if str(literal) != value:
             raise _manifest_error(f"{what} must be a canonical IP literal")
-        if literal.is_unspecified:
-            raise _manifest_error(f"{what} is an unspecified address")
         if literal not in network:
             raise _manifest_error(f"{what} is outside its own declared network")
         return value
@@ -511,6 +509,17 @@ def _endpoint_host(value: object, network: Network, what: str) -> str:
     return value
 
 
+def _specified_host(value: object, what: str) -> None:
+    """FTF-H027-J2: a host that is the unspecified address (0.0.0.0, ::) is a wildcard, never a
+    destination; refused before its network is consulted."""
+    try:
+        literal = ipaddress.ip_address(value) if type(value) is str else None
+    except ValueError:
+        return
+    if literal is not None and literal.is_unspecified:
+        raise _manifest_error(f"{what} is an unspecified address")
+
+
 def _endpoint(value: object, what: str) -> BoundaryEndpoint:
     raw = _exact_mapping(value, _ENDPOINT_KEYS, what)
     name = _pattern(raw["name"], _ID_RE, f"{what} name")
@@ -521,6 +530,7 @@ def _endpoint(value: object, what: str) -> BoundaryEndpoint:
     if type(port) is not int or not 1 <= port <= 65535:
         raise _manifest_error(f"{what} port is out of range")
     network = _permitted_network(raw["network"], f"{what} network")
+    _specified_host(raw["host"], f"{what} host")
     host = _endpoint_host(raw["host"], network, f"{what} host")
     return BoundaryEndpoint(name, scheme, host, port, network)
 

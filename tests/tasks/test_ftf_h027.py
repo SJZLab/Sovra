@@ -1962,8 +1962,8 @@ FAULTS: list[tuple[Path, str, str, str]] = [
     (
         BOUNDARY_MODULE,
         "an unspecified host literal accepted (FTF-H027-J2)",
-        r"        if literal\.is_unspecified:",
-        "        if False:",
+        r"    if literal is not None and literal\.is_unspecified:",
+        "    if False:",
     ),
 ]
 
