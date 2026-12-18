@@ -458,6 +458,12 @@ def _list(value: object, what: str, *, maximum: int, allow_empty: bool) -> list[
     return value
 
 
+_UNSPECIFIED_NETWORKS: dict[int, tuple[Network, ...]] = {
+    4: (ipaddress.ip_network("0.0.0.0/32"),),
+    6: (ipaddress.ip_network("::/128"),),
+}
+
+
 def _permitted_network(value: object, what: str) -> Network:
     if type(value) is not str:
         raise _manifest_error(f"{what} must be a CIDR string")
@@ -465,6 +471,9 @@ def _permitted_network(value: object, what: str) -> Network:
         network = ipaddress.ip_network(value, strict=True)
     except ValueError as exc:
         raise _manifest_error(f"{what} is not a canonical CIDR") from exc
+    # FTF-H027-J2: the unspecified address (0.0.0.0, ::) is a wildcard, never a destination.
+    if any(network.overlaps(unspecified) for unspecified in _UNSPECIFIED_NETWORKS[network.version]):
+        raise _manifest_error(f"{what} contains an unspecified address")
     if not any(
         network.version == allowed.version and network.subnet_of(allowed)  # type: ignore[arg-type]
         for allowed in _PERMITTED_NETWORKS
@@ -488,6 +497,8 @@ def _endpoint_host(value: object, network: Network, what: str) -> str:
     if literal is not None:
         if str(literal) != value:
             raise _manifest_error(f"{what} must be a canonical IP literal")
+        if literal.is_unspecified:
+            raise _manifest_error(f"{what} is an unspecified address")
         if literal not in network:
             raise _manifest_error(f"{what} is outside its own declared network")
         return value

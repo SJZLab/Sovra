@@ -2252,6 +2252,25 @@ RENDER_REFUSALS: list[tuple[str, list[str], str]] = [
         )
         for value in ("dns10.0.0.1", "10.0.0.1.attacker.example", "999.1.1.1", ":")
     ),
+    # FTF-H027-J2: the unspecified address, in each spelling, as the resolver and as a network.
+    *(
+        (
+            f"a resolver given as the unspecified address {value!r}",
+            ["--set-json", f'clusterDns.nameservers=["{value}"]'],
+            "clusterDns.nameservers must not be an unspecified address",
+        )
+        for value in ("0.0.0.0", "::", "::0", "0:0:0:0:0:0:0:0")
+    ),
+    (
+        "the provided network 0.0.0.0/8 (it contains the unspecified address)",
+        ["--set", "provided.network=0.0.0.0/8"],
+        "provided.network must not contain the unspecified address 0.0.0.0",
+    ),
+    (
+        "the cluster service network 0.0.0.0/32",
+        ["--set", "clusterServiceNetwork=0.0.0.0/32"],
+        "clusterServiceNetwork must not contain the unspecified address 0.0.0.0",
+    ),
     (
         "no DNS pod selector",
         ["--set", "clusterDns.podLabels=null"],

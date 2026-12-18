@@ -701,10 +701,46 @@ def test_manifest() -> None:
         "manifest errors never echo the offending value",
         "127.0.0.9" not in msg and bool(msg),
     )
+    _unspecified_addresses()
     check(
         "FTF-H027-B",
         "manifest error code is stable",
         InvalidBoundaryManifestError.code == "boundary_manifest_invalid",
+    )
+
+
+def _unspecified_addresses() -> None:
+    """FTF-H027-J2: the unspecified address (0.0.0.0, ::) is a wildcard, never a destination. A
+    network that contains it, and a host that is it, are refused for that reason first."""
+    cases = [
+        ("network 0.0.0.0/32", {"host": "0.0.0.0", "network": "0.0.0.0/32"}, "network"),
+        ("network 0.0.0.0/8", {"host": "0.0.0.1", "network": "0.0.0.0/8"}, "network"),
+        ("network 0.0.0.0/0", {"host": "10.0.0.1", "network": "0.0.0.0/0"}, "network"),
+        ("network ::/128", {"host": "::", "network": "::/128"}, "network"),
+        ("network ::/0", {"host": "::1", "network": "::/0"}, "network"),
+        ("host 0.0.0.0 in 10.0.0.0/8", {"host": "0.0.0.0", "network": "10.0.0.0/8"}, "host"),
+        ("host :: in fc00::/8", {"host": "::", "network": "fc00::/8"}, "host"),
+    ]
+    for label, endpoint, part in cases:
+        doc = _document()
+        doc["surfaces"]["data"][0].update(endpoint)
+        try:
+            parse_private_boundary(doc)
+            reason = "accepted"
+        except InvalidBoundaryManifestError as exc:
+            reason = str(exc)
+        want = (
+            "network contains an unspecified address"
+            if part == "network"
+            else "host is an unspecified address"
+        )
+        check("FTF-H027-J2", f"{label}: refused as unspecified ({reason[:90]})", want in reason)
+    doc = _document()
+    doc["surfaces"]["data"][0].update(host="10.0.0.1", network="10.0.0.0/8")
+    check(
+        "FTF-H027-J2",
+        "a real private network next to them is still accepted",
+        not _raises(Exception, parse_private_boundary, doc),
     )
 
 
@@ -1915,6 +1951,19 @@ FAULTS: list[tuple[Path, str, str, str]] = [
         "undeclared task queue accepted",
         r"if type\(task_queue\) is not str or task_queue not in allowed_task_queues:",
         "if type(task_queue) is not str:",
+    ),
+    (
+        BOUNDARY_MODULE,
+        "a network containing the unspecified address accepted (FTF-H027-J2)",
+        r"    if any\(network\.overlaps\(unspecified\) for unspecified in "
+        r"_UNSPECIFIED_NETWORKS\[network\.version\]\):",
+        "    if False:",
+    ),
+    (
+        BOUNDARY_MODULE,
+        "an unspecified host literal accepted (FTF-H027-J2)",
+        r"        if literal\.is_unspecified:",
+        "        if False:",
     ),
 ]
 
