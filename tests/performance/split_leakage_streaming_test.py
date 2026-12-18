@@ -10,7 +10,7 @@ size, its memory at two sizes and its time at N.
     --memory A,B       the two memory bounds at A and B records with --processes workers and
                        a negligible largest LSH bucket: the scan's traced peak after verification
                        grows less than SCAN_TRACED_SLACK_BYTES (RSS under a ceiling),
-                       and FTF-0512's verify_manifest peaks at most VERIFY_RATIO_LIMIT x the
+                       and FTF-0517's verify_manifest peaks at most VERIFY_RATIO_LIMIT x the
                        manifest's own size; each worker process peaks less than
                        WORKER_SLACK_BYTES higher.
     --scale A,B        time, CPU time and peak RSS of a streaming scan of A and of B unrelated
@@ -376,7 +376,7 @@ def measure(
 ) -> dict[str, Any]:
     """One scan in this process: peak RSS above the baseline taken after the manifest is
     built (the caller's input, not the scan's), and the time. The peak is also split in two:
-    FTF-0512's `verify_manifest`, which the scan runs first over the manifest the caller already
+    FTF-0517's `verify_manifest`, which the scan runs first over the manifest the caller already
     holds, and the scan itself after it (high-water mark reset in between). It also reports the
     manifest's own size, the largest LSH bucket and the worker processes' peak RSS."""
     # The manifest's own size and verify_manifest's peak over it, in Python allocations
@@ -528,7 +528,7 @@ def memory(sizes: tuple[int, int], processes: int, work: Path) -> dict[str, Any]
         SCAN_TRACED_SLACK_BYTES), its Python allocations (tracemalloc) peak less than
         SCAN_TRACED_SLACK_BYTES higher at the larger size; an O(N) term (a set, dict or list
         over the records) breaks it. Its RSS stays under SCAN_RSS_CEILING_BYTES.
-      - FTF-0512's `verify_manifest`, which the scan runs first over the manifest the caller
+      - FTF-0517's `verify_manifest`, which the scan runs first over the manifest the caller
         already holds: its peak is at most VERIFY_RATIO_LIMIT x the manifest's own size.
       - The worker processes: each worker's own peak grows less than WORKER_SLACK_BYTES."""
     small, large = (measured_in_child(n, work, processes, 100, traced=True) for n in sizes)
