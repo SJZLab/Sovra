@@ -174,8 +174,16 @@ def good_answer(**over: Any) -> sd.SmokeAnswer:
     return sd.SmokeAnswer(**fields)
 
 
+def good_route(**over: Any) -> sd.SmokeAnswer:
+    fields: dict[str, Any] = {
+        "status": 200, "routed_model": f"openai/{SERVED}", "routed_api_base": API_BASE,
+    }  # fmt: skip
+    fields.update(over)
+    return sd.SmokeAnswer(**fields)
+
+
 def run_stage(store: FakeStore, **over: Any) -> tuple[sd.StagingOutcome, dict[str, list[Any]]]:
-    seen: dict[str, list[Any]] = {"resolve": [], "engine": [], "chat": [], "probe": []}
+    seen: dict[str, list[Any]] = {"resolve": [], "engine": [], "route": [], "chat": [], "probe": []}
 
     def resolve(ref: str) -> str:
         seen["resolve"].append(ref)
@@ -193,6 +201,12 @@ def run_stage(store: FakeStore, **over: Any) -> tuple[sd.StagingOutcome, dict[st
             raise OSError("reset")
         return over.get("answer", good_answer())
 
+    def route(base_url: str, model: str, key: str) -> Any:
+        seen["route"].append((base_url, model, key))
+        if over.get("route_error"):
+            raise OSError("reset")
+        return over.get("route", good_route())
+
     def probe(base_url: str, model: str, key: str) -> Any:
         seen["probe"].append((base_url, model, key))
         if over.get("probe_error"):
@@ -201,7 +215,7 @@ def run_stage(store: FakeStore, **over: Any) -> tuple[sd.StagingOutcome, dict[st
 
     outcome = sd.stage_candidate(
         store=store, resolve=resolve, engine_models=engine_models, gateway_chat=chat,
-        gateway_probe=probe, project_id=store.project, deployment_id=store.deployment_id,
+        gateway_route=route, gateway_probe=probe, project_id=store.project, deployment_id=store.deployment_id,
         binding_id=store.binding_id, nonce="n-1",
     )  # fmt: skip
     return outcome, seen
@@ -372,28 +386,6 @@ def part_a_stage() -> None:
     # the smoke's failures: never qualified
     ends: list[tuple[str, dict[str, Any], dict[str, Any], str, str]] = [
         (
-            "a connection without a management secret",
-            {"connection_row": SimpleNamespace(base_url="https://gw", management_secret_ref=None)},
-            {},
-            "blocked",
-            "secret_unavailable",
-        ),
-        (
-            "a deployment without an engine key",
-            {},
-            {"_engine_key_ref": None},
-            "blocked",
-            "secret_unavailable",
-        ),
-        (
-            "the secret backend failing",
-            {},
-            {"resolve_error": True},
-            "blocked",
-            "secret_unavailable",
-        ),
-        ("an engine that does not answer", {}, {"served": None}, "blocked", "engine_unreachable"),
-        (
             "a gateway that cannot be reached",
             {},
             {"answer": sd.SmokeAnswer(0)},
@@ -469,13 +461,6 @@ def part_a_stage() -> None:
             "smoke_wrong_model",
         ),
         (
-            "an engine that serves another model now",
-            {},
-            {"served": "acme/other"},
-            "failed",
-            "smoke_wrong_model",
-        ),
-        (
             "a failed tool round trip",
             {},
             {"report": SimpleNamespace(ok=False, code="tool_call_in_text")},
@@ -497,6 +482,146 @@ def part_a_stage() -> None:
             "smoke_tool_call_unverified",
         ),
     ]
+    # before anything is written: secrets, the engine and the gateway's route of the binding
+    early: list[tuple[str, dict[str, Any], dict[str, Any], str, str]] = [
+        (
+            "a connection without a management secret",
+            {"connection_row": SimpleNamespace(base_url="https://gw", management_secret_ref=None)},
+            {},
+            "BLOCKED",
+            "secret_unavailable",
+        ),
+        (
+            "a deployment without an engine key",
+            {},
+            {"_engine_key_ref": None},
+            "BLOCKED",
+            "secret_unavailable",
+        ),
+        (
+            "the secret backend failing",
+            {},
+            {"resolve_error": True},
+            "BLOCKED",
+            "secret_unavailable",
+        ),
+        ("an engine that does not answer", {}, {"served": None}, "BLOCKED", "engine_unreachable"),
+        (
+            "a route read that cannot be made",
+            {},
+            {"route": sd.SmokeAnswer(0)},
+            "BLOCKED",
+            "gateway_unavailable",
+        ),
+        ("a route read that raises", {}, {"route_error": True}, "BLOCKED", "gateway_unavailable"),
+        (
+            "a route read answered 500",
+            {},
+            {"route": sd.SmokeAnswer(500)},
+            "BLOCKED",
+            "gateway_unavailable",
+        ),
+        (
+            "a route read answered 599",
+            {},
+            {"route": sd.SmokeAnswer(599)},
+            "BLOCKED",
+            "gateway_unavailable",
+        ),
+        (
+            "a route read refused (401)",
+            {},
+            {"route": sd.SmokeAnswer(401)},
+            "REFUSED",
+            "gateway_route_unverified",
+        ),
+        (
+            "a route read answered 499",
+            {},
+            {"route": sd.SmokeAnswer(499)},
+            "REFUSED",
+            "gateway_route_unverified",
+        ),
+        (
+            "a route read answered 201",
+            {},
+            {"route": sd.SmokeAnswer(201)},
+            "REFUSED",
+            "gateway_route_unverified",
+        ),
+        (
+            "a binding routed to an adapter loaded beside the base (fault 10: unrecorded route accepted)",
+            {},
+            {"route": good_route(routed_model="openai/acme-adapter-1")},
+            "REFUSED",
+            "binding_not_recorded_version",
+        ),
+        (
+            "an engine whose base is not what the binding routes to",
+            {},
+            {"served": "Acme/Other"},
+            "REFUSED",
+            "binding_not_recorded_version",
+        ),
+        (
+            "a binding routed to the base without the provider prefix",
+            {},
+            {"route": good_route(routed_model=SERVED)},
+            "REFUSED",
+            "binding_not_recorded_version",
+        ),
+        (
+            "a binding routed to another address",
+            {},
+            {"route": good_route(routed_api_base="http://10.9.9.9:8000/v1")},
+            "REFUSED",
+            "binding_not_recorded_version",
+        ),
+        (
+            "a record that names no route",
+            {},
+            {"route": sd.SmokeAnswer(200)},
+            "REFUSED",
+            "binding_not_recorded_version",
+        ),
+        (
+            "a route differing only in case",
+            {},
+            {"route": good_route(routed_model=f"openai/{SERVED}".lower())},
+            "REFUSED",
+            "binding_not_recorded_version",
+        ),
+        (
+            "an address differing only in case",
+            {},
+            {"route": good_route(routed_api_base=API_BASE.lower())},
+            "REFUSED",
+            "binding_not_recorded_version",
+        ),
+    ]
+    for label, store_over, run_over, status, code in early:
+        store = FakeStore(**store_over)
+        if run_over.pop("_engine_key_ref", "keep") is None:
+            store.deployment_row.engine_key_ref = None
+        outcome, seen = run_stage(store, **run_over)
+        check(
+            f"A: {label} -> {status} {code}, nothing written, no smoke",
+            (outcome.status, outcome.code) == (status, code)
+            and not outcome.ok
+            and store.writes() == []
+            and seen["chat"] == []
+            and outcome.staging_id is None
+            and outcome.alias == ALIAS
+            and outcome.gateway_model_id == (MODEL_ID if status == "BLOCKED" else None),
+        )
+    store = FakeStore()
+    _, seen = run_stage(store)
+    check(
+        "A: the route is read for the binding's gateway model id with the management key, before the staging is written",
+        seen["route"] == [("https://gw.example", MODEL_ID, MGMT_KEY)]
+        and store.names().index("connection") < store.names().index("create"),
+    )
+
     for label, store_over, run_over, state, code in ends:
         store = FakeStore(**store_over)
         if run_over.pop("_engine_key_ref", "keep") is None:
@@ -565,6 +690,7 @@ def info(entry: Any) -> bytes:
     return json.dumps({"data": [entry]}).encode()
 
 
+ROUTE_URL = f"https://gw.example/model/info?litellm_model_id={MODEL_ID}"
 ENTRY = {
     "model_info": {"id": MODEL_ID},
     "litellm_params": {"model": f"openai/{SERVED}", "api_base": API_BASE},
@@ -690,6 +816,50 @@ def part_b_gateway_chat() -> None:
         and not sd.answered_by_deployment(good_answer(), MODEL_ID, "other", API_BASE)
         and not sd.answered_by_deployment(good_answer(), "other", SERVED, API_BASE)
         and not sd.answered_by_deployment(good_answer(), MODEL_ID, SERVED, "http://x/v1"),
+    )
+
+
+def part_b2_route() -> None:
+    http, calls = recorder((200, {}, info(ENTRY)))
+    got = sd.gateway_route(http, "https://gw.example/", MODEL_ID, "k")
+    check(
+        f"B: gateway_route reads the gateway's record of exactly that id with the key ({got})",
+        got == good_route()
+        and calls
+        == [
+            {
+                "method": "GET",
+                "url": ROUTE_URL,
+                "headers": {"Authorization": "Bearer k", "Content-Type": "application/json"},
+                "body": None,
+            }
+        ],
+    )
+    route_cases: list[tuple[str, tuple[int, dict[str, str], bytes], sd.SmokeAnswer]] = [
+        ("a refused read answers its status", (403, {}, b""), sd.SmokeAnswer(403)),
+        ("a read that could not be made answers 0", (0, {}, b""), sd.SmokeAnswer(0)),
+        ("a record that is not JSON names no route", (200, {}, b"<html>"), sd.SmokeAnswer(200)),
+        (
+            "a record of another id names no route",
+            (200, {}, info({**ENTRY, "model_info": {"id": "x"}})),
+            sd.SmokeAnswer(200),
+        ),
+        (
+            "an empty record names no route",
+            (200, {}, json.dumps({"data": []}).encode()),
+            sd.SmokeAnswer(200),
+        ),
+    ]
+    for label, answer, expected in route_cases:
+        http, _ = recorder(answer)
+        got = sd.gateway_route(http, "https://gw.example", MODEL_ID, "k")
+        check(f"B: gateway_route -- {label} ({got})", got == expected)
+    check(
+        "B: routes_to_recorded_version requires openai/<the engine's base> at the deployment's address, exactly",
+        sd.routes_to_recorded_version(good_route(), SERVED, API_BASE)
+        and not sd.routes_to_recorded_version(good_route(), "Acme/Adapter", API_BASE)
+        and not sd.routes_to_recorded_version(good_route(), SERVED, API_BASE + "/")
+        and not sd.routes_to_recorded_version(sd.SmokeAnswer(200), SERVED, API_BASE),
     )
 
 
@@ -1389,6 +1559,7 @@ def part_f_cli() -> None:
         "resolve": lambda ref: MGMT_KEY if ref == "openbao://mgmt" else ENGINE_KEY,
         "engine_models": lambda endpoint, key: SERVED,
         "gateway_chat": chat,
+        "gateway_route": lambda base, model, key: good_route(),
         "gateway_probe": lambda base, model, key: SimpleNamespace(ok=True, code="verified"),
     }
     code, answer = cli_run(
@@ -1540,7 +1711,11 @@ def part_f_cli() -> None:
     tcv.ToolCallCompatibility = Probe
     try:
         store = FakeStore()
-        defaults = {k: v for k, v in options.items() if k not in ("gateway_chat", "gateway_probe")}
+        defaults = {
+            k: v
+            for k, v in options.items()
+            if k not in ("gateway_chat", "gateway_route", "gateway_probe")
+        }
         code, answer = cli_run(
             [
                 "serving",
@@ -1562,7 +1737,11 @@ def part_f_cli() -> None:
         code == 0
         and ("smoke_policy", "POLICY") in wired
         and ("smoke", "POST", "https://gw.example/v1/chat/completions", f"Bearer {MGMT_KEY}")
-        in wired,
+        in wired
+        and wired.index(("smoke", "GET", ROUTE_URL, f"Bearer {MGMT_KEY}"))
+        < wired.index(
+            ("smoke", "POST", "https://gw.example/v1/chat/completions", f"Bearer {MGMT_KEY}")
+        ),
     )
     check(
         "F: the default tool round trip goes over the policy's gateway transport, to the gateway model id, with the management key",
@@ -1595,6 +1774,7 @@ def part_f_cli() -> None:
 def main() -> None:
     part_a_stage()
     part_b_gateway_chat()
+    part_b2_route()
     part_c_evidence()
     part_d_qualify()
     part_e_binding()

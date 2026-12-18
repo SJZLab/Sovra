@@ -589,6 +589,13 @@ def _staging_command(
             gateway_http_with_headers(policy), base_url, model, api_key, nonce
         )
 
+    def gateway_route(base_url: str, model: str, management_key: str) -> Any:
+        from workers.deploy.staging_deployment_binding import gateway_http_with_headers
+
+        return staging_deployment.gateway_route(
+            gateway_http_with_headers(policy), base_url, model, management_key
+        )
+
     def gateway_probe(base_url: str, model: str, management_key: str) -> Any:
         return ToolCallCompatibility(http=http).check_gateway(
             base_url=base_url, model=model, api_key=management_key
@@ -608,6 +615,7 @@ def _staging_command(
                 resolve=resolve,
                 engine_models=options.get("engine_models", served_model_name),
                 gateway_chat=options.get("gateway_chat", gateway_chat),
+                gateway_route=options.get("gateway_route", gateway_route),
                 gateway_probe=options.get("gateway_probe", gateway_probe),
                 project_id=project_id,
                 deployment_id=_uuid(args.deployment_id),

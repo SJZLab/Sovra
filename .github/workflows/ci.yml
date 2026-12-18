@@ -4166,7 +4166,7 @@ jobs:
           git checkout e98dc184344fe84ee4e69965ac3f4217d5b6a45d
           go build -o /usr/local/bin/bao .
           bao version
-      - name: Prove a tool call through serving and the real LiteLLM proxy -- the registration probe, a client's auto tool request, the negative acceptance live, and `serving stage` / `serving unstage` (FTF-1006-P3b, FTF-1008-P2)
+      - name: Prove a tool call through serving and the real LiteLLM proxy -- the registration probe, a client's auto tool request, and the negative acceptance live (FTF-1006-P3b)
         run: uv run python3 tests/integration/test_ftf_1006_p3b_tool_call_litellm.py
 
   dependency-scanning-integration:

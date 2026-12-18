@@ -703,6 +703,42 @@ def main() -> None:  # noqa: PLR0915 -- one proof, in order
             )
             gateway(["unstage", "--staging-id", str(answer.get("staging_id"))])
 
+            # the binding's gateway model id routed to something other than the recorded version
+            # (an adapter route loaded beside the base): refused before anything is written
+            with owner.connect() as conn:
+                endpoint = conn.execute(
+                    text(f"SELECT endpoint FROM {p2i.TABLE} WHERE id = :d"), {"d": row[0]}
+                ).scalar_one()
+
+            def route_entry(served_route: str) -> None:
+                harness.call(proxy, "POST", "/model/delete", proxy.master_key, {"id": staged_model})
+                harness.call(
+                    proxy, "POST", "/model/new", proxy.master_key,
+                    {"model_name": f"{sd.STAGING_NAMESPACE}tools-1", "model_info": {"id": staged_model},
+                     "litellm_params": {"model": f"openai/{served_route}",
+                                        "api_base": f"http://{endpoint}/v1", "api_key": minted}},
+                )  # fmt: skip
+
+            count = len(stagings())
+            route_entry("acme-adapter-1")
+            try:
+                code, answer = stage(staged_binding)
+            finally:
+                route_entry(p2b.BASE)
+            check(
+                f"stage: a binding whose gateway model id routes to an adapter beside the base is REFUSED binding_not_recorded_version, nothing written ({code}, {answer})",
+                code == 3
+                and answer.get("status") == "REFUSED"
+                and answer.get("code") == "binding_not_recorded_version"
+                and len(stagings()) == count,
+            )
+            code, answer = stage(staged_binding)
+            check(
+                f"stage: the entry routed back to the recorded version qualifies again ({code}, {answer})",
+                code == 0 and answer.get("status") == "QUALIFIED",
+            )
+            gateway(["unstage", "--staging-id", str(answer.get("staging_id"))])
+
             # the licence revoked between the smoke and the commit: the commit re-reads it
             def probe_then_revoke(base_url: str, model: str, key: str) -> Any:
                 report = ToolCallCompatibility(http=real_http).check_gateway(

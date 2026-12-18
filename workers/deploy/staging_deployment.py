@@ -6,25 +6,30 @@ A staging is never a production adoption: it writes only its own `deployment_sta
 staging namespace (`sovra-staging/`). Approval, canary and production belong to FTF-1101/1103/1104.
 
 Order of `stage_candidate`, each refusal typed:
-1. the deployment is `ready` (else `deployment_not_ready`); nothing is written before step 4;
+1. the deployment is `ready` (else `deployment_not_ready`); nothing is written before step 5;
 2. the serving gate is re-run for the deployment's recorded model version (`approve_for_serving`,
    or `approve_adapter_for_serving` when that version is an adapter): the licence read now, the
    version validated and its role still active. A refusal is the gate's own code;
 3. the binding is the deployment's, `registered`, and its alias is in the staging namespace (any
    other alias: `alias_not_staging_namespace`);
-4. a `created` staging is written with the deployment's and binding's identity and moved to
-   `staging`;
-5. the smoke: the engine's served model is read from the engine with the deployment's own key;
-   ONE bounded, uncached chat call goes through the gateway to the binding's gateway model id
-   (never the alias, which the gateway may balance across models). The gateway rewrites an
-   answer's `model` to the name it was asked for, so the answer names the served model through
-   the gateway's own records: its response headers say the binding's gateway entry answered, from
-   the deployment's serving address, with no fallback, and its record of that entry routes to
-   `openai/<the engine's served model>` at that address. When the version serves tool calls,
-   `check_gateway`'s tool-call round trip must pass on the same gateway model id. A gateway that
-   cannot be reached or answers 5xx leaves the staging `blocked` (`gateway_unavailable`, Law 17);
-   a refused call (`smoke_refused`), an answer from another entry, backend or model
-   (`smoke_wrong_model`) or a failed tool round trip leaves it `failed`;
+4. the binding resolves to the recorded version: the engine's ONE base model is read from the
+   engine with the deployment's own key, and the gateway's record of the binding's gateway model
+   id must route to `openai/<that model>` at the deployment's serving address. Anything else (an
+   adapter route loaded beside the base, another model or address) is REFUSED
+   `binding_not_recorded_version`; a record the gateway refuses to give is REFUSED
+   `gateway_route_unverified`. A secret, engine or gateway that cannot be read here is BLOCKED
+   (`secret_unavailable`, `engine_unreachable`, `gateway_unavailable`, Law 17), nothing written;
+5. a `created` staging is written with the deployment's and binding's identity and moved to
+   `staging`; then the smoke: ONE bounded, uncached chat call goes through the gateway to the
+   binding's gateway model id (never the alias, which the gateway may balance across models).
+   The gateway rewrites an answer's `model` to the name it was asked for, so the answer names
+   the served model through the gateway's own records: its response headers say the binding's
+   gateway entry answered, from the deployment's serving address, with no fallback, and its
+   record of that entry (read again) still routes to the recorded version. When the version
+   serves tool calls, `check_gateway`'s tool-call round trip must pass on the same gateway model
+   id. A gateway that cannot be reached or answers 5xx leaves the staging `blocked`
+   (`gateway_unavailable`, Law 17); a refused call (`smoke_refused`), an answer from another
+   entry, backend or model (`smoke_wrong_model`) or a failed tool round trip leaves it `failed`;
 6. the evidence's SHA-256 binds (deployment, serving config SHA-256, gateway model id, alias, the
    run's nonce, the answering model, the tool verdict);
 7. `qualified` is committed in ONE transaction that locks the staging (FOR UPDATE), the
@@ -54,6 +59,8 @@ __all__ = [
     "answered_by_deployment",
     "evidence_sha256",
     "gateway_chat",
+    "gateway_route",
+    "routes_to_recorded_version",
     "stage_candidate",
     "unstage",
 ]
@@ -204,30 +211,60 @@ def gateway_chat(
         _one(named.get("x-litellm-model-api-base")),
         _one(named.get("x-litellm-attempted-fallbacks")),
     )
+    route = gateway_route(http, root, model, api_key)
+    if route.status != 200:
+        return SmokeAnswer(route.status)
+    return SmokeAnswer(
+        200,
+        answered.answered_id,
+        answered.answered_api_base,
+        answered.fallbacks,
+        route.routed_model,
+        route.routed_api_base,
+    )
+
+
+def gateway_route(
+    http: Callable[..., tuple[int, Mapping[str, str], bytes]],
+    base_url: str,
+    model: str,
+    api_key: str,
+) -> SmokeAnswer:
+    """The gateway's record of the gateway model id `model`: the model and api base it routes to
+    (`routed_model`, `routed_api_base`; None when the record does not name them for exactly
+    this id). Status 0 when the call could not be made."""
+    root = base_url.removesuffix("/")
     status, _, raw = http(
-        "GET", f"{root}/model/info?{urlencode({'litellm_model_id': model})}", headers=headers
+        "GET",
+        f"{root}/model/info?{urlencode({'litellm_model_id': model})}",
+        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
     )
     if status != 200:
         return SmokeAnswer(status)
     try:
         listing = json.loads(raw)
     except (json.JSONDecodeError, UnicodeDecodeError):
-        return answered
+        return SmokeAnswer(200)
     data = listing.get("data") if isinstance(listing, dict) else None
     entry = data[0] if isinstance(data, list) and len(data) == 1 else None
     params = entry.get("litellm_params") if isinstance(entry, dict) else None
     info = entry.get("model_info") if isinstance(entry, dict) else None
     if not isinstance(params, dict) or not isinstance(info, dict) or info.get("id") != model:
-        return answered
+        return SmokeAnswer(200)
     routed_model, routed_base = params.get("model"), params.get("api_base")
     return SmokeAnswer(
         200,
-        answered.answered_id,
-        answered.answered_api_base,
-        answered.fallbacks,
-        routed_model if type(routed_model) is str else None,
-        routed_base if type(routed_base) is str else None,
+        routed_model=routed_model if type(routed_model) is str else None,
+        routed_api_base=routed_base if type(routed_base) is str else None,
     )
+
+
+def routes_to_recorded_version(route: SmokeAnswer, served: str, api_base: str) -> bool:
+    """The gateway routes the binding's model id to the deployment's recorded version: the
+    engine's ONE base model (`served`, what `serving start` launched from the recorded version's
+    weights; an adapter loaded beside it is listed with a parent and is never `served`) at the
+    deployment's own serving address."""
+    return route.routed_model == f"openai/{served}" and route.routed_api_base == api_base
 
 
 def answered_by_deployment(answer: SmokeAnswer, model_id: str, served: str, api_base: str) -> bool:
@@ -248,6 +285,7 @@ def stage_candidate(
     resolve: Callable[[str], str],
     engine_models: Callable[[str, str], str | None],
     gateway_chat: Callable[[str, str, str, str], SmokeAnswer],
+    gateway_route: Callable[[str, str, str], SmokeAnswer],
     gateway_probe: Callable[[str, str, str], Any],
     project_id: uuid.UUID,
     deployment_id: uuid.UUID,
@@ -256,7 +294,8 @@ def stage_candidate(
 ) -> StagingOutcome:
     """`gateway_chat(base_url, gateway_model_id, management_key, nonce)` is `gateway_chat` above
     bound to the connection's policy; `gateway_probe(base_url, model, management_key)` is
-    `check_gateway`; `engine_models(endpoint, engine_key)` is the engine's served model."""
+    `check_gateway`; `gateway_route(base_url, gateway_model_id, management_key)` is
+    `gateway_route` above; `engine_models(endpoint, engine_key)` is the engine's served model."""
     from app.serving.serving_deployment_store import ServingDeploymentError
 
     deployment = store.deployment(project_id, deployment_id)
@@ -277,6 +316,39 @@ def stage_candidate(
     alias, model_id = str(binding.alias), str(binding.gateway_model_id)
     if not alias.startswith(STAGING_NAMESPACE):
         return StagingOutcome("REFUSED", "alias_not_staging_namespace", alias=alias)
+    connection = store.connection(binding.connection_id)
+
+    def blocked(code: str) -> StagingOutcome:
+        return StagingOutcome("BLOCKED", code, alias=alias, gateway_model_id=model_id)
+
+    if not connection.management_secret_ref or not deployment.engine_key_ref:
+        return blocked("secret_unavailable")
+    try:
+        management_key = resolve(connection.management_secret_ref)
+        engine_key = resolve(deployment.engine_key_ref)
+    except Exception:  # noqa: BLE001 -- a secret backend failure is typed, never shown
+        return blocked("secret_unavailable")
+    served = engine_models(deployment.endpoint, engine_key)
+    del engine_key
+    if served is None:
+        del management_key
+        return blocked("engine_unreachable")
+    # before anything is written: the binding's gateway model id must route to the deployment's
+    # recorded version (never an adapter loaded beside it, nor any other model or address)
+    api_base = f"http://{deployment.endpoint}/v1"
+    try:
+        route = gateway_route(connection.base_url, model_id, management_key)
+    except Exception:  # noqa: BLE001 -- a call that cannot be made is an unreachable gateway
+        route = SmokeAnswer(0)
+    if route.status == 0 or route.status >= 500:
+        del management_key
+        return blocked("gateway_unavailable")
+    if route.status != 200:
+        del management_key
+        return StagingOutcome("REFUSED", "gateway_route_unverified", alias=alias)
+    if not routes_to_recorded_version(route, served, api_base):
+        del management_key
+        return StagingOutcome("REFUSED", "binding_not_recorded_version", alias=alias)
     tool_calls = store.tool_calls(project_id, version_id)
     staging = store.create(deployment_id, binding_id)
     store.transition(staging, observed="created", state="staging")
@@ -285,18 +357,6 @@ def stage_candidate(
         store.transition(staging, observed="staging", state=state, failure_code=code)
         return StagingOutcome(state.upper(), code, str(staging), alias, model_id, cause=cause)
 
-    connection = store.connection(binding.connection_id)
-    if not connection.management_secret_ref or not deployment.engine_key_ref:
-        return ended("blocked", "secret_unavailable")
-    try:
-        management_key = resolve(connection.management_secret_ref)
-        engine_key = resolve(deployment.engine_key_ref)
-    except Exception:  # noqa: BLE001 -- a secret backend failure is typed, never shown
-        return ended("blocked", "secret_unavailable")
-    served = engine_models(deployment.endpoint, engine_key)
-    del engine_key
-    if served is None:
-        return ended("blocked", "engine_unreachable")
     try:
         answer = gateway_chat(connection.base_url, model_id, management_key, nonce)
     except Exception:  # noqa: BLE001 -- a call that cannot be made is an unreachable gateway
@@ -307,7 +367,6 @@ def stage_candidate(
     if answer.status != 200:
         del management_key
         return ended("failed", "smoke_refused")
-    api_base = f"http://{deployment.endpoint}/v1"
     if not answered_by_deployment(answer, model_id, served, api_base):
         del management_key
         return ended("failed", "smoke_wrong_model")
