@@ -663,11 +663,33 @@ afterAll(async () => {
   await browser?.close();
 });
 
+// FTF-H011-P4-F2: a state that fails to open leaves a Playwright trace (actions, console, network)
+// under reports/h011-traces/, so the next renderer hang shows what the page was doing. The gate job
+// uploads no artifact yet (its upload step is held for GOV-F17's ci.yml space); locally it is there.
+const TRACES = resolve(__dirname, "../../../reports/h011-traces");
+
 async function openState(state: UiState, locale: Locale, scheme: Scheme): Promise<Page> {
   const page = await browser.newPage({
     colorScheme: scheme,
     viewport: { width: 1280, height: 900 },
   });
+  await page.context().tracing.start({ screenshots: false, snapshots: false });
+  try {
+    const opened = await openStateOn(page, state, locale);
+    await page.context().tracing.stop();
+    return opened;
+  } catch (error) {
+    const name = `${state.id}-${locale}-${scheme}`.replace(/[^a-z0-9-]+/gi, "_");
+    await page
+      .context()
+      .tracing.stop({ path: resolve(TRACES, `${name}.zip`) })
+      .catch(() => undefined);
+    await page.close().catch(() => undefined);
+    throw error;
+  }
+}
+
+async function openStateOn(page: Page, state: UiState, locale: Locale): Promise<Page> {
   const pageErrors: string[] = [];
   page.on("pageerror", (error) => pageErrors.push(String(error)));
   const dir = locale === "ar" ? "rtl" : "ltr";
@@ -692,26 +714,64 @@ async function openState(state: UiState, locale: Locale, scheme: Scheme): Promis
     },
     { routes: state.routes, props: { ...PROPS, locale } },
   );
-  for (const step of state.steps ?? []) {
-    if ("wait" in step) await page.waitForTimeout(step.wait);
-    else if ("check" in step) {
-      for (const box of await page.getByRole("checkbox", { name: step.check }).all())
-        await box.check();
-    } else if ("radio" in step) await page.getByRole("radio", { name: step.radio }).check();
-    else if ("button" in step) await page.getByRole("button", { name: step.button }).click();
-    else if ("select" in step) await page.getByLabel(step.select[0]).selectOption(step.select[1]);
-    else if ("type" in step) await page.getByLabel(step.type[0]).fill(step.type[1]);
-    else await page.getByTestId(step.tid).click();
+  for (const [index, step] of (state.steps ?? []).entries()) {
+    await asStep(page, index + 1, step, async () => {
+      if ("wait" in step) await page.waitForTimeout(step.wait);
+      else if ("check" in step) {
+        for (const box of await page.getByRole("checkbox", { name: step.check }).all())
+          await box.check();
+      } else if ("radio" in step) await page.getByRole("radio", { name: step.radio }).check();
+      else if ("button" in step) await page.getByRole("button", { name: step.button }).click();
+      else if ("select" in step) await page.getByLabel(step.select[0]).selectOption(step.select[1]);
+      else if ("type" in step) await page.getByLabel(step.type[0]).fill(step.type[1]);
+      else await page.getByTestId(step.tid).click();
+    });
     await page.waitForTimeout(20);
   }
   try {
     await page.waitForSelector(state.ready, { state: "visible", timeout: 10_000 });
   } catch (error) {
+    if (!(await rendererAlive(page)))
+      throw new Error(`renderer unresponsive at the ready check (${state.ready})`);
     throw new Error(
       `state "${state.id}" never became ready: ${pageErrors.join(" | ") || String(error).slice(0, 200)}`,
     );
   }
   return page;
+}
+
+// FTF-H011-P4-F2: on 2026-12-18 one page's `fill` waited 30 s with Playwright's actionability check
+// started and never answered (no "not enabled / not editable" retries): that page's renderer main
+// thread had stopped responding, while its concurrent siblings finished in ~4 s. Cause unknown, not
+// reproduced locally under load. A step that fails now asks the page whether it still runs script at
+// all, so a hung renderer fails as itself instead of as the action that happened to be waiting.
+// Only a FAILED step is probed: a slow but live page passes exactly as before (no new timeout, no
+// retry).
+const LIVENESS_MS = 5_000;
+
+async function rendererAlive(page: Page): Promise<boolean> {
+  const answer = page.evaluate(() => true).catch(() => false);
+  const timeout = new Promise<boolean>((done) => setTimeout(() => done(false), LIVENESS_MS));
+  return (await Promise.race([answer, timeout])) === true;
+}
+
+function describeStep(step: Step): string {
+  return JSON.stringify(step, (_key, value) => (value instanceof RegExp ? String(value) : value));
+}
+
+async function asStep(
+  page: Page,
+  index: number,
+  step: Step,
+  action: () => Promise<void>,
+): Promise<void> {
+  try {
+    await action();
+  } catch (error) {
+    if (!(await rendererAlive(page)))
+      throw new Error(`renderer unresponsive at step ${index} (${describeStep(step)})`);
+    throw error;
+  }
 }
 
 async function axeProblems(page: Page): Promise<string[]> {
