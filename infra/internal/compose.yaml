@@ -266,6 +266,20 @@ services:
       - ./temporal/tls.sh:/etc/sovra/tls.sh:ro
       - temporal_tls_server:/tls/server
       - temporal_tls_factory:/tls/factory
+      - temporal_tls_workflow:/tls/workflow
+      - temporal_tls_admin:/tls/admin
+    tmpfs: [/tmp]
+    network_mode: none
+    restart: "no"
+
+  # FTF-0801-P1 (FTF-H027 C10, ruling b): the payload-codec keyring, file-held in this placement.
+  temporal-codec-key:
+    image: python@sha256:d1053354624536b044162aaab1e418bd000ea35184fb1ae098ab3166b1072e72 # 3.11-slim
+    user: "0:0"
+    entrypoint: ["/bin/sh", "/etc/sovra/codec-key.sh"]
+    volumes:
+      - ./temporal/codec-key.sh:/etc/sovra/codec-key.sh:ro
+      - temporal_codec_key:/key
     tmpfs: [/tmp]
     network_mode: none
     restart: "no"
@@ -297,6 +311,20 @@ services:
       interval: 10s
       timeout: 10s
       retries: 30
+
+  # FTF-0801-P1: the Factory's namespace, once, with the bootstrap's own client certificate.
+  temporal-namespace:
+    image: *temporal-admin-image
+    entrypoint: ["/bin/sh", "/etc/sovra/namespace.sh"]
+    # the uid temporal-tls gives the admin certificate's files (0600), set here, not assumed
+    user: "1000:1000"
+    volumes:
+      - ./temporal/namespace.sh:/etc/sovra/namespace.sh:ro
+      - temporal_tls_admin:/etc/sovra/temporal-admin:ro
+    depends_on:
+      temporal: {condition: service_healthy}
+    networks: [control]
+    restart: "no"
 
   # -- The Factory's own processes (FTF-R008-P1b) ------------------------------------------------
   # One image (infra/internal/factory) runs the migration job, the API and the workers; the web UI
@@ -395,6 +423,13 @@ services:
       factory-migrate: {condition: service_completed_successfully}
       factory-buckets: {condition: service_completed_successfully}
       upload-bucket: {condition: service_completed_successfully}
+      # FTF-0801-P1: the API's workflows run in the `sovra` namespace (and `up --wait` counts a
+      # one-shot as done only when a service waits for its successful completion).
+      temporal-namespace: {condition: service_completed_successfully}
+      # FTF-0801-P1: the codec keyring exists before any Temporal caller can run (and `up --wait`
+      # needs a dependent to count the one-shot done). The API does not mount it until it is a
+      # Temporal caller (FTF-0801-P2).
+      temporal-codec-key: {condition: service_completed_successfully}
     ports: ["${SOVRA_FRONT_DOOR_ADDRESS:-127.0.0.1}:8080:8080"]
     networks: [edge, data, control, upload]
     dns: ["127.0.0.1"]
@@ -425,6 +460,32 @@ services:
       interval: 5s
       timeout: 5s
       retries: 30
+
+  # FTF-0801-P1: the Temporal workflow worker's own client identity (CN sovra-workflow, issued by
+  # temporal-tls; no other service mounts it). In P1 it is a one-shot (`docker compose run --rm
+  # workflow-worker check-temporal`) that proves the mTLS connection and the namespace; the
+  # long-running worker is FTF-0801-P2. Its Temporal connection is admitted on the boundary's
+  # `history` surface before any socket.
+  workflow-worker:
+    build: *factory-build
+    profiles: [jobs]
+    user: "10001:10001"
+    environment:
+      SOVRA_FACTORY_ROLE: workflow
+      SOVRA_TEMPORAL_ADDRESS: temporal:7233
+      SOVRA_TEMPORAL_NAMESPACE: sovra
+      SOVRA_TEMPORAL_TLS_CERT_FILE: /etc/sovra/temporal-client/client.pem
+      SOVRA_TEMPORAL_TLS_KEY_FILE: /etc/sovra/temporal-client/client.key
+      SOVRA_TEMPORAL_TLS_CA_FILE: /etc/sovra/temporal-client/ca.pem
+      SOVRA_TEMPORAL_CODEC_KEY_FILE: /etc/sovra/temporal-codec/keyring.json
+      SOVRA_PRIVATE_BOUNDARY: /etc/sovra/boundary.json
+    volumes:
+      - {type: bind, source: "${SOVRA_BOUNDARY_MANIFEST:-./boundary.json}", target: /etc/sovra/boundary.json, read_only: true}
+      - temporal_tls_workflow:/etc/sovra/temporal-client:ro
+      - temporal_codec_key:/etc/sovra/temporal-codec:ro
+    networks: [control]
+    dns: ["127.0.0.1"]
+    restart: "no"
 
   # The workers are command-line jobs their supervisor starts (`docker compose run --rm
   # training-worker <command>`), so `up` does not start them (profile `jobs`).
@@ -570,6 +631,9 @@ volumes:
   opensearch_data:
   temporal_tls_server:
   temporal_tls_factory:
+  temporal_tls_workflow:
+  temporal_tls_admin:
+  temporal_codec_key:
   vllm_models:
 
 secrets:

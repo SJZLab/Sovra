@@ -107,6 +107,8 @@ SOURCE_DIRS = (
     "workers/deploy",
     "workers/evaluation",
     "workers/training",
+    # FTF-0801-P1: the Temporal client, its content-free converter and its command line.
+    "workers/workflow",
 )
 SOURCE_FILES = ("packages/__init__.py", "workers/__init__.py")
 SCAN_ROOTS = ("apps/api/app", "packages", "workers")
@@ -226,8 +228,8 @@ ANALYSED_RAW = frozenset(
 
 # FTF-1804-F2 -- the scan fails closed on network-capable libraries. A name used from one of
 # these libraries in the scanned code must be a transport above, or excluded below with the
-# reason it opens nothing; any other name is RED (M15). temporalio is not listed: its own rule
-# (temporal_clients) already fails on any import. subprocess is not listed: the network client
+# reason it opens nothing; any other name is RED (M15). temporalio is not listed here: it is a
+# RUNTIME_LIBRARIES entry, and its own rule (temporal_clients, exact equality) fails on any import. subprocess is not listed: the network client
 # binary it can run (kubectl) has its own rule (cluster_clients).
 NETWORK_LIBRARIES = (
     "socket",
@@ -364,6 +366,9 @@ LOCAL_MODULES: Mapping[str, str] = {
     "xml": "parses XML text (xml.etree, xml.parsers); `xml.sax` and `xml.dom` (whose "
     "DOMBuilder, reachable from minidom, opens a system ID by URL) are network libraries",
     "yaml": "parses YAML text; opens nothing",
+    # FTF-0801-P1 (FTF-H027 C10): the payload codec's primitives.
+    "cryptography": "AES-256-GCM in memory (the Temporal payload codec); opens nothing",
+    "google.protobuf": "protobuf message parsing in memory; opens nothing",
     "jinja2": "renders templates; opens nothing",
     "itsdangerous": "signs and verifies tokens; opens nothing",
     "authlib.jose": "JOSE / JWT cryptography; the OIDC calls go through urlopen_in_boundary",
@@ -397,6 +402,9 @@ RUNTIME_LIBRARIES: Mapping[str, str] = {
     "inspect_ai": "the evaluation runtime; its own calls are governed by the Inspect runtime "
     "guard (C-EVAL-01)",
     "uvicorn": "the inbound ASGI server; this map documents outbound paths",
+    # FTF-0801-P1: every module importing it is listed under temporal_clients (its own rule); the
+    # one connection it opens is workers.workflow.client's, admitted on `history` (F38).
+    "temporalio": "the Temporal SDK; covered by temporal_clients and the history flow F38",
 }
 # Libraries judged by a closed list instead of name by name: only these names open a
 # connection, so everything else they export is not a network use.

@@ -11,6 +11,7 @@ members = [
   "workers/evaluation",
   "workers/data",
   "workers/deploy",
+  "workers/workflow",
 ]
 # FTF-1003: the pinned vLLM engine is its own uv project and lock (see its pyproject.toml).
 exclude = ["workers/deploy/vllm_engine"]

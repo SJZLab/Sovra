@@ -821,6 +821,11 @@ INTERNAL_SERVICES = frozenset(
         "temporal-tls",
         "temporal-schema",
         "temporal",
+        # FTF-0801-P1: the namespace bootstrap one-shot and the workflow worker.
+        "temporal-namespace",
+        "workflow-worker",
+        # FTF-0801-P1 (FTF-H027 C10, ruling b): the compact payload-codec keyring one-shot.
+        "temporal-codec-key",
         "factory-migrate",
         "factory-buckets",
         "upload-bucket",
@@ -833,7 +838,14 @@ INTERNAL_SERVICES = frozenset(
     }
 )
 INTERNAL_PRODUCTS = frozenset(
-    {"evaluation-worker", "factory-api", "factory-web", "orphan-sweeper", "training-worker"}
+    {
+        "evaluation-worker",
+        "factory-api",
+        "factory-web",
+        "orphan-sweeper",
+        "training-worker",
+        "workflow-worker",
+    }
 )
 # FTF-H027-P3b: the committed boundary manifest, read-only, in every Factory product service
 # that makes outbound calls; an operator points SOVRA_BOUNDARY_MANIFEST at their own copy.
@@ -851,12 +863,26 @@ BOUNDARY_MOUNT_RESOLVED: Mount = (
 )
 # FTF-R008-P2c-U: the upload store's CA certificate (never a key), for its clients.
 UPLOAD_CA_MOUNT: Mount = ("volume", "seaweedfs_upload_ca", "/etc/sovra/upload-ca", True)
+# FTF-0801-P1 (ruling, option A): the workflow worker's own Temporal client certificate and key.
+WORKFLOW_TLS_MOUNT: Mount = (
+    "volume",
+    "temporal_tls_workflow",
+    "/etc/sovra/temporal-client",
+    True,
+)
+# FTF-0801-P1 (ruling b): the compact payload-codec keyring, read-only, Temporal callers only.
+CODEC_KEY_MOUNT: Mount = ("volume", "temporal_codec_key", "/etc/sovra/temporal-codec", True)
 INTERNAL_MOUNTS_RAW: dict[tuple[str, str], tuple[Mount, ...]] = {
     (INTERNAL_COMPOSE, "factory-api"): (BOUNDARY_MOUNT_RAW, UPLOAD_CA_MOUNT),
     (INTERNAL_COMPOSE, "upload-bucket"): (UPLOAD_CA_MOUNT,),
     (INTERNAL_COMPOSE, "training-worker"): (BOUNDARY_MOUNT_RAW,),
     (INTERNAL_COMPOSE, "orphan-sweeper"): (BOUNDARY_MOUNT_RAW,),
     (INTERNAL_COMPOSE, "evaluation-worker"): (BOUNDARY_MOUNT_RAW,),
+    (INTERNAL_COMPOSE, "workflow-worker"): (
+        BOUNDARY_MOUNT_RAW,
+        WORKFLOW_TLS_MOUNT,
+        CODEC_KEY_MOUNT,
+    ),
     (INTERNAL_COMPOSE, "postgres"): (
         ("bind", "./postgres/pg_hba.conf", "/etc/sovra/pg_hba.conf", True),
         (
@@ -914,6 +940,8 @@ INTERNAL_MOUNTS_RAW: dict[tuple[str, str], tuple[Mount, ...]] = {
         ("bind", "./temporal/tls.sh", "/etc/sovra/tls.sh", True),
         ("volume", "temporal_tls_server", "/tls/server", False),
         ("volume", "temporal_tls_factory", "/tls/factory", False),
+        ("volume", "temporal_tls_workflow", "/tls/workflow", False),
+        ("volume", "temporal_tls_admin", "/tls/admin", False),
     ),
     (INTERNAL_COMPOSE, "temporal-schema"): (
         ("bind", "./temporal/schema.sh", "/etc/sovra/schema.sh", True),
@@ -921,6 +949,14 @@ INTERNAL_MOUNTS_RAW: dict[tuple[str, str], tuple[Mount, ...]] = {
     (INTERNAL_COMPOSE, "temporal"): (
         ("bind", "./temporal/start.sh", "/etc/sovra/start.sh", True),
         ("volume", "temporal_tls_server", "/etc/sovra/temporal-tls", True),
+    ),
+    (INTERNAL_COMPOSE, "temporal-namespace"): (
+        ("bind", "./temporal/namespace.sh", "/etc/sovra/namespace.sh", True),
+        ("volume", "temporal_tls_admin", "/etc/sovra/temporal-admin", True),
+    ),
+    (INTERNAL_COMPOSE, "temporal-codec-key"): (
+        ("bind", "./temporal/codec-key.sh", "/etc/sovra/codec-key.sh", True),
+        ("volume", "temporal_codec_key", "/key", False),
     ),
     (INTERNAL_COMPOSE, "vllm"): (
         ("bind", "./vllm/start.sh", "/etc/sovra/start.sh", True),
@@ -933,6 +969,11 @@ INTERNAL_MOUNTS_RESOLVED: dict[tuple[str, str], tuple[Mount, ...]] = {
     (INTERNAL_COMPOSE, "training-worker"): (BOUNDARY_MOUNT_RESOLVED,),
     (INTERNAL_COMPOSE, "orphan-sweeper"): (BOUNDARY_MOUNT_RESOLVED,),
     (INTERNAL_COMPOSE, "evaluation-worker"): (BOUNDARY_MOUNT_RESOLVED,),
+    (INTERNAL_COMPOSE, "workflow-worker"): (
+        BOUNDARY_MOUNT_RESOLVED,
+        WORKFLOW_TLS_MOUNT,
+        CODEC_KEY_MOUNT,
+    ),
     (INTERNAL_COMPOSE, "postgres"): (
         ("bind", "infra/internal/postgres/pg_hba.conf", "/etc/sovra/pg_hba.conf", True),
         (
@@ -997,6 +1038,8 @@ INTERNAL_MOUNTS_RESOLVED: dict[tuple[str, str], tuple[Mount, ...]] = {
         ("bind", "infra/internal/temporal/tls.sh", "/etc/sovra/tls.sh", True),
         ("volume", "temporal_tls_server", "/tls/server", False),
         ("volume", "temporal_tls_factory", "/tls/factory", False),
+        ("volume", "temporal_tls_workflow", "/tls/workflow", False),
+        ("volume", "temporal_tls_admin", "/tls/admin", False),
     ),
     (INTERNAL_COMPOSE, "temporal-schema"): (
         ("bind", "infra/internal/temporal/schema.sh", "/etc/sovra/schema.sh", True),
@@ -1004,6 +1047,14 @@ INTERNAL_MOUNTS_RESOLVED: dict[tuple[str, str], tuple[Mount, ...]] = {
     (INTERNAL_COMPOSE, "temporal"): (
         ("bind", "infra/internal/temporal/start.sh", "/etc/sovra/start.sh", True),
         ("volume", "temporal_tls_server", "/etc/sovra/temporal-tls", True),
+    ),
+    (INTERNAL_COMPOSE, "temporal-namespace"): (
+        ("bind", "infra/internal/temporal/namespace.sh", "/etc/sovra/namespace.sh", True),
+        ("volume", "temporal_tls_admin", "/etc/sovra/temporal-admin", True),
+    ),
+    (INTERNAL_COMPOSE, "temporal-codec-key"): (
+        ("bind", "infra/internal/temporal/codec-key.sh", "/etc/sovra/codec-key.sh", True),
+        ("volume", "temporal_codec_key", "/key", False),
     ),
     (INTERNAL_COMPOSE, "vllm"): (
         ("bind", "infra/internal/vllm/start.sh", "/etc/sovra/start.sh", True),
@@ -1106,6 +1157,12 @@ INTERNAL_KEYS: dict[tuple[str, str], frozenset[str]] = {
     (INTERNAL_COMPOSE, "temporal"): frozenset(
         {"depends_on", "entrypoint", "healthcheck", "image", "networks", "secrets", "volumes"}
     ),
+    (INTERNAL_COMPOSE, "temporal-namespace"): frozenset(
+        {"depends_on", "entrypoint", "image", "networks", "restart", "user", "volumes"}
+    ),
+    (INTERNAL_COMPOSE, "temporal-codec-key"): frozenset(
+        {"entrypoint", "image", "network_mode", "restart", "tmpfs", "user", "volumes"}
+    ),
     (INTERNAL_COMPOSE, "factory-migrate"): frozenset(
         {"build", "depends_on", "dns", "environment", "networks", "restart", "secrets"}
     ),
@@ -1174,6 +1231,10 @@ INTERNAL_PRODUCT_KEYS: dict[tuple[str, str], frozenset[str]] = {
             "volumes",
         }
     ),
+    # FTF-0801-P1: no Docker secret -- its one credential is its own Temporal client certificate.
+    (INTERNAL_COMPOSE, "workflow-worker"): frozenset(
+        {"build", "dns", "environment", "networks", "profiles", "restart", "user", "volumes"}
+    ),
     # FTF-0809-P3 (Control-plane ruling 2026-12-02): plain keys only -- no profile, no device, no
     # pid; `tmpfs` holds only the liveness file, at exactly ORPHAN_SWEEPER_TMPFS.
     (INTERNAL_COMPOSE, "orphan-sweeper"): frozenset(
@@ -1207,6 +1268,7 @@ INTERNAL_DNS_SERVICES = frozenset(
         "orphan-sweeper",
         "upload-bucket",
         "seaweedfs-upload",
+        "workflow-worker",
     }
 )
 ORPHAN_SWEEPER_TMPFS = ["/run/sovra-sweeper:size=64k,mode=0700,uid=10001,gid=10001"]
@@ -1224,6 +1286,7 @@ INTERNAL_SERVICE_NETWORKS: dict[tuple[str, str], frozenset[str]] = {
     (INTERNAL_COMPOSE, "argilla-worker"): frozenset({"data", "review"}),
     (INTERNAL_COMPOSE, "temporal-schema"): frozenset({"data"}),
     (INTERNAL_COMPOSE, "temporal"): frozenset({"control", "data"}),
+    (INTERNAL_COMPOSE, "temporal-namespace"): frozenset({"control"}),
     (INTERNAL_COMPOSE, "factory-migrate"): frozenset({"data"}),
     (INTERNAL_COMPOSE, "factory-buckets"): frozenset({"data"}),
     (INTERNAL_COMPOSE, "upload-bucket"): frozenset({"upload"}),
@@ -1232,6 +1295,7 @@ INTERNAL_SERVICE_NETWORKS: dict[tuple[str, str], frozenset[str]] = {
     (INTERNAL_COMPOSE, "training-worker"): frozenset({"control", "data"}),
     (INTERNAL_COMPOSE, "evaluation-worker"): frozenset({"control", "data"}),
     (INTERNAL_COMPOSE, "orphan-sweeper"): frozenset({"data"}),
+    (INTERNAL_COMPOSE, "workflow-worker"): frozenset({"control"}),
     (INTERNAL_COMPOSE, "vllm"): frozenset({"control"}),
 }
 FRONT_DOOR_NETWORKS = {
@@ -1245,6 +1309,7 @@ NETWORK_MODE_NONE = frozenset(
         (INTERNAL_COMPOSE, "seaweedfs-tls"),
         (INTERNAL_COMPOSE, "opensearch-tls-volume"),
         (INTERNAL_COMPOSE, "temporal-tls"),
+        (INTERNAL_COMPOSE, "temporal-codec-key"),
     }
 )
 # FTF-R008-P1-F1 (P1a-2): every infrastructure service of the internal placement -> its exact Docker
@@ -1375,6 +1440,7 @@ PRODUCT_SECRETS: dict[tuple[str, str], frozenset[str]] = {
         }
     ),
     (INTERNAL_COMPOSE, "orphan-sweeper"): frozenset({"sovra_db_sovra_app"}),
+    (INTERNAL_COMPOSE, "workflow-worker"): frozenset(),
 }
 # product service -> every interpolated value it may hold: field path -> exact literal
 PRODUCT_INTERPOLATIONS: dict[tuple[str, str], dict[str, str]] = {
@@ -1414,6 +1480,9 @@ PRODUCT_INTERPOLATIONS: dict[tuple[str, str], dict[str, str]] = {
         "volumes.0.source": "${SOVRA_BOUNDARY_MANIFEST:-./boundary.json}",
         "environment.SOVRA_SWEEP_ORGANIZATIONS": "${SOVRA_SWEEP_ORGANIZATIONS:-}",
         "environment.SOVRA_SWEEP_EVERY_SECONDS": "${SOVRA_SWEEP_EVERY_SECONDS:-60}",
+    },
+    (INTERNAL_COMPOSE, "workflow-worker"): {
+        "volumes.0.source": "${SOVRA_BOUNDARY_MANIFEST:-./boundary.json}",
     },
 }
 FRONT_DOOR_PORTS_RAW: dict[tuple[str, str], list[object]] = {
@@ -1461,6 +1530,7 @@ FRONT_DOOR_PORTS_RESOLVED: dict[tuple[str, str], list[object]] = {
 SERVICE_PROFILES: dict[tuple[str, str], list[str]] = {
     (INTERNAL_COMPOSE, "training-worker"): ["jobs"],
     (INTERNAL_COMPOSE, "evaluation-worker"): ["jobs"],
+    (INTERNAL_COMPOSE, "workflow-worker"): ["jobs"],
     (INTERNAL_COMPOSE, "vllm"): ["gpu"],
 }
 VLLM_DEPLOY_RAW = {
@@ -1489,6 +1559,7 @@ INTERNAL_BUILDS_RAW: dict[str, object] = {
     "training-worker": {"context": "../..", "dockerfile": "infra/internal/factory/Dockerfile"},
     "evaluation-worker": {"context": "../..", "dockerfile": "infra/internal/factory/Dockerfile"},
     "orphan-sweeper": {"context": "../..", "dockerfile": "infra/internal/factory/Dockerfile"},
+    "workflow-worker": {"context": "../..", "dockerfile": "infra/internal/factory/Dockerfile"},
 }
 # resolved: the context is the repository root (made absolute before comparing)
 INTERNAL_BUILDS_RESOLVED: dict[str, object] = {
@@ -1504,6 +1575,7 @@ INTERNAL_BUILDS_RESOLVED: dict[str, object] = {
     "training-worker": {"context": "", "dockerfile": "infra/internal/factory/Dockerfile"},
     "evaluation-worker": {"context": "", "dockerfile": "infra/internal/factory/Dockerfile"},
     "orphan-sweeper": {"context": "", "dockerfile": "infra/internal/factory/Dockerfile"},
+    "workflow-worker": {"context": "", "dockerfile": "infra/internal/factory/Dockerfile"},
 }
 # FTF-R008-P1-F1 (P1a-1): an internal network of this file is exactly internal AND gateway-isolated,
 # so the host has no address on the bridge and cannot reach a store directly; no IPv6 (enable_ipv6
@@ -1538,6 +1610,9 @@ INTERNAL_TOP_VOLUMES = {
     "opensearch_data": None,
     "temporal_tls_server": None,
     "temporal_tls_factory": None,
+    "temporal_tls_workflow": None,
+    "temporal_tls_admin": None,
+    "temporal_codec_key": None,
     "vllm_models": None,
 }
 INTERNAL_TOP_SECRETS = {
