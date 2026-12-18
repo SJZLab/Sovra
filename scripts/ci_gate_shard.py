@@ -91,7 +91,7 @@ def gate_steps(workflow_text: str) -> list[tuple[str, str]]:
     for line in gate_block(workflow_text):
         stripped = line.strip()
         if stripped.startswith("- name:"):
-            name = stripped[len("- name:") :].strip().strip('"')
+            name = stripped[len("- name:") :].strip(' "')
         elif stripped.startswith("- "):
             name = stripped[2:]
         m = GATE_CALL.search(stripped)
