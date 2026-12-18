@@ -8220,6 +8220,21 @@ def psa_probe_selftest() -> int:
             ["identity:caller: not judged (exceeded quota)"],
         ),
         (
+            "the caller may not create pods: not judged",
+            {"identity:caller": (psa.NO_POD_CREATE, "")},
+            ["identity:caller: not judged (the caller may not create pods here)"],
+        ),
+        (
+            "a RuntimeClass the caller could not create a pod for: not judged",
+            {"identity:caller": (psa.POD_SECURITY, ""), "runtimeclass:x": (psa.NO_POD_CREATE, "")},
+            ["runtimeclass:x: not judged (the caller may not create pods here)"],
+        ),
+        (
+            "the RuntimeClasses could not be listed: not judged",
+            {"identity:caller": (psa.POD_SECURITY, ""), "runtimeclasses": (psa.OTHER, "denied")},
+            ["runtimeclasses: not judged (denied)"],
+        ),
+        (
             "no identity probed",
             {"runtimeclass:x": (psa.POD_SECURITY, "")},
             ["no identity was probed"],
@@ -8272,11 +8287,14 @@ def psa_probe_selftest() -> int:
             'pods "psa-exemption-probe" is forbidden: violates PodSecurity "restricted:latest"',
         )
 
-    results = psa.probe(["kubectl", "-n", "s"], "s", ["sa1", "sa2"], "img", "s-control", server)
+    results = psa.probe(
+        ["kubectl", "-n", "s"], "s", ["sa1", "sa2"], "img", "s-control", server, ["u1"]
+    )
     want_results = {
         "identity:caller": psa.POD_SECURITY,
         "identity:serviceaccount/sa1": psa.NO_POD_CREATE,
         "identity:serviceaccount/sa2": psa.NO_POD_CREATE,
+        "identity:user/u1": psa.NO_POD_CREATE,
         "runtimeclass:a": psa.POD_SECURITY,
         "runtimeclass:b": psa.ADMITTED,
     }
@@ -8285,6 +8303,8 @@ def psa_probe_selftest() -> int:
         {k: v[0] for k, v in results.items()} == want_results
         and psa.findings(results) == ["runtimeclass:b: exempt (a privileged pod was admitted)"]
         and all("--dry-run=server" in a for a in creates)
+        and [a[a.index("--as") + 1] for a in creates if "--as" in a]
+        == ["system:serviceaccount:s:sa1", "system:serviceaccount:s:sa2", "u1"]
         and all(
             pod["spec"]["containers"][0]["securityContext"] == {"privileged": True}
             and pod["spec"]["priorityClassName"] == "s-control"
@@ -8332,7 +8352,14 @@ def psa_exemption_live() -> None:
     docs = [d for d in yaml.safe_load_all(manifest.stdout) if d] if manifest.returncode == 0 else []
     accounts = sorted(render_service_accounts(docs))
     try:
-        results = psa.probe([*ctx, "-n", NAMESPACE], NAMESPACE, accounts, PY, f"{RELEASE}-control")
+        results = psa.probe(
+            [*ctx, "-n", NAMESPACE],
+            NAMESPACE,
+            accounts,
+            PY,
+            f"{RELEASE}-control",
+            users=psa.CONTROLLERS,
+        )
     finally:
         for rc in classes:
             run(
@@ -8351,6 +8378,12 @@ def psa_exemption_live() -> None:
             for a in accounts
         ),
         {k: v for k, v in results.items() if k.startswith("identity:")},
+    )
+    live_check(
+        "L29",
+        "the controllers that create workload pods reach admission and are refused by Pod Security",
+        all(outcomes.get(f"identity:user/{u}") == psa.POD_SECURITY for u in psa.CONTROLLERS),
+        {k: v for k, v in results.items() if k.startswith("identity:user/")},
     )
     live_check(
         "L29",

@@ -13,12 +13,15 @@ once for every RuntimeClass the cluster has.
 
 Each probe's outcome:
   pod_security   refused by Pod Security: not exempt
-  no_pod_create  the identity may not create pods at all (RBAC): no path to exempt
+  no_pod_create  the identity may not create pods at all (RBAC): no path to exempt. Accepted only
+                 for an identity given with --as; for the caller (and so for every RuntimeClass,
+                 which is probed as the caller) admission was never observed: a finding
   admitted       the privileged pod was admitted: an exemption applies (a finding)
-  other          refused for another reason: not judged (a finding; say why)
+  other          refused for another reason, or the cluster did not answer: not judged (a finding)
 
-Exit 0 when nothing is exempt and everything was judged; 1 with the findings otherwise; 2 when the
-cluster cannot be asked.
+Run it as an identity that may create pods in the namespace. Exit 0 when nothing is exempt and
+everything was judged; 1 with the findings otherwise (an unreachable API server is "not judged");
+2 when kubectl itself cannot be run.
 
 Limit (stated plainly): known identities and present RuntimeClasses are not exempt; this is not
 proof that no exemption exists.
@@ -43,6 +46,18 @@ OTHER = "other"
 LIMIT = (
     "known identities and present RuntimeClasses are not exempt; "
     "this is not proof that no exemption exists"
+)
+
+# The controllers that create a workload's pods (a username exemption on one of them exempts every
+# pod it creates).
+CONTROLLERS = tuple(
+    f"system:serviceaccount:kube-system:{name}"
+    for name in (
+        "replicaset-controller",
+        "statefulset-controller",
+        "job-controller",
+        "daemon-set-controller",
+    )
 )
 
 Runner = Callable[[Sequence[str], str | None], tuple[int, str]]
@@ -98,11 +113,16 @@ def classify(code: int, output: str) -> str:
 
 def findings(results: dict[str, tuple[str, str]]) -> list[str]:
     """What the probe found, from {probe: (outcome, output)}: every exemption and every probe it
-    could not judge. Empty: every known identity and present RuntimeClass was refused."""
+    could not judge. Empty: every known identity and present RuntimeClass was refused.
+    `no_pod_create` is a refusal only for an identity probed with --as; for the caller or a
+    RuntimeClass (probed as the caller) it means admission was never observed."""
     found = []
     for probe, (outcome, output) in sorted(results.items()):
+        as_identity = probe.startswith("identity:") and probe != "identity:caller"
         if outcome == ADMITTED:
             found.append(f"{probe}: exempt (a privileged pod was admitted)")
+        elif outcome == NO_POD_CREATE and not as_identity:
+            found.append(f"{probe}: not judged (the caller may not create pods here)")
         elif outcome not in (POD_SECURITY, NO_POD_CREATE):
             found.append(f"{probe}: not judged ({output[-200:]})")
     if not any(p.startswith("identity:") for p in results):
@@ -117,8 +137,10 @@ def probe(
     image: str,
     priority_class: str | None = None,
     runner: Runner = _run,
+    users: Sequence[str] = (),
 ) -> dict[str, tuple[str, str]]:
-    """Dry-run a privileged pod as the caller and as each ServiceAccount, and once per
+    """Dry-run a privileged pod as the caller, as each ServiceAccount of the namespace, as each
+    other user named (for example the controllers that create workload pods), and once per
     RuntimeClass the cluster has (as the caller)."""
     results: dict[str, tuple[str, str]] = {}
 
@@ -133,6 +155,8 @@ def probe(
     for account in service_accounts:
         who = ["--as", f"system:serviceaccount:{namespace}:{account}"]
         attempt(f"identity:serviceaccount/{account}", pod, who)
+    for user in users:
+        attempt(f"identity:user/{user}", pod, ["--as", user])
     code, output = runner([*kubectl, "get", "runtimeclasses", "-o", "json"], None)
     if code != 0:
         results["runtimeclasses"] = (OTHER, f"cannot list RuntimeClasses: {output[-200:]}")
@@ -149,6 +173,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--namespace", required=True)
     parser.add_argument("--context")
     parser.add_argument("--service-account", action="append", default=[])
+    parser.add_argument(
+        "--as-user",
+        action="append",
+        default=list(CONTROLLERS),
+        help="another identity to probe (default: the controllers that create workload pods)",
+    )
     parser.add_argument("--priority-class", help="for a namespace whose quotas require one")
     parser.add_argument("--image", default="registry.k8s.io/pause:3.10")
     args = parser.parse_args(argv)
@@ -160,7 +190,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     ]
     try:
         results = probe(
-            kubectl, args.namespace, args.service_account, args.image, args.priority_class
+            kubectl,
+            args.namespace,
+            args.service_account,
+            args.image,
+            args.priority_class,
+            users=args.as_user,
         )
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
         print(f"psa-exemption-probe: the cluster could not be asked ({type(exc).__name__})")
