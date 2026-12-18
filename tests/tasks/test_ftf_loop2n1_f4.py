@@ -143,6 +143,40 @@ def part_c() -> None:
     api._call = renamed
     got = _outcome(lambda: api.find_user(name))
     check("C", f"a readback with another username is refused: {got}", got == "ArgillaRejectedError")
+
+    def readback(listed_id: str, back_id: str, back_name: str, asked: str) -> Any:
+        def stub(method: str, path: str, **_k: Any) -> Any:
+            if path == "/users":
+                return {"items": [{"id": listed_id, "username": asked}]}
+            return {"id": back_id, "username": back_name, "role": "annotator", "api_key": "k"}
+
+        api._call = stub
+        return _outcome(lambda: api.find_user(asked))
+
+    hexy = str(uuid.UUID(int=0xABCDEF))
+    got = readback(hexy, hexy.upper(), name, name)
+    check(
+        "C",
+        f"a readback id differing only in case is refused: {got}",
+        got == "ArgillaRejectedError",
+    )
+    got = readback(hexy.upper(), hexy, name, name)
+    check(
+        "C", f"a listed id differing only in case is refused: {got}", got == "ArgillaRejectedError"
+    )
+    got = readback(uid, uid, name.upper(), name)
+    check(
+        "C",
+        f"a readback name differing only in case is refused: {got}",
+        got == "ArgillaRejectedError",
+    )
+    mixed_exact = "Sovra-" + "B" * 24
+    got = readback(uid, uid, mixed_exact, mixed_exact)
+    check(
+        "C",
+        f"a mixed-case name listed and read back exactly is found: {getattr(got, 'username', got)}",
+        getattr(got, "username", None) == mixed_exact,
+    )
     api._call = call
     sent: list[Any] = []
 
@@ -152,7 +186,12 @@ def part_c() -> None:
             return {"items": [{"id": uid, "name": "ws-1"}]}
 
     keys: list[str] = []
-    api.transport.with_api_key = lambda key: keys.append(key) or Own()
+
+    def own_transport(key: str) -> Any:
+        keys.append(key)
+        return Own()
+
+    api.transport.with_api_key = own_transport
     member = c.ArgillaUser(id=uid, username=name, role="annotator", api_key="their-key")
     got = _outcome(lambda: [w.name for w in api.workspaces_of(member)])
     check(
@@ -160,7 +199,7 @@ def part_c() -> None:
         f"workspaces are read under the user's own key: {got} via {keys} {sent}",
         got == ["ws-1"] and keys == ["their-key"] and sent == [("GET", "/me/workspaces")],
     )
-    plain: Any = c.ArgillaTransport("http://argilla.example", policy, api_key="owner")
+    plain: Any = c.ArgillaTransport("http://argilla.example", policy, api_key="owner", timeout=3.5)
     got = _outcome(lambda: plain.with_api_key(""))
     check("C", f"an empty user key is refused: {got}", got == "ArgillaRejectedError")
     clone = plain.with_api_key("their-key")
