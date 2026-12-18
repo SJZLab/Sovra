@@ -585,6 +585,12 @@ def probe_suite() -> None:
         f"A2: a code outside the closed set is never kept ({stray.last_code})",
         stray.last_code is None,
     )
+    look_alike = tcv.ToolCallReadinessProbe(_Inner([ready]), 512, _Check([" Tool_Call_In_Text "]))  # type: ignore[arg-type]
+    look_alike.probe("e", BASE, KEY)
+    check(
+        f"A2: a look-alike of a closed-set code (case, spaces) is never kept ({look_alike.last_code!r})",
+        look_alike.last_code is None,
+    )
     for label, probe_obj, want in (
         ("a base probe (no round trip)", _Inner([waiting]), "startup_timeout"),
         (
