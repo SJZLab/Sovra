@@ -25,8 +25,12 @@ deployment or binding is invisible by row-level security.
   deployment still `ready` with the same identity, the binding still `registered` with the same
   alias and gateway model id. It answers `(True, None)` or `(False, <reason>)`, never raises for
   drift.
+- `qualify_staging` (FTF-1008-P2): the smoke's commit, in one transaction: the staging locked and
+  still `staging`, the deployment locked and the binding re-read, both unchanged, the serving gate
+  re-run now; then `qualified` with the evidence, or `failed` with the reason.
 
-Live caller: FTF-1008-P2 (`serving stage`). Until it lands this store is UNWIRED (disclosed).
+Live caller: `python -m workers.deploy serving stage` / `serving unstage` (FTF-1008-P2,
+`workers/deploy/staging_deployment.py`).
 Each refusal is a `DeploymentStagingError` carrying its stable code only. Audit rows are
 content-free.
 """
@@ -35,6 +39,7 @@ from __future__ import annotations
 
 import re
 import uuid
+from collections.abc import Callable
 from datetime import datetime
 from typing import Final
 
@@ -47,8 +52,13 @@ from app.auth.audit_event_writer import write_audit_event
 from app.auth.organization_workspace_schema import Base
 from app.auth.tenant_isolation_query_guards import execute_tenant_scoped
 from app.db.tenant_context import TenantContext
+from app.serving.deployment_staging_locks import locked_row
 from app.serving.gateway_alias_binding_store import GatewayAliasBinding
-from app.serving.serving_deployment_store import ServingDeployment, ServingDeploymentActor
+from app.serving.serving_deployment_store import (
+    ServingDeployment,
+    ServingDeploymentActor,
+    ServingDeploymentError,
+)
 
 __all__ = [
     "DeploymentStaging",
@@ -57,6 +67,7 @@ __all__ = [
     "STATES",
     "create_staging",
     "live_staging",
+    "qualify_staging",
     "staging_of",
     "staging_still_valid",
     "transition_staging",
@@ -130,8 +141,13 @@ def _audit(
 
 
 def _deployment(
-    session: Session, context: TenantContext, deployment_id: uuid.UUID
+    session: Session, context: TenantContext, deployment_id: uuid.UUID, *, lock: bool = False
 ) -> ServingDeployment | None:
+    if lock:
+        locked: ServingDeployment | None = locked_row(
+            session, context.organization_id, ServingDeployment, deployment_id, share=True
+        )
+        return locked
     statement = select(ServingDeployment).where(
         ServingDeployment.organization_id == context.organization_id,
         ServingDeployment.id == deployment_id,
@@ -145,6 +161,7 @@ def _deployment(
 def _binding(
     session: Session, context: TenantContext, binding_id: uuid.UUID
 ) -> GatewayAliasBinding | None:
+    # never a row lock: the binding row's only lock is the registration path's (FTF-1006-P3a-F2)
     statement = select(GatewayAliasBinding).where(
         GatewayAliasBinding.organization_id == context.organization_id,
         GatewayAliasBinding.id == binding_id,
@@ -243,6 +260,9 @@ def transition_staging(
             raise DeploymentStagingError("transition_refused") from None
         raise
     if result.rowcount != 1:
+        # FTF-1008-P2: an id this organization does not hold is not_found, not a lost race
+        if staging_of(session, context, staging_id) is None:
+            raise DeploymentStagingError("not_found")
         raise DeploymentStagingError("state_changed")
     _audit(session, context, actor, f"deployment_staging.{state}", staging_id)
 
@@ -274,20 +294,18 @@ def live_staging(
     return found
 
 
-def staging_still_valid(
-    session: Session, context: TenantContext, staging_id: uuid.UUID
-) -> tuple[bool, str | None]:
-    """`(True, None)` when the staging is qualified and still describes what is served; otherwise
-    `(False, reason)`: `not_found`, `not_qualified`, `deployment_not_ready`,
-    `deployment_identity_changed`, `binding_not_registered` or `binding_identity_changed`."""
-    staging = staging_of(session, context, staging_id)
-    if staging is None:
-        return False, "not_found"
-    if staging.state != "qualified":
-        return False, "not_qualified"
-    deployment = _deployment(session, context, staging.serving_deployment_id)
+def _drift(
+    session: Session, context: TenantContext, staging: DeploymentStaging, *, lock: bool = False
+) -> str | None:
+    """Whether the staging still describes what is served, whatever its own state: `None`, or
+    `deployment_not_ready`, `deployment_identity_changed`, `binding_not_registered` or
+    `binding_identity_changed`. With `lock`, the deployment row is read FOR SHARE, so it cannot
+    change before the caller's transaction ends. The binding row is re-read but never locked: its
+    only row lock is the registration path's (FTF-1006-P3a-F2, a certified invariant), so a binding
+    unregistered after this read is caught later by `staging_still_valid`."""
+    deployment = _deployment(session, context, staging.serving_deployment_id, lock=lock)
     if deployment is None or deployment.state != "ready":
-        return False, "deployment_not_ready"
+        return "deployment_not_ready"
     deployment_identity = (
         deployment.model_version_id,
         deployment.serving_config_sha256,
@@ -305,14 +323,70 @@ def staging_still_valid(
         staging.engine_key_ref,
     )
     if deployment_identity != staged_identity:
-        return False, "deployment_identity_changed"
+        return "deployment_identity_changed"
     binding = _binding(session, context, staging.gateway_alias_binding_id)
     if binding is None or binding.state != "registered":
-        return False, "binding_not_registered"
+        return "binding_not_registered"
     if (binding.deployment_id, binding.alias, binding.gateway_model_id) != (
         staging.serving_deployment_id,
         staging.alias,
         staging.gateway_model_id,
     ):
-        return False, "binding_identity_changed"
-    return True, None
+        return "binding_identity_changed"
+    return None
+
+
+def staging_still_valid(
+    session: Session, context: TenantContext, staging_id: uuid.UUID
+) -> tuple[bool, str | None]:
+    """`(True, None)` when the staging is qualified and still describes what is served; otherwise
+    `(False, reason)`: `not_found`, `not_qualified`, `deployment_not_ready`,
+    `deployment_identity_changed`, `binding_not_registered` or `binding_identity_changed`."""
+    staging = staging_of(session, context, staging_id)
+    if staging is None:
+        return False, "not_found"
+    if staging.state != "qualified":
+        return False, "not_qualified"
+    reason = _drift(session, context, staging)
+    return (reason is None), reason
+
+
+def qualify_staging(
+    session: Session,
+    context: TenantContext,
+    actor: ServingDeploymentActor,
+    *,
+    staging_id: uuid.UUID,
+    smoke_evidence_sha256: str,
+    gate: Callable[[Session], None],
+) -> str | None:
+    """FTF-1008-P2: commit a passed smoke, in the caller's ONE transaction. The staging row is
+    locked (FOR UPDATE) and must still be `staging`; the deployment row is locked FOR SHARE and
+    the binding re-read, and both must still describe the staging (`_drift`); `gate(session)`
+    re-runs the serving gate now (the licence read now, the version's role still active) and raises
+    `ServingDeploymentError` to refuse. Then the staging is `qualified` with the evidence
+    (`None` is returned), or `failed` with the refusal's code (returned)."""
+    staging: DeploymentStaging | None = locked_row(
+        session, context.organization_id, DeploymentStaging, staging_id, share=False
+    )
+    if staging is None:
+        raise DeploymentStagingError("not_found")
+    if staging.state != "staging":
+        raise DeploymentStagingError("state_changed")
+    reason = _drift(session, context, staging, lock=True)
+    if reason is None:
+        try:
+            gate(session)
+        except ServingDeploymentError as exc:
+            reason = exc.code
+    if reason is not None:
+        transition_staging(
+            session, context, actor, staging_id=staging_id, observed="staging", state="failed",
+            failure_code=reason,
+        )  # fmt: skip
+        return reason
+    transition_staging(
+        session, context, actor, staging_id=staging_id, observed="staging", state="qualified",
+        smoke_evidence_sha256=smoke_evidence_sha256,
+    )  # fmt: skip
+    return None
