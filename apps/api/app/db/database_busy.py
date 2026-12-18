@@ -28,9 +28,9 @@ from __future__ import annotations
 
 from typing import Any, Final
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import DBAPIError, OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 __all__ = [
@@ -40,6 +40,9 @@ __all__ = [
     "is_database_busy",
     "DATABASE_BUSY",
     "DATABASE_BUSY_RETRY_AFTER_SECONDS",
+    "DATABASE_UNAVAILABLE",
+    "database_outage",
+    "is_database_unavailable",
     "LOCK_NOT_AVAILABLE_SQLSTATE",
     "api_engine_connect_args",
     "database_busy_response",
@@ -90,6 +93,47 @@ def is_database_busy(exc: BaseException) -> bool:
         LOCK_NOT_AVAILABLE_SQLSTATE,
         STATEMENT_TIMEOUT_SQLSTATE,
     )
+
+
+#: FTF-LOOP-0-F1: the typed code for a database the API cannot reach right now (a refused or lost
+#: connection, a server shutting down or refusing connections, out of resources).
+DATABASE_UNAVAILABLE: Final = "database_unavailable"
+#: SQLSTATEs of a server that is going away or cannot take the connection: an administrator or
+#: crash shutdown (57P01, 57P02), a server still starting (57P03), too many connections (53300)
+#: and every connection exception (class 08) or insufficient-resources (class 53) code.
+_UNAVAILABLE_SQLSTATES: Final = frozenset({"57P01", "57P02", "57P03"})
+_UNAVAILABLE_CLASSES: Final = ("08", "53")
+
+
+def is_database_unavailable(exc: BaseException) -> bool:
+    """FTF-LOOP-0-F1: True for a driver error that means "the database cannot be reached right
+    now": an ``OperationalError`` with no SQLSTATE (the driver never got a server answer -- a
+    refused or dropped connection), a connection-exception or insufficient-resources SQLSTATE, a
+    server shutdown, or a connection SQLAlchemy has marked invalidated. A programming error (a
+    missing table or column, a constraint) is never this: it surfaces as itself."""
+    if not isinstance(exc, DBAPIError):
+        return False
+    if exc.connection_invalidated:
+        return True
+    if not isinstance(exc, OperationalError):
+        return False
+    sqlstate = getattr(exc.orig, "sqlstate", None)
+    if sqlstate is None:
+        return True
+    return sqlstate in _UNAVAILABLE_SQLSTATES or sqlstate[:2] in _UNAVAILABLE_CLASSES
+
+
+def database_outage(exc: BaseException) -> HTTPException | None:
+    """FTF-LOOP-0-F1: the typed 503 for a database outage, or None for anything else (which the
+    caller re-raises unchanged). A busy database (a lock or statement past its bound, no free
+    pooled connection) is ``database_busy``; one that cannot be reached is
+    ``database_unavailable``. Both carry ``Retry-After`` (Law 17: blocked, never an untyped 500)."""
+    retry = {"Retry-After": str(DATABASE_BUSY_RETRY_AFTER_SECONDS)}
+    if isinstance(exc, PoolTimeoutError) or is_database_busy(exc):
+        return HTTPException(status_code=503, detail=DATABASE_BUSY, headers=retry)
+    if is_database_unavailable(exc):
+        return HTTPException(status_code=503, detail=DATABASE_UNAVAILABLE, headers=retry)
+    return None
 
 
 def database_busy_response() -> JSONResponse:

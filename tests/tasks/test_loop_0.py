@@ -22,8 +22,19 @@ T  tenant context stays explicit: the lookup receives the organization from the 
    argument, on whatever thread runs it; 32 interleaved requests from two organizations on the
    threadpool each get their own organization's role (and a refusal for the other's).
 
+E  FTF-LOOP-0-F1: a database outage during the role lookup is a typed 503 from the guard itself
+   (no app-level handler installed), for `require_role` (GET and a mutating POST) and the my-role
+   guard: a lock wait (55P03) or statement (57014) past its bound and a pool with no free
+   connection are `database_busy`; a refused or lost connection (an OperationalError with no
+   SQLSTATE, class 08, 57P01/57P02/57P03, class 53, an invalidated connection) is
+   `database_unavailable`; both with `Retry-After: 5`. A programming error (42P01, 42703), a
+   constraint (23505), a data error (22P02), another operational SQLSTATE (40001) and a
+   non-database error still surface as themselves.
+
 The live proof (real server process, PostgreSQL holding the lookup) is
-tests/integration/test_loop_0_role_lookup_off_loop.py.
+tests/integration/test_loop_0_role_lookup_off_loop.py; FTF-LOOP-0-F1's live outages (a refused
+connection, an exhausted pool, a statement and a lock past their bounds, a terminated backend)
+are part R of tests/integration/test_ftf_loop2t_database_busy.py.
 """
 
 from __future__ import annotations
@@ -506,10 +517,128 @@ def part_t() -> None:
     )
 
 
+# --------------------------------------------------------------------------------------- E
+class _Driver(Exception):
+    def __init__(self, sqlstate: str | None) -> None:
+        super().__init__("driver error text")
+        if sqlstate is not None:
+            self.sqlstate = sqlstate
+
+
+def part_e() -> None:
+    from fastapi.testclient import TestClient
+    from sqlalchemy.exc import (
+        DataError,
+        IntegrityError,
+        InterfaceError,
+        OperationalError,
+        ProgrammingError,
+    )
+    from sqlalchemy.exc import TimeoutError as PoolTimeoutError
+
+    state: dict[str, BaseException] = {}
+
+    def lookup(_issuer: str, _subject: str, _organization_id: uuid.UUID) -> Role | None:
+        raise state["raise"]
+
+    guard = Depends(
+        require_role(frozenset(Role), principal_resolver=principal_from_header, role_lookup=lookup)
+    )
+    member = Depends(
+        my_role_routes._member_of_path_organization(
+            principal_resolver=principal_from_header, role_lookup=lookup
+        )
+    )
+    app = FastAPI()
+
+    @app.get("/organizations/{organization_id}/things")
+    def things(organization_id: uuid.UUID, ctx: AuthorizedContext = guard) -> Any:
+        return {"role": ctx.role.value}
+
+    @app.post("/organizations/{organization_id}/things")
+    def make(organization_id: uuid.UUID, ctx: AuthorizedContext = guard) -> Any:
+        return {"role": ctx.role.value}
+
+    @app.get("/organizations/{organization_id}/me")
+    def me(organization_id: uuid.UUID, ctx: AuthorizedContext = member) -> Any:
+        return {"role": ctx.role.value}
+
+    def op(sqlstate: str | None) -> OperationalError:
+        return OperationalError("SELECT role FROM memberships", {}, _Driver(sqlstate))
+
+    lenient = TestClient(app, raise_server_exceptions=False)
+    strict = TestClient(app, raise_server_exceptions=True)
+    headers = {"x-subject": "user-a"}
+    routes = (
+        ("require_role GET", "get", f"/organizations/{ORG_A}/things", None),
+        ("require_role POST", "post", f"/organizations/{ORG_A}/things", {"name": "x"}),
+        ("my-role guard", "get", f"/organizations/{ORG_A}/me", None),
+    )
+
+    def call(client: Any, method: str, path: str, body: Any) -> Any:
+        if method == "post":
+            return client.post(path, headers=headers, json=body)
+        return client.get(path, headers=headers)
+
+    outages: tuple[tuple[str, BaseException, str], ...] = (
+        ("a lock wait past the bound (55P03)", op("55P03"), "database_busy"),
+        ("a statement past the bound (57014)", op("57014"), "database_busy"),
+        ("no free pooled connection", PoolTimeoutError("QueuePool limit"), "database_busy"),
+        ("a refused connection (no SQLSTATE)", op(None), "database_unavailable"),
+        ("a lost connection (08006)", op("08006"), "database_unavailable"),
+        ("a connection never made (08001)", op("08001"), "database_unavailable"),
+        ("an administrator shutdown (57P01)", op("57P01"), "database_unavailable"),
+        ("a crash shutdown (57P02)", op("57P02"), "database_unavailable"),
+        ("a server still starting (57P03)", op("57P03"), "database_unavailable"),
+        ("too many connections (53300)", op("53300"), "database_unavailable"),
+        (
+            "an invalidated connection",
+            InterfaceError("SELECT", {}, _Driver("XX000"), connection_invalidated=True),
+            "database_unavailable",
+        ),
+    )
+    for label, exc, code in outages:
+        state["raise"] = exc
+        for route, method, path, body in routes:
+            got = call(lenient, method, path, body)
+            check(
+                "E",
+                f"{route}: {label} answers {got.status_code} {got.text} "
+                f"Retry-After={got.headers.get('retry-after')}",
+                got.status_code == 503
+                and got.json() == {"detail": code}
+                and got.headers.get("retry-after") == "5",
+            )
+    surfaces: tuple[tuple[str, BaseException], ...] = (
+        ("an undefined table (42P01)", ProgrammingError("SELECT", {}, _Driver("42P01"))),
+        ("an undefined column (42703)", ProgrammingError("SELECT", {}, _Driver("42703"))),
+        ("a constraint (23505)", IntegrityError("SELECT", {}, _Driver("23505"))),
+        ("a data error (22P02)", DataError("SELECT", {}, _Driver("22P02"))),
+        ("another operational SQLSTATE (40001)", op("40001")),
+        ("a non-database error", RuntimeError("bug")),
+    )
+    for label, exc in surfaces:
+        state["raise"] = exc
+        for route, method, path, body in routes:
+            got = call(lenient, method, path, body)
+            try:
+                call(strict, method, path, body)
+                escaped: Any = "returned"
+            except BaseException as caught:  # noqa: BLE001
+                escaped = caught
+            check(
+                "E",
+                f"{route}: {label} surfaces as itself ({got.status_code}, "
+                f"{type(escaped).__name__})",
+                got.status_code == 500 and escaped is exc,
+            )
+
+
 def main() -> int:
     part_d()
     part_b()
     part_t()
+    part_e()
     if FAILURES:
         print(f"{CID} task proof: {len(FAILURES)} failed")
         return 1

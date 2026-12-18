@@ -42,6 +42,7 @@ from app.auth.rbac_middleware import (
     TenantResolutionError,
     default_principal_resolver,
     default_role_lookup,
+    lookup_role_or_outage,
     organization_id_from_path,
 )
 from app.auth.tenant_isolation_query_guards import TenantContextError
@@ -76,7 +77,10 @@ def _member_of_path_organization(
             organization_id = resolve_organization_id(request)
         except TenantResolutionError as exc:
             raise _not_found() from exc
-        role = role_lookup(principal.issuer, principal.subject, organization_id)
+        # FTF-LOOP-0-F1: a database outage during the lookup is a typed 503, never a 500.
+        role = lookup_role_or_outage(
+            role_lookup, principal.issuer, principal.subject, organization_id
+        )
         if role is None or role not in allowed:
             # No membership is indistinguishable from a missing or foreign organization.
             raise _not_found()
