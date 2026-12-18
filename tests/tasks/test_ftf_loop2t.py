@@ -18,6 +18,14 @@ M  FTF-LOOP-2-T-F2: `claim_model_import_job` maps a refused claim update to
    `job_already_claimed`, but a lock or statement timeout propagates as itself (a busy database,
    503 database_busy where the API handles it), never a lost claim.
 
+F  FTF-LOOP-2-T-F3: the OIDC sign-in callback (the real router, behind the app's database_busy
+   handlers as in main.py, the identity provider's token step stubbed): a membership lookup that
+   meets a busy database -- a pool with no free connection, a lock wait (55P03) or a statement
+   (57014) past its bound -- answers 303 to `/?login=database_busy`, drops the login-transaction
+   cookie and sets no session; any other database error (40001, no SQLSTATE, an IntegrityError)
+   and any other exception still reach the app's handlers as themselves (a 500); an active
+   membership still signs in (302 to the post-login path with a session cookie).
+
 The live behaviour (a real row lock, the real create_app() engine, an exhausted pool) is
 tests/integration/test_ftf_loop2t_database_busy.py.
 """
@@ -288,11 +296,127 @@ def part_m() -> None:
             setattr(miv, n, v)
 
 
+def part_f() -> None:
+    import app.auth.oidc_login as _oidc
+    from app.auth.oidc_settings import OidcSettings
+
+    oidc: Any = _oidc
+    settings = OidcSettings(
+        issuer="https://idp.loop2t-f3.example",
+        client_id="factory",
+        client_secret_ref="secret://oidc/client-secret",
+        redirect_uri="http://testserver/auth/callback",
+        authorization_endpoint="https://idp.loop2t-f3.example/authorize",
+        token_endpoint="https://idp.loop2t-f3.example/token",
+        jwks_uri="https://idp.loop2t-f3.example/jwks",
+        session_signing_key_secret_ref="secret://session/signing-key",
+        allowed_origin="http://localhost:3000",
+        post_login_redirect_path="/projects",
+        session_ttl_seconds=900,
+    )
+    claims = oidc.IdTokenClaims(
+        issuer=settings.issuer,
+        subject="user-1",
+        audience="factory",
+        expires_at=2_000_000_000,
+        email=None,
+        name=None,
+    )
+    state: dict[str, Any] = {}
+
+    def lookup(_issuer: str, _subject: str) -> Any:
+        if "raise" in state:
+            raise state["raise"]
+        return oidc.MembershipStatus.ACTIVE
+
+    replaced = {
+        "exchange_code_for_tokens": lambda *_a, **_k: {"id_token": "t"},
+        "fetch_jwks": lambda *_a, **_k: {},
+        "validate_id_token": lambda *_a, **_k: claims,
+    }
+    saved = {n: getattr(oidc, n) for n in replaced}
+    for n, v in replaced.items():
+        setattr(oidc, n, v)
+    try:
+        app = FastAPI()
+        busy.install_database_busy_handler(app)
+        app.include_router(
+            oidc.build_oidc_login_router(
+                settings, client_secret="s", signing_key=b"k" * 32, membership_lookup=lookup
+            )
+        )
+
+        def sign_in(strict: bool) -> Any:
+            client = TestClient(app, base_url="https://testserver", raise_server_exceptions=strict)
+            login = client.get("/auth/login", follow_redirects=False)
+            st = dict(
+                kv.split("=", 1) for kv in login.headers["location"].split("?", 1)[1].split("&")
+            )["state"]
+            return client.get(f"/auth/callback?code=c&state={st}", follow_redirects=False)
+
+        def cookies(got: Any) -> list[str]:
+            return got.headers.get_list("set-cookie")
+
+        busy_cases: tuple[tuple[str, BaseException], ...] = (
+            ("a pool with no free connection", PoolTimeoutError("QueuePool limit reached")),
+            ("a lock wait past the bound (55P03)", _operational("55P03")),
+            ("a statement cancelled at the bound (57014)", _operational("57014")),
+        )
+        for label, exc in busy_cases:
+            state["raise"] = exc
+            got = sign_in(strict=True)
+            set_cookies = cookies(got)
+            check(
+                "F",
+                f"{label}: {got.status_code} -> {got.headers.get('location')}, "
+                f"cookies {[c.split(';')[0] for c in set_cookies]}",
+                got.status_code == 303
+                and got.headers.get("location") == "/?login=database_busy"
+                and oidc.LOGIN_DATABASE_BUSY_REDIRECT == "/?login=database_busy"
+                and any(c.startswith('sovra_oidc_txn=""') and "Max-Age=0" in c for c in set_cookies)
+                and not any(c.startswith("sovra_session=") for c in set_cookies),
+            )
+        other_cases: tuple[tuple[str, BaseException], ...] = (
+            ("another SQLSTATE (40001)", _operational("40001")),
+            ("a driver error without a SQLSTATE", _operational(None)),
+            ("an IntegrityError (23505)", IntegrityError("SELECT", {}, _Driver("23505"))),
+            ("a non-database error", RuntimeError("boom")),
+        )
+        for label, exc in other_cases:
+            state["raise"] = exc
+            got = sign_in(strict=False)
+            try:
+                sign_in(strict=True)
+                escaped: Any = "returned"
+            except BaseException as caught:  # noqa: BLE001
+                escaped = caught
+            check(
+                "F",
+                f"{label} still reaches the app's handlers: {got.status_code}, re-raised as "
+                f"{type(escaped).__name__}",
+                got.status_code == 500 and escaped is exc,
+            )
+        state.pop("raise")
+        got = sign_in(strict=True)
+        check(
+            "F",
+            f"an active membership still signs in: {got.status_code} -> "
+            f"{got.headers.get('location')}",
+            got.status_code == 302
+            and got.headers.get("location") == "/projects"
+            and any(c.startswith("sovra_session=") for c in cookies(got)),
+        )
+    finally:
+        for n, v in saved.items():
+            setattr(oidc, n, v)
+
+
 def main() -> int:
     part_a()
     part_w()
     part_h()
     part_m()
+    part_f()
     if FAILURES:
         print(f"{CID} task proof: {len(FAILURES)} failed")
         return 1

@@ -85,8 +85,11 @@ from authlib.jose.errors import JoseError
 from fastapi import APIRouter, Request, Response
 from fastapi.responses import JSONResponse, RedirectResponse
 from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from app.auth.oidc_settings import OidcSettings
+from app.db.database_busy import is_database_busy
 
 _ALLOWED_ALGS = {"RS256", "ES256"}
 _TXN_COOKIE_NAME = "sovra_oidc_txn"
@@ -95,6 +98,10 @@ _SESSION_COOKIE_NAME = "sovra_session"
 SESSION_COOKIE_NAME = _SESSION_COOKIE_NAME
 _TXN_TTL_SECONDS = 600
 _TXN_SALT = "sovra-oidc-txn"
+# FTF-LOOP-2-T-F3: where a sign-in that met a busy database lands. The callback is a top-level
+# browser navigation, so a 503 JSON body would be a raw page; the front door ("/") reads this
+# one closed `login` value and shows the shared busy text above the sign-in button.
+LOGIN_DATABASE_BUSY_REDIRECT = "/?login=database_busy"
 _SESSION_SALT = "sovra-oidc-session"
 
 
@@ -580,7 +587,19 @@ def build_oidc_login_router(
         except TokenValidationError as exc:
             return JSONResponse({"error": exc.reason, "detail": str(exc)}, status_code=401)
 
-        membership = membership_lookup(claims.issuer, claims.subject)
+        try:
+            membership = membership_lookup(claims.issuer, claims.subject)
+        except (PoolTimeoutError, DBAPIError) as exc:
+            # FTF-LOOP-2-T-F3: a busy database (no free pooled connection, a lock wait or a
+            # statement past its bound) sends the browser back to the front door with the shared
+            # busy notice, never a raw 503 JSON page. The login transaction is spent (its code
+            # was exchanged), so its cookie goes; signing in again starts a fresh one. Any other
+            # database error still reaches the app's handlers unchanged.
+            if isinstance(exc, DBAPIError) and not is_database_busy(exc):
+                raise
+            busy = RedirectResponse(LOGIN_DATABASE_BUSY_REDIRECT, status_code=303)
+            busy.delete_cookie(_TXN_COOKIE_NAME)
+            return busy
         if membership is not MembershipStatus.ACTIVE:
             return JSONResponse(
                 {"error": "membership_not_active", "status": membership.value}, status_code=403
