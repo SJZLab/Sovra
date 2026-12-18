@@ -14,7 +14,10 @@ F1B with SIGHUP taken out of the forwarded set (the PROGRAM_FAULTS fault "SIGHUP
     after the bound, and the stderr tail. The child said ready and the signal was sent, and no
     "got SIGHUP" came even after the bound: the reading of a lost signal (here the supervisor
     itself dies of the signal);
-F1C the phases are recorded for an honest run too (ready and sent within the bound, not killed).
+F1C the phases are recorded for an honest run too (ready and sent within the bound, not killed);
+F1D the window the read-through found: a blocking waitpid loses a signal that lands between the
+    interpreter's last signal check and the system call (the C handler only sets a flag). Both
+    placements' supervisor polls instead, and putting the blocking call back is RED.
 """
 
 from __future__ import annotations
@@ -87,6 +90,24 @@ def main() -> int:
         and isinstance(timings.get("ready_at"), float)
         and isinstance(timings.get("sent_at"), float)
         and timings.get("killed") is False,
+    )
+    # F1D: the lost-signal window the pre-review found -- a blocking waitpid -- is closed in both
+    # placements' supervisor, and putting it back is RED.
+    helm = (ROOT / "infra/internal/helm/files/argilla/start.sh").read_text(encoding="utf-8")
+    for where, script in (("compose", text), ("chart", helm)):
+        prog = redaction.supervisor_program(script) or ""
+        check(
+            "F1D",
+            f"the {where} supervisor never blocks in waitpid",
+            bool(prog) and redaction.blocking_wait_findings(prog, "F1D") == [],
+        )
+    blocking = dict(
+        redaction.program_faults(program, "F1D", ("a blocking waitpid in the main loop (P3a-F1)",))
+    )
+    check(
+        "F1D",
+        f"a blocking waitpid put back is RED ({blocking})",
+        blocking == {"a blocking waitpid in the main loop (P3a-F1)": True},
     )
     failed = RESULTS.count(False)
     print(f"FTF-R008-P3a-F1: {len(RESULTS) - failed}/{len(RESULTS)} checks passed")

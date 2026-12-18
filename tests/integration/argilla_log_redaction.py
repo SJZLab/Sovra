@@ -27,6 +27,7 @@ This module holds the checks both placement proofs and the task proof share:
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import re
@@ -358,6 +359,32 @@ def _password() -> str:
     return "Aa1-" + secrets.token_urlsafe(6) + "/+:@ %\\\"'é"
 
 
+def blocking_wait_findings(program: str, tag: str) -> list[str]:
+    """FTF-R008-P3a-F1: every waitpid in the supervisor polls (os.WNOHANG). A blocking waitpid
+    loses a signal that lands between the interpreter's last signal check and the system call:
+    the C handler only sets a flag, the call does not return, and the child is never told. The
+    window is too narrow to hit on demand, so it is pinned here on the program itself."""
+    try:
+        tree = ast.parse(program)
+    except SyntaxError:
+        return []
+    found = []
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "waitpid"
+        ):
+            flags = node.args[1] if len(node.args) > 1 else None
+            if not (isinstance(flags, ast.Attribute) and flags.attr == "WNOHANG"):
+                found.append(
+                    f"{tag}: the supervisor blocks in waitpid (line {node.lineno}), where a "
+                    "signal that lands just before the call is not forwarded until the child "
+                    "exits"
+                )
+    return found
+
+
 def behaviour_findings(program: str | None, tag: str, first_only: bool = False) -> list[str]:
     """The supervisor program against the stand-in child: every form of every store password and
     the session key, whole and split at every offset, on both streams; an unterminated line and a
@@ -365,7 +392,7 @@ def behaviour_findings(program: str | None, tag: str, first_only: bool = False) 
     statuses."""
     if not program:
         return [f"{tag}: no supervisor program to run"]
-    found: list[str] = []
+    found: list[str] = blocking_wait_findings(program, tag)
     redis_pw, db_pw, search_pw = _password(), _password(), _password()
     key = secrets.token_urlsafe(24)
     # The Redis URL writes its password in a form none of the encoders produce (its first letter
@@ -580,6 +607,11 @@ PROGRAM_FAULTS: tuple[tuple[str, str, str], ...] = (
     ("the session key not redacted", "    if key:\n", "    if False:\n"),
     ("no signal forwarded", "            os.kill(child.pid, signum)\n", "            pass\n"),
     ("SIGHUP not forwarded", ", signal.SIGHUP}", "}"),
+    (
+        "a blocking waitpid in the main loop (P3a-F1)",
+        "        pid, raw_status = os.waitpid(-1, os.WNOHANG)\n",
+        "        pid, raw_status = os.waitpid(-1, 0)\n",
+    ),
     (
         "a signal before the child not replayed",
         "        os.kill(child.pid, signum)\nstatus = 1\n",
