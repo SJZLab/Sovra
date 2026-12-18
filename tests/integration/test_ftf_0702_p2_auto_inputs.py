@@ -117,30 +117,20 @@ def _canonical(content: dict[str, Any]) -> str:
     ).hexdigest()
 
 
-def _canonical_source_record(prefix: str, position: int, *, keys: tuple[str, ...] = ()) -> Any:
+def _auto_row(prefix: str, position: int) -> dict[str, str]:
+    """A stored row: the first LONG_POSITIONS prompts are long (over 1,024 words)."""
     if position < LONG_POSITIONS:
         text_body = " ".join(
             split_proof._words(f"{prefix}-{position}-{i}") for i in range(LONG_CHUNKS)
         )
     else:
         text_body = split_proof._words(f"{prefix}-{position}")
-    content = {
-        "messages": [
-            {"role": "user", "content": [{"type": "text", "text": text_body}]},
-            {"role": "assistant", "content": [{"type": "text", "text": f"ok {position}"}]},
-        ],
-        "metadata": {},
-    }
-    return split_proof.store.SourceRecord(
-        batch_position=position,
-        content=content,
-        record_sha256=split_proof._sha(f"raw-{prefix}-{position}"),
-        normalized_sha256=_canonical(content),
-        group_keys=keys,
-    )
+    return {"prompt": text_body, "completion": f"ok {position}"}
 
 
-split_proof._source_record = _canonical_source_record
+# Every dataset the shared Env seeds is stored from these rows (FTF-0513-F1b: the split store
+# reads the stored version; its records carry the reader's real canonical hashes).
+split_proof._row = _auto_row
 
 
 def train_records(env: Any, fx: Any) -> dict[str, dict[str, Any]]:
@@ -154,9 +144,9 @@ def train_records(env: Any, fx: Any) -> dict[str, dict[str, Any]]:
         )
     }
     contents = {
-        f"{dataset.id}:{r.batch_position}": dict(r.content)
+        f"{dataset.id}:{position}": dict(content)
         for dataset in fx.datasets.values()
-        for r in env.records[dataset.id]
+        for position, content in env.contents[dataset.id].items()
     }
     return {record_id: contents[record_id] for record_id in ids}
 
@@ -439,6 +429,15 @@ def section_live(
     train_count = len(train_records(env, fx))
     state["train_count"] = train_count
     state["long"] = long_train_records(env, fx)
+    check(
+        "every seeded record's normalized hash is the FTF-0506 canonical hash of the content "
+        "the reader yields (recomputed here)",
+        all(
+            r.normalized_sha256 == _canonical(dict(env.contents[dataset.id][r.batch_position]))
+            for dataset in fx.datasets.values()
+            for r in env.records[dataset.id]
+        ),
+    )
     check(
         f"token statistics: the analyzer's report of the {train_count} locked train records ({tokens['record_count']})",
         train_count >= 200

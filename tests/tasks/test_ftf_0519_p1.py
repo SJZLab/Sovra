@@ -35,10 +35,12 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import uuid
-from dataclasses import replace
+from dataclasses import fields, replace
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -59,6 +61,7 @@ from workers.data.group_aware_split_engine import (  # noqa: E402
     SplitSpec,
     allocate_splits,
 )
+from workers.data.import_common import ImportAborted  # noqa: E402
 from workers.data.quality_issue_engine import REQUIRED_DETECTORS  # noqa: E402
 from workers.data.split_leakage_detector import (  # noqa: E402
     EmbeddingRoute,
@@ -73,6 +76,13 @@ from app.datasets import dataset_quality_store as qstore  # noqa: E402
 from app.datasets import dataset_source_connection_crud as crud  # noqa: E402
 from app.datasets import dataset_split_manifest_store as store  # noqa: E402
 from app.datasets import dataset_upload_store as ustore  # noqa: E402
+from app.datasets.dataset_mapping_store import MappingStoreError  # noqa: E402
+from app.datasets.dataset_object_source import DatasetObjectStorage  # noqa: E402
+from app.datasets.dataset_record_reader import (  # noqa: E402
+    DatasetRecord,
+    DatasetRecordReadError,
+    DatasetRecords,
+)
 
 FAILURES: list[str] = []
 
@@ -1462,6 +1472,19 @@ BLOCKED_ROUTE = EmbeddingRoute(
     Destination(kind="external", provider="acme-embed"), "zero_egress", "standard"
 )
 SPEC = SplitSpec("sha256_group_hash_v1", "seed-0519", (70, 10, 10, 10))
+# FTF-0513-F1b: the mapping the stand-in resolver returns; the reader must be handed this object.
+_MAPPING_OF: list[object] = [object()]
+# Every stand-in resolver / reader call's keyword arguments, in order.
+READER_CALLS: list[dict[str, Any]] = []
+
+
+def check_reader_args(kw: dict[str, Any], names: tuple[str, ...]) -> None:
+    """The store calls the resolver and the reader by keyword with exactly these names."""
+    if sorted(kw) != sorted(names):
+        raise AssertionError(f"unexpected reader arguments {sorted(kw)}")
+    READER_CALLS.append(dict(kw))
+
+
 ALL_PURPOSES = ["training", "validation", "candidate_development", "held_out_evaluation"]
 VERSIONS = {name: "1.0.0" for name in sorted(REQUIRED_DETECTORS)}
 
@@ -1503,6 +1526,16 @@ class World:
         self.audit = audit
         self.connections: dict[uuid.UUID, Any] = {}
         self.records: dict[uuid.UUID, tuple[store.SourceRecord, ...]] = {}
+        # FTF-0513-F1b: each dataset's stored version as the reader yields it, by batch position
+        # (content, record_sha256, normalized_sha256). The SourceRecords above carry no content;
+        # the store reads it from here through the stand-in reader.
+        self.stored: dict[uuid.UUID, dict[int, tuple[dict[str, Any], str, str]]] = {}
+        # the mapping store's refusal code for a dataset (no approved mapping, and the others)
+        self.mapping_refusal: dict[uuid.UUID, str] = {}
+        self.unreadable: dict[uuid.UUID, BaseException] = {}  # the reader's own refusal
+        self.reads: list[uuid.UUID] = []  # every version the store opened, in order
+        self.storage = DatasetObjectStorage(client=None, bucket="bucket")  # type: ignore[arg-type]
+        self.work_dir = Path(tempfile.mkdtemp(prefix="ftf-0519-p1-"))
 
     # -- seeding --
     def connection(self, key: str, purposes: list[str], status: str = "active") -> uuid.UUID:
@@ -1561,23 +1594,79 @@ class World:
             )
         )
         self.session.flush()
-        self.records[dataset.id] = tuple(self.record(str(dataset.id), i) for i in range(records))
+        self.stored[dataset.id] = {i: World.entry(str(dataset.id), i) for i in range(records)}
+        self.records[dataset.id] = tuple(
+            store.SourceRecord(batch_position=i, record_sha256=raw, normalized_sha256=norm)
+            for i, (_content, raw, norm) in self.stored[dataset.id].items()
+        )
         if report:
             self.report(dataset, blocking=blocking)
         return dataset
 
     @staticmethod
-    def record(prefix: str, position: int, text_value: str | None = None) -> store.SourceRecord:
+    def entry(
+        prefix: str, position: int, text_value: str | None = None
+    ) -> tuple[dict[str, Any], str, str]:
+        """One stored record: (content, record_sha256, normalized_sha256)."""
         body = text_value or " ".join(sha(f"{prefix}-{position}-{i}")[:6] for i in range(10))
-        return store.SourceRecord(
-            batch_position=position,
-            content={
+        return (
+            {
                 "messages": [{"role": "user", "content": [{"type": "text", "text": body}]}],
                 "metadata": {},
             },
-            record_sha256=sha(f"raw-{prefix}-{position}"),
-            normalized_sha256=sha(f"norm-{prefix}-{position}"),
+            sha(f"raw-{prefix}-{position}"),
+            sha(f"norm-{prefix}-{position}"),
         )
+
+    def content(self, dataset_id: uuid.UUID, position: int) -> dict[str, Any]:
+        return self.stored[dataset_id][position][0]
+
+    def plant(self, dataset: Any, position: int, entry: tuple[dict[str, Any], str, str]) -> None:
+        """Puts `entry` in the stored version at `position`, and the listed SourceRecord follows
+        it (its hashes; its linkage keys and event time are kept): the caller lists what the
+        data worker read from the version."""
+        self.stored[dataset.id][position] = entry
+        records = list(self.records[dataset.id])
+        records[position] = replace(
+            records[position], record_sha256=entry[1], normalized_sha256=entry[2]
+        )
+        self.records[dataset.id] = tuple(records)
+
+    # -- the store's reader and mapping resolver, served from `stored` --
+    def resolve(self, _session: Any, _context: Any, **kw: Any) -> Any:
+        refusal = self.mapping_refusal.get(kw["dataset_id"])
+        if refusal is not None:
+            raise MappingStoreError(refusal)
+        check_reader_args(
+            kw, ("project_id", "dataset_id", "purpose", "storage", "include_held_out")
+        )
+        return SimpleNamespace(mapping=_MAPPING_OF[0])
+
+    def read(self, _session: Any, _context: Any, **kw: Any) -> Any:
+        check_reader_args(kw, ("project_id", "dataset_id", "mapping", "storage"))
+        dataset_id = kw["dataset_id"]
+        self.reads.append(dataset_id)
+        refusal = self.unreadable.get(dataset_id)
+        if isinstance(refusal, DatasetRecordReadError):
+            raise refusal
+        stored = self.stored[dataset_id]
+
+        def records() -> Any:
+            for position in sorted(stored):
+                content, raw, norm = stored[position]
+                yield DatasetRecord(
+                    record_id=f"{dataset_id}:{position}",
+                    batch_position=position,
+                    source_index=position,
+                    group_key=None,
+                    normalized_sha256=norm,
+                    content=content,
+                    record_sha256=raw,
+                )
+            if refusal is not None:  # the size / sha256 check at the end of the stream
+                raise refusal
+
+        return DatasetRecords(dataset_sha256=sha("v"), tool_schemas={}, records=records())
 
     def report(
         self, dataset: ustore.Dataset, *, blocking: bool = False, seq: int | None = None
@@ -1705,6 +1794,8 @@ class World:
             "normalization_version": "text-normalization-v1",
             "tokenizer_identity": None,
             "actor": ADMIN,
+            "storage": self.storage,
+            "work_dir": self.work_dir,
             "now": _NOW,
         }
         if "force_name" in over:
@@ -1775,6 +1866,8 @@ def sqlite_world() -> Any:
         ustore.execute_tenant_scoped,
         store.write_audit_event,
         store.authorize_dataset_source_purpose,
+        store.resolve_approved_mapping,
+        store.read_dataset_records,
     )
     with Session(engine) as session:
         world = World(session, audit)
@@ -1797,6 +1890,8 @@ def sqlite_world() -> Any:
         ustore.execute_tenant_scoped = passthrough
         store.write_audit_event = audit
         store.authorize_dataset_source_purpose = authorize
+        store.resolve_approved_mapping = world.resolve
+        store.read_dataset_records = world.read
         try:
             yield world
         finally:
@@ -1806,7 +1901,10 @@ def sqlite_world() -> Any:
                 ustore.execute_tenant_scoped,
                 store.write_audit_event,
                 store.authorize_dataset_source_purpose,
+                store.resolve_approved_mapping,
+                store.read_dataset_records,
             ) = saved
+            shutil.rmtree(world.work_dir, ignore_errors=True)
     engine.dispose()
 
 
@@ -1870,6 +1968,361 @@ def part_s() -> None:
         saturation_cases(world)
     with sqlite_world() as world:
         unit_cases(world)
+    with sqlite_world() as world:
+        s_verified_content(world)
+
+
+def s_verified_content(world: World) -> None:
+    """FTF-0513-F1b: the store reads every record's content itself, from the verified version
+    through the dataset's own approved mapping, streamed into FTF-0513-F1's scan; the caller lists
+    positions, hashes, linkage keys and event times only, and any difference from the version is
+    `record_set_mismatch`."""
+    ds = standard_world(world)
+    a, b, d, h = ds["a"], ds["b"], ds["d"], ds["h"]
+    names = {f.name for f in fields(store.SourceRecord)}
+    check(
+        "F1B-NO-CONTENT",
+        f"SourceRecord carries no content: {sorted(names)}",
+        names
+        == {"batch_position", "record_sha256", "normalized_sha256", "group_keys", "event_time"},
+    )
+    try:
+        store.SourceRecord(  # type: ignore[call-arg]
+            batch_position=0, content={}, record_sha256="0" * 64, normalized_sha256="0" * 64
+        )
+        took_content = True
+    except TypeError:
+        took_content = False
+    check("F1B-NO-CONTENT", "a SourceRecord cannot be built with content", not took_content)
+
+    READER_CALLS.clear()
+    world.reads.clear()
+    base = world.propose("v-base", [a, b, d, h])
+    check("F1B-READ", "a proposal from listed records and stored content", base.version == 1)
+    resolves = [c for c in READER_CALLS if "purpose" in c]
+    reads = [c for c in READER_CALLS if "mapping" in c]
+    by_id = {x.id: x for x in (a, b, d, h)}
+    check(
+        "F1B-READ",
+        "each source's approved mapping is resolved for its own purpose, held-out included, "
+        "with the caller's storage",
+        sorted(c["dataset_id"] for c in resolves) == sorted(by_id)
+        and all(
+            c["purpose"] == by_id[c["dataset_id"]].purpose
+            and c["include_held_out"] is True
+            and c["storage"] is world.storage
+            and c["project_id"] == _PROJECT
+            for c in resolves
+        ),
+    )
+    check(
+        "F1B-READ",
+        "each source is read once, through the resolved mapping, in the scan's (dataset id) order",
+        world.reads == sorted(by_id, key=str)
+        and all(c["mapping"] is _MAPPING_OF[0] and c["storage"] is world.storage for c in reads),
+    )
+    check(
+        "F1B-READ",
+        "the scan's work directory is left empty",
+        list(world.work_dir.iterdir()) == [],
+    )
+
+    # The content comes from the version, not the caller: give the held-out record a near copy
+    # of the development record in storage only. The caller's listed records are unchanged
+    # (same hashes); the scan finds the copy anyway.
+    d0 = long_record(str(d.id), 0)
+    world.plant(d, 0, d0)
+    near = variant(d0, "zzzzzz")
+    stored_h0 = world.stored[h.id][0]
+    world.stored[h.id][0] = (near[0], stored_h0[1], stored_h0[2])
+    seen = world.propose("v-stored", [a, b, d, h])
+    world.stored[h.id][0] = stored_h0
+    unseen = world.propose("v-stored-off", [a, b, d, h])
+    near_methods = {"embedding", "token_jaccard", "char_ngram"}
+
+    def near_found(m: Any) -> list[str]:
+        return sorted({f["method"] for f in m.leakage_report["findings"]} & near_methods)
+
+    check(
+        "F1B-READ",
+        "the scan reads the stored content: a near copy present only in storage is found "
+        f"({seen.leakage_status}, {near_found(seen)}), and not once storage holds the "
+        f"original ({unseen.leakage_status}, {near_found(unseen)})",
+        seen.leakage_status == "leakage_found"
+        and near_found(seen) != []
+        and near_found(unseen) == [],
+    )
+
+    other = sha("another record")
+    first = world.records[b.id][0]
+    extra = store.SourceRecord(
+        batch_position=len(world.records[b.id]), record_sha256=other, normalized_sha256=other
+    )
+    for label, sources in (
+        (
+            "a listed record_sha256 the version does not have",
+            [replace(first, record_sha256=other), *world.records[b.id][1:]],
+        ),
+        (
+            "a listed normalized_sha256 the version does not have",
+            [replace(first, normalized_sha256=other), *world.records[b.id][1:]],
+        ),
+        ("a record of the version left out", list(world.records[b.id][1:])),
+        ("a listed position the version does not have", [*world.records[b.id], extra]),
+    ):
+        refuses(
+            world,
+            label,
+            "record_set_mismatch",
+            lambda srcs=tuple(sources): world.propose(
+                "v-mismatch",
+                [a, d, h],
+                sources=[
+                    world.source(a),
+                    store.SplitSourceInput(b.id, srcs),
+                    world.source(d),
+                    world.source(h),
+                ],
+            ),
+            "F1B-MISMATCH",
+        )
+
+    # The version changed under the caller: a record's stored hashes, or one record more.
+    kept_b = world.stored[b.id][3]
+    world.stored[b.id][3] = (kept_b[0], other, kept_b[2])
+    refuses(
+        world,
+        "the stored version's record_sha256 differs from the listed one",
+        "record_set_mismatch",
+        lambda: world.propose("v-changed", [a, b, d, h]),
+        "F1B-MISMATCH",
+    )
+    world.stored[b.id][3] = (kept_b[0], kept_b[1], other)
+    refuses(
+        world,
+        "the stored version's normalized_sha256 differs from the listed one",
+        "record_set_mismatch",
+        lambda: world.propose("v-changed", [a, b, d, h]),
+        "F1B-MISMATCH",
+    )
+    world.stored[b.id][3] = kept_b
+    world.stored[b.id][len(world.records[b.id])] = World.entry("late", 0)
+    refuses(
+        world,
+        "the stored version has a record the caller did not list",
+        "record_set_mismatch",
+        lambda: world.propose("v-changed", [a, b, d, h]),
+        "F1B-MISMATCH",
+    )
+    del world.stored[b.id][len(world.records[b.id])]
+    # A sealed (held-out) source is checked the same way.
+    held0 = world.records[h.id][0]
+    refuses(
+        world,
+        "a held-out source's listed hash differs from its version",
+        "record_set_mismatch",
+        lambda: world.propose(
+            "v-held",
+            [a, b, d],
+            sources=[
+                world.source(a),
+                world.source(b),
+                world.source(d),
+                store.SplitSourceInput(
+                    h.id, (replace(held0, record_sha256=other), *world.records[h.id][1:])
+                ),
+            ],
+        ),
+        "F1B-MISMATCH",
+    )
+
+    # An excluded position is still part of the version: it must be listed (and is not placed).
+    excl = world.dataset("v-excl", "training", 8, ds["conn"], report=False)
+    world.exclude(world.report(excl), excl, (2,))
+    refuses(
+        world,
+        "an excluded record left out of the list",
+        "record_set_mismatch",
+        lambda: world.propose(
+            "v-excl",
+            [excl, d, h],
+            sources=[
+                store.SplitSourceInput(
+                    excl.id, tuple(r for r in world.records[excl.id] if r.batch_position != 2)
+                ),
+                world.source(d),
+                world.source(h),
+            ],
+        ),
+        "F1B-MISMATCH",
+    )
+    # Its hashes are checked like any other record's, though it is never scanned or placed.
+    refuses(
+        world,
+        "an excluded record listed with a hash the version does not have",
+        "record_set_mismatch",
+        lambda: world.propose(
+            "v-excl",
+            [excl, d, h],
+            sources=[
+                store.SplitSourceInput(
+                    excl.id,
+                    tuple(
+                        replace(r, record_sha256=other) if r.batch_position == 2 else r
+                        for r in world.records[excl.id]
+                    ),
+                ),
+                world.source(d),
+                world.source(h),
+            ],
+        ),
+        "F1B-MISMATCH",
+    )
+    refuses(
+        world,
+        "an excluded record listed with a normalized hash the version does not have",
+        "record_set_mismatch",
+        lambda: world.propose(
+            "v-excl",
+            [excl, d, h],
+            sources=[
+                store.SplitSourceInput(
+                    excl.id,
+                    tuple(
+                        replace(r, normalized_sha256=other) if r.batch_position == 2 else r
+                        for r in world.records[excl.id]
+                    ),
+                ),
+                world.source(d),
+                world.source(h),
+            ],
+        ),
+        "F1B-MISMATCH",
+    )
+    listed = world.propose("v-excl", [excl, d, h])
+    placed = {
+        r.batch_position
+        for r in world.session.query(store.DatasetSplitAssignment).filter_by(
+            manifest_id=listed.id, source_dataset_id=excl.id
+        )
+    }
+    check(
+        "F1B-MISMATCH",
+        f"control: with the excluded record listed the proposal stands, unplaced: {sorted(placed)}",
+        placed == set(range(8)) - {2},
+    )
+
+    # No approved mapping (and the mapping store's other refusals); a version that cannot be
+    # opened or does not verify.
+    for refusal, code in (
+        ("mapping_not_found", "mapping_not_approved"),
+        ("mapping_reapproval_required", "mapping_not_approved"),
+        ("mapping_tampered", "mapping_not_approved"),
+        ("dataset_not_found", "dataset_not_found"),
+        ("purpose_not_authorized", "purpose_not_authorized"),
+    ):
+        world.mapping_refusal[h.id] = refusal
+        world.reads.clear()
+        refuses(
+            world,
+            f"the mapping store refuses the source's mapping ({refusal})",
+            code,
+            lambda: world.propose("v-unmapped", [a, b, d, h]),
+            "F1B-READ",
+        )
+        check("F1B-READ", f"no version was read before that refusal ({refusal})", world.reads == [])
+    world.mapping_refusal.clear()
+    world.unreadable[d.id] = DatasetRecordReadError("source_unreadable")
+    refuses(
+        world,
+        "a version the reader cannot open",
+        "source_unreadable",
+        lambda: world.propose("v-unreadable", [a, b, d, h]),
+        "F1B-READ",
+    )
+    world.unreadable[d.id] = ImportAborted("failed", "source_changed")
+    refuses(
+        world,
+        "a version that does not verify at the end of its stream",
+        "source_unreadable",
+        lambda: world.propose("v-unreadable", [a, b, d, h]),
+        "F1B-READ",
+    )
+    world.unreadable.clear()
+
+    # The scan's own inputs.
+    shared = Path(tempfile.gettempdir())
+    for label, over in (
+        ("storage that is not a DatasetObjectStorage", {"storage": object()}),
+        ("a work_dir that is a string", {"work_dir": str(world.work_dir)}),
+        ("scan_processes 0", {"scan_processes": 0}),
+        ("scan_processes 65", {"scan_processes": 65}),
+        ("scan_processes True", {"scan_processes": True}),
+    ):
+        refuses(
+            world,
+            label,
+            "invalid_request",
+            lambda over=over: world.propose("v-scan", [a, b, d, h], **over),
+            "F1B-SCAN",
+            early=True,
+        )
+    for label, over in (
+        ("scan_processes 0", {"scan_processes": 0}),
+        ("a work_dir that is a string", {"work_dir": str(world.work_dir)}),
+    ):
+        refuses(
+            world,
+            f"legacy migration: {label}",
+            "invalid_request",
+            lambda over=over: store.migrate_legacy_split_manifest(
+                world.session,
+                _CTX,
+                project_id=_PROJECT,
+                name="v-legacy-scan",
+                legacy=ism.LegacyThreeSplitManifest(
+                    "l",
+                    ((f"{a.id}:0", "train", "g0"),),
+                    ism.compute_legacy_sha256("l", ((f"{a.id}:0", "train", "g0"),)),
+                ),
+                sources=[world.source(a)],
+                development_dataset_id=None,
+                prior_sources=(),
+                route=ROUTE,
+                normalization_version="text-normalization-v1",
+                tokenizer_identity=None,
+                actor=ADMIN,
+                storage=over.get("storage", world.storage),
+                work_dir=over.get("work_dir", world.work_dir),
+                scan_processes=over.get("scan_processes", 1),
+                now=_NOW,
+            ),
+            "F1B-SCAN",
+            early=True,
+        )
+    for bound, accepted in ((1, True), (64, True), (65, False), (0, False)):
+        try:
+            store._validate_scan(world.storage, world.work_dir, bound)
+            took = True
+        except store.SplitManifestError:
+            took = False
+        check("F1B-SCAN", f"scan_processes {bound} accepted: {took}", took is accepted)
+    refuses(
+        world,
+        "the shared system temp directory as work_dir",
+        "invalid_request",
+        lambda: world.propose("v-scan", [a, b, d, h], work_dir=shared),
+        "F1B-SCAN",
+    )
+    two = world.propose("v-two", [a, b, d, h], scan_processes=2)
+    one = world.propose("v-one", [a, b, d, h])
+    check(
+        "F1B-SCAN",
+        "scan_processes=2 gives the same leakage report as 1",
+        two.leakage_report_sha256 == one.leakage_report_sha256
+        and two.leakage_report == one.leakage_report,
+    )
+    check("F1B-SCAN", "the work directory is left empty", list(world.work_dir.iterdir()) == [])
 
 
 def standard_world(world: World) -> dict[str, Any]:
@@ -2016,7 +2469,7 @@ def s_golden(world: World) -> None:
     leak = [
         LeakageRecord(
             f"{x.id}:{r.batch_position}",
-            r.content,
+            world.content(x.id, r.batch_position),
             r.record_sha256,
             r.normalized_sha256,
             r.group_keys,
@@ -2036,7 +2489,8 @@ def s_golden(world: World) -> None:
         "ACC-FREEZE-REPORT",
         "no record content is stored in the leakage report or the audit row",
         all(
-            r.content["messages"][0]["content"][0]["text"] not in json.dumps(m1.leakage_report)
+            world.content(a.id, r.batch_position)["messages"][0]["content"][0]["text"]
+            not in json.dumps(m1.leakage_report)
             for r in world.records[a.id]
         )
         and "record_id" not in json.dumps(world.audit.events[0]["details"]),
@@ -2359,10 +2813,12 @@ def s_refusals(world: World) -> None:
             },
         ),
         (
-            "record content that is not a mapping",
+            "a normalized hash that is not hex",
             {
                 "sources": [
-                    store.SplitSourceInput(b.id, (replace(world.records[b.id][0], content=["x"]),))
+                    store.SplitSourceInput(
+                        b.id, (replace(world.records[b.id][0], normalized_sha256="F" * 64),)
+                    )
                 ]
             },
         ),
@@ -2842,7 +3298,11 @@ def prior_for(world: World, manifest: Any) -> tuple[Any, ...]:
             src = world.records[r.source_dataset_id][r.batch_position]
             leak.append(
                 LeakageRecord(
-                    r.record_id, src.content, r.record_sha256, r.normalized_sha256, src.group_keys
+                    r.record_id,
+                    world.content(r.source_dataset_id, r.batch_position),
+                    r.record_sha256,
+                    r.normalized_sha256,
+                    src.group_keys,
                 )
             )
         out.append(
@@ -2856,21 +3316,20 @@ def prior_for(world: World, manifest: Any) -> tuple[Any, ...]:
     return tuple(out)
 
 
-def long_record(prefix: str, position: int) -> store.SourceRecord:
+def long_record(prefix: str, position: int) -> tuple[dict[str, Any], str, str]:
     text_value = " ".join(sha(f"{prefix}-{position}-{i}")[:6] for i in range(40))
-    return World.record(prefix, position, text_value)
+    return World.entry(prefix, position, text_value)
 
 
-def variant(record: store.SourceRecord, tag: str) -> store.SourceRecord:
-    words = record.content["messages"][0]["content"][0]["text"].rsplit(" ", 1)[0] + f" {tag}"
-    return replace(
-        record,
-        content={
+def variant(entry: tuple[dict[str, Any], str, str], tag: str) -> tuple[dict[str, Any], str, str]:
+    words = entry[0]["messages"][0]["content"][0]["text"].rsplit(" ", 1)[0] + f" {tag}"
+    return (
+        {
             "messages": [{"role": "user", "content": [{"type": "text", "text": words}]}],
             "metadata": {},
         },
-        record_sha256=sha(f"raw-variant-{tag}"),
-        normalized_sha256=sha(f"norm-variant-{tag}"),
+        sha(f"raw-variant-{tag}"),
+        sha(f"norm-variant-{tag}"),
     )
 
 
@@ -2880,8 +3339,8 @@ def s_review(world: World) -> None:
     # A review_required finding: a near duplicate across development and final.
     d = world.dataset("sem-dev", "candidate_development", 4, conn)
     h = world.dataset("sem-held", "held_out_evaluation", 4, conn)
-    world.records[d.id] = (long_record(str(d.id), 0), *world.records[d.id][1:])
-    world.records[h.id] = (variant(world.records[d.id][0], "zzzzzz"), *world.records[h.id][1:])
+    world.plant(d, 0, long_record(str(d.id), 0))
+    world.plant(h, 0, variant(world.stored[d.id][0], "zzzzzz"))
     semantic = world.propose("c-sem", [a, d, h])
     findings = semantic.leakage_report["findings"]
     check(
@@ -2981,10 +3440,7 @@ def s_review(world: World) -> None:
     fresh_world = world
     d2 = fresh_world.dataset("blk-dev", "candidate_development", 4, conn)
     h2 = fresh_world.dataset("blk-held", "held_out_evaluation", 4, conn)
-    fresh_world.records[h2.id] = (
-        replace(fresh_world.records[d2.id][0], batch_position=0),
-        *fresh_world.records[h2.id][1:],
-    )
+    fresh_world.plant(h2, 0, fresh_world.stored[d2.id][0])
     prior = prior_for(world, locked)
     blocking = world.propose("c-block", [a, d2, h2], prior_sources=prior)
     check(
@@ -3196,9 +3652,8 @@ def saturation_cases(world: World) -> None:
 
     def manifest_for(count: int) -> store.DatasetSplitManifest:
         train = world.dataset(f"sat-train-{count}", "training", count, conn)
-        world.records[train.id] = tuple(
-            world.record(str(train.id), i, f"{base} variant{i}") for i in range(count)
-        )
+        for i in range(count):
+            world.plant(train, i, World.entry(str(train.id), i, f"{base} variant{i}"))
         return world.propose(
             f"sat-{count}",
             [
@@ -3523,6 +3978,8 @@ def s_legacy(world: World) -> None:
             "normalization_version": "text-normalization-v1",
             "tokenizer_identity": None,
             "actor": ADMIN,
+            "storage": world.storage,
+            "work_dir": world.work_dir,
             "now": _NOW,
         }
         kwargs.update(over)
@@ -4688,8 +5145,8 @@ def standard_world_2(world: World) -> dict[str, Any]:
     a = world.dataset("sem-train", "training", 40, conn)
     d = world.dataset("sem-dev", "candidate_development", 4, conn)
     h = world.dataset("sem-held", "held_out_evaluation", 4, conn)
-    world.records[d.id] = (long_record(str(d.id), 0), *world.records[d.id][1:])
-    world.records[h.id] = (variant(world.records[d.id][0], "zzzzzz"), *world.records[h.id][1:])
+    world.plant(d, 0, long_record(str(d.id), 0))
+    world.plant(h, 0, variant(world.stored[d.id][0], "zzzzzz"))
     return {"a": a, "d": d, "h": h}
 
 

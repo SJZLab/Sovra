@@ -1,8 +1,9 @@
 """FTF-0513-F1 heavy run: the streaming split leakage scan against the in-memory scan at full
 size, its memory at two sizes and its time at N.
 
-    --equivalence      every FTF-0518 test and every FTF-0519-P1 test, with each
-                       `detect_split_leakage` call also run through the streaming scan
+    --equivalence      every FTF-0518 test, with each `detect_split_leakage` call also run
+                       through the streaming scan, and every FTF-0519-P1 test, with each store
+                       scan (the store's verified stream, FTF-0513-F1b) also run in memory
                        (same report and `report_sha256`, or the same error), both proofs green.
     --planted N        a seeded corpus of N records with planted cross-role near-duplicates:
                        the streaming report equals the in-memory one.
@@ -27,8 +28,10 @@ Run: `uv run python3 tests/performance/split_leakage_streaming_test.py --equival
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import hashlib
 import json
+import multiprocessing as mp
 import os
 import random
 import resource
@@ -62,6 +65,14 @@ SCAN_TRACED_SLACK_BYTES = 8 << 20
 SCAN_RSS_CEILING_BYTES = 128 << 20  # declared: coarse RSS ceiling of the scan after verification
 VERIFY_RATIO_LIMIT = 2.5  # declared: verify_manifest's peak over the manifest's own size
 WORKER_SLACK_BYTES = 8 << 20  # declared: a worker process may peak this much higher
+# Per-record bounds on the scan's phases, where the worker read-ahead window (the noise in the
+# whole-scan peak) is not in play, tight enough that a compact O(N) array (4 B per record) fails:
+# what pass 1 leaves allocated when pass 2 starts, and pass 3's peak above its entry, whose only
+# declared O(N) term is the partner counter: a 4-byte array per record built from a 4-byte zero
+# buffer (`array("I", bytes(4 * total))`), so 8 B per record at its peak (measured 6.5 B per added
+# record at 10k vs 200k; a second compact array in pass 3 measured 10.8 B and fails).
+PASS1_RETAINED_BYTES_PER_RECORD = 1.0
+SEMANTIC_BYTES_PER_RECORD = 8.0 + 1.0
 BUCKET_MEMBER_BYTES = 620  # declared: the scan's memory per member of the current bucket
 TIME_RATIO_LIMIT = 1.2  # declared: time per record at 10x the records may grow at most 20%
 FAILURES: list[str] = []
@@ -76,6 +87,36 @@ def check(criterion_id: str, description: str, condition: bool) -> None:
 # ----------------------------------------------------------------------------- equivalence
 
 
+class StoreComparator:
+    """Stands in for the store's `detect_split_leakage_streaming`: the records are collected
+    from the store's verified stream (a refusal raised by that stream propagates), and the
+    in-memory scan and the streaming scan both run on them in this run's private directory; any
+    difference is recorded. The store then gets the real call's own outcome with its own
+    `work_dir` and `processes` (so a work_dir the scan refuses is still refused)."""
+
+    def __init__(self, work: Path) -> None:
+        self.work = work
+        self.calls = 0
+        self.differences: list[str] = []
+
+    def __call__(
+        self, manifest: Any, records: Any, *, work_dir: Path, processes: int, **kwargs: Any
+    ) -> sl.LeakageReport:
+        items = list(records)
+        want = proof.outcome(lambda: proof._IN_MEMORY(manifest, items, **kwargs))
+        got = proof.outcome(
+            lambda: ss.detect_split_leakage_streaming(
+                manifest, iter(items), work_dir=self.work, processes=processes, **kwargs
+            )
+        )
+        if got != want:
+            self.differences.append(f"{proof.summary(want)} != {proof.summary(got)}")
+        self.calls += 1
+        return ss.detect_split_leakage_streaming(
+            manifest, iter(items), work_dir=work_dir, processes=processes, **kwargs
+        )
+
+
 def equivalence(work: Path) -> dict[str, Any]:
     out: dict[str, Any] = {}
     with proof.comparing(work) as comparator:
@@ -88,21 +129,27 @@ def equivalence(work: Path) -> dict[str, Any]:
     )
     out["ftf_0518"] = {"calls": comparator.calls, "differences": comparator.differences}
 
-    # FTF-0519-P1 drives the store, which imports `detect_split_leakage` by name, so the
-    # comparator is installed before either is imported: every store scan also runs streaming.
-    comparator = proof.Comparator(work)
-    sl.detect_split_leakage = comparator
-    try:
-        import test_ftf_0519_p1 as t19  # noqa: PLC0415
+    # FTF-0519-P1 drives the store, which (FTF-0513-F1b) streams each source's verified version
+    # into `detect_split_leakage_streaming`, imported by name. The comparator replaces that name:
+    # each store scan's records are collected from the store's own verified stream, then scanned
+    # both ways (a stream that refuses mid-read is the store's refusal, not a scan, and is passed
+    # through).
+    import test_ftf_0519_p1 as t19  # noqa: PLC0415
 
+    from app.datasets import dataset_split_manifest_store as store  # noqa: PLC0415
+
+    store_comparator = StoreComparator(work)
+    streaming = store.detect_split_leakage_streaming
+    setattr(store, "detect_split_leakage_streaming", store_comparator)  # noqa: B010 -- hook
+    try:
         try:
             t19.main()
             passed = True
         except SystemExit as exc:
             passed = exc.code in (0, None)
     finally:
-        sl.detect_split_leakage = proof._IN_MEMORY
-    calls, differences = comparator.calls, comparator.differences
+        store.detect_split_leakage_streaming = streaming
+    calls, differences = store_comparator.calls, store_comparator.differences
     check("EQUAL-0519", "the FTF-0519-P1 proof passes under comparison", passed)
     check(
         "EQUAL-0519",
@@ -277,12 +324,22 @@ class WorkerPeaks(threading.Thread):
     """The largest VmHWM of this process's children (the worker processes) while it runs.
     Read from each child's own /proc status: its high-water mark since exec. (The children's
     `ru_maxrss` is no use here: Linux carries the parent's RSS at fork into it, so it grows with
-    the caller's manifest, not with anything the workers hold.)"""
+    the caller's manifest, not with anything the workers hold.)
+
+    Fail closed: every child counts except one still in the window between fork (vfork) and
+    exec, when it has the parent's memory and so the parent's VmHWM (a full-scope CI run once
+    read 304 MiB at 200k records that way). Such a child still has the parent's command line,
+    read before and after its status, so only a child whose command line is the parent's, or
+    changed between the two reads, is skipped. A pool worker after exec, the resource tracker
+    and any other child count. `spawn_workers` holds the children seen as multiprocessing
+    spawn workers (the start method the scan uses; `measure` asserts it)."""
 
     def __init__(self) -> None:
         super().__init__(daemon=True)
         self.peak = 0
+        self.spawn_workers: set[str] = set()
         self.done = threading.Event()
+        self.parent_argv = Path("/proc/self/cmdline").read_bytes()
 
     def run(self) -> None:
         while not self.done.wait(0.2):
@@ -293,9 +350,15 @@ class WorkerPeaks(threading.Thread):
                     continue
                 for pid in pids:
                     try:
+                        before = Path(f"/proc/{pid}/cmdline").read_bytes()
                         status = Path(f"/proc/{pid}/status").read_text()
+                        after = Path(f"/proc/{pid}/cmdline").read_bytes()
                     except OSError:
                         continue
+                    if before != after or after == self.parent_argv:
+                        continue  # not yet exec'd: its memory is still the parent's
+                    if b"spawn_main" in after and b"--multiprocessing-fork" in after:
+                        self.spawn_workers.add(pid)
                     for line in status.splitlines():
                         if line.startswith("VmHWM:"):
                             self.peak = max(self.peak, int(line.split()[1]) * 1024)
@@ -324,7 +387,7 @@ def measure(
     verify_traced_peak = tracemalloc.get_traced_memory()[1] - manifest_bytes
     tracemalloc.stop()
     parts: dict[str, int] = {}
-    verify, findings = ss._verify_manifest, ss._findings
+    verify, findings, semantic = ss._verify_manifest, ss._findings, ss._semantic
 
     def timed_verify(checked: Any) -> None:
         start = _status("VmRSS")
@@ -336,13 +399,40 @@ def measure(
             tracemalloc.start()
 
     def sized_findings(scan: Any, *args: Any) -> Any:
+        if traced:  # what pass 1 left allocated (the read-ahead window has drained)
+            parts["pass1_retained_bytes"] = tracemalloc.get_traced_memory()[0]
         parts["largest_bucket"] = scan.db.execute(
             "SELECT coalesce(max(c), 0) FROM (SELECT count(*) AS c FROM band GROUP BY k)"
         ).fetchone()[0]
         return findings(scan, *args)
 
+    def phased_semantic(scan: Any, *args: Any) -> Any:
+        if not traced:
+            return semantic(scan, *args)
+        current, peak = tracemalloc.get_traced_memory()
+        parts["traced_peak_before_semantic"] = peak
+        tracemalloc.reset_peak()
+        try:
+            return semantic(scan, *args)
+        finally:
+            parts["semantic_peak_above_entry_bytes"] = tracemalloc.get_traced_memory()[1] - current
+
     setattr(ss, "_verify_manifest", timed_verify)  # noqa: B010 -- measurement hook
     setattr(ss, "_findings", sized_findings)  # noqa: B010 -- measurement hook
+    setattr(ss, "_semantic", phased_semantic)  # noqa: B010 -- measurement hook
+    # The start method the scan's pool is really created with (the worker-peak filter relies on
+    # spawned workers exec'ing; a pool that forks would never be measured).
+    pool_class = concurrent.futures.ProcessPoolExecutor
+    start_methods: list[str] = []
+
+    def recorded_pool(*args: Any, **kwargs: Any) -> Any:
+        context = kwargs.get("mp_context")
+        start_methods.append(
+            context.get_start_method() if context is not None else mp.get_start_method()
+        )
+        return pool_class(*args, **kwargs)
+
+    setattr(concurrent.futures, "ProcessPoolExecutor", recorded_pool)  # noqa: B010 -- hook
     workers = WorkerPeaks()
     workers.start()
     try:
@@ -362,10 +452,13 @@ def measure(
         baseline = parts.pop("after_verify_baseline")
         after_verify_peak = _status("VmHWM") - baseline
         if traced:
-            parts["after_verify_traced_peak_bytes"] = tracemalloc.get_traced_memory()[1]
+            parts["after_verify_traced_peak_bytes"] = max(
+                parts.pop("traced_peak_before_semantic", 0), tracemalloc.get_traced_memory()[1]
+            )
     finally:
         tracemalloc.stop()
-        ss._verify_manifest, ss._findings = verify, findings
+        ss._verify_manifest, ss._findings, ss._semantic = verify, findings, semantic
+        setattr(concurrent.futures, "ProcessPoolExecutor", pool_class)  # noqa: B010 -- hook
         worker_peak = workers.stop()
     found = {
         frozenset({f.record_id_a, f.record_id_b})
@@ -392,6 +485,8 @@ def measure(
         "verify_traced_peak_bytes": verify_traced_peak,
         "after_verify_peak_rss_bytes": after_verify_peak,
         "worker_peak_rss_bytes": worker_peak,
+        "pool_start_methods": start_methods,
+        "spawn_workers_seen": len(workers.spawn_workers),
         **parts,
     }
 
@@ -452,10 +547,32 @@ def memory(sizes: tuple[int, int], processes: int, work: Path) -> dict[str, Any]
             f"scan after verification, Python allocations (tracemalloc): {sizes[1]} records "
             f"peak {grow / 2**20:+.2f} MiB vs {sizes[0]} "
             f"({small['after_verify_traced_peak_bytes'] / 2**20:.2f} -> "
-            f"{large['after_verify_traced_peak_bytes'] / 2**20:.2f} MiB), declared slack "
-            f"{SCAN_TRACED_SLACK_BYTES / 2**20:.0f} MiB",
+            f"{large['after_verify_traced_peak_bytes'] / 2**20:.2f} MiB, "
+            f"{grow / (large['records'] - small['records']):+.1f} B per added record), "
+            f"declared slack {SCAN_TRACED_SLACK_BYTES / 2**20:.0f} MiB",
             grow < SCAN_TRACED_SLACK_BYTES,
         )
+        added = large["records"] - small["records"]
+        for key, limit, label in (
+            (
+                "pass1_retained_bytes",
+                PASS1_RETAINED_BYTES_PER_RECORD,
+                "what pass 1 leaves allocated when pass 2 starts",
+            ),
+            (
+                "semantic_peak_above_entry_bytes",
+                SEMANTIC_BYTES_PER_RECORD,
+                "pass 3's peak above its entry (declared: the partner counter, 8 B per record "
+                "at its allocation)",
+            ),
+        ):
+            per_record = (large[key] - small[key]) / added
+            check(
+                "MEMORY",
+                f"{label}: {per_record:+.2f} B per added record ({small[key] / 2**20:.2f} -> "
+                f"{large[key] / 2**20:.2f} MiB), limit {limit:.1f} B",
+                per_record <= limit,
+            )
         ceiling = max(r["after_verify_peak_rss_bytes"] for r in (small, large))
         check(
             "MEMORY",
@@ -464,6 +581,16 @@ def memory(sizes: tuple[int, int], processes: int, work: Path) -> dict[str, Any]
             f"{large['after_verify_peak_rss_bytes'] >> 20} MiB, ceiling "
             f"{SCAN_RSS_CEILING_BYTES >> 20} MiB",
             ceiling < SCAN_RSS_CEILING_BYTES,
+        )
+        check(
+            "MEMORY",
+            f"the scan's pool starts its workers with spawn (start methods "
+            f"{small['pool_start_methods']} / {large['pool_start_methods']}, spawned workers seen "
+            f"{small['spawn_workers_seen']} / {large['spawn_workers_seen']} of {processes})",
+            all(
+                run["pool_start_methods"] == ["spawn"] and run["spawn_workers_seen"] >= processes
+                for run in (small, large)
+            ),
         )
         worker_grow = large["worker_peak_rss_bytes"] - small["worker_peak_rss_bytes"]
         check(
@@ -493,6 +620,8 @@ def memory(sizes: tuple[int, int], processes: int, work: Path) -> dict[str, Any]
         "scan_traced_slack_bytes": SCAN_TRACED_SLACK_BYTES,
         "scan_rss_ceiling_bytes": SCAN_RSS_CEILING_BYTES,
         "verify_ratio_limit": VERIFY_RATIO_LIMIT,
+        "pass1_retained_bytes_per_record": PASS1_RETAINED_BYTES_PER_RECORD,
+        "semantic_bytes_per_record": SEMANTIC_BYTES_PER_RECORD,
     }
 
 
@@ -507,7 +636,11 @@ def duplicates(sizes: tuple[int, int], work: Path) -> dict[str, Any]:
             f"{run.get('records')} copies across roles: {run.get('status')}/"
             f"{run.get('reason_code')}, {run.get('findings')} findings, peak "
             f"{int(run.get('scan_peak_rss_bytes', 0)) >> 20} MiB",
-            run.get("findings") == sl.DEFAULT_MAX_FINDINGS,  # the walk stopped at the limit
+            run.get("findings") == sl.DEFAULT_MAX_FINDINGS  # the walk stopped at the limit
+            # the route is blocked on purpose (only the hash methods run): a change in route
+            # semantics shows here
+            and (run.get("status"), run.get("reason_code"))
+            == ("blocked", "security_profile_route_blocked"),
         )
     if "scan_peak_rss_bytes" in small and "scan_peak_rss_bytes" in large:
         grow = large["scan_peak_rss_bytes"] - small["scan_peak_rss_bytes"]

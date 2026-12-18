@@ -40,6 +40,7 @@ import json
 import sys
 import uuid
 from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
 from http.client import HTTPException
 from pathlib import Path
 from types import SimpleNamespace
@@ -135,6 +136,7 @@ class FakeStore:
         self.gate_error: str | None = None
         self.tools = "verified"
         self.qualify_answer: str | None = None
+        self.withdraw_answer = False
         for name, value in over.items():
             setattr(self, name, value)
 
@@ -170,8 +172,9 @@ class FakeStore:
         self.calls.append(("qualify", (staging_id, fields)))
         return self.qualify_answer
 
-    def withdraw(self, project_id: Any, staging_id: Any) -> None:
-        self.calls.append(("withdraw", (project_id, staging_id)))
+    def withdraw(self, project_id: Any, staging_id: Any, *, interrupt_after: Any) -> bool:
+        self.calls.append(("withdraw", (project_id, staging_id, interrupt_after)))
+        return self.withdraw_answer
 
     def names(self) -> list[str]:
         return [name for name, _ in self.calls]
@@ -309,6 +312,51 @@ def part_a_stage() -> None:
             "alias_not_staging_namespace",
         ),
         (
+            "a degenerate staging alias 'sovra-staging/'",
+            {"alias": "sovra-staging/"},
+            "staging_alias_invalid",
+        ),
+        (
+            "a degenerate staging alias 'sovra-staging//x'",
+            {"alias": "sovra-staging//x"},
+            "staging_alias_invalid",
+        ),
+        (
+            "a degenerate staging alias 'sovra-staging/x/'",
+            {"alias": "sovra-staging/x/"},
+            "staging_alias_invalid",
+        ),
+        (
+            "a degenerate staging alias 'sovra-staging/.x'",
+            {"alias": "sovra-staging/.x"},
+            "staging_alias_invalid",
+        ),
+        (
+            "a degenerate staging alias 'sovra-staging/-x'",
+            {"alias": "sovra-staging/-x"},
+            "staging_alias_invalid",
+        ),
+        (
+            "a degenerate staging alias 'sovra-staging/x//y'",
+            {"alias": "sovra-staging/x//y"},
+            "staging_alias_invalid",
+        ),
+        (
+            "a degenerate staging alias 'sovra-staging/X'",
+            {"alias": "sovra-staging/X"},
+            "staging_alias_invalid",
+        ),
+        (
+            "a degenerate staging alias 'sovra-staging/x y'",
+            {"alias": "sovra-staging/x y"},
+            "staging_alias_invalid",
+        ),
+        (
+            "a degenerate staging alias 'sovra-staging/x\n'",
+            {"alias": "sovra-staging/x\n"},
+            "staging_alias_invalid",
+        ),
+        (
             "an alias with the namespace's name but not its separator",
             {"alias": "sovra-stagingx/1"},
             "alias_not_staging_namespace",
@@ -323,7 +371,11 @@ def part_a_stage() -> None:
             and store.writes() == []
             and not seen["chat"]
             and outcome.alias
-            == (store.binding_row.alias if code == "alias_not_staging_namespace" else None),
+            == (
+                store.binding_row.alias
+                if code in ("alias_not_staging_namespace", "staging_alias_invalid")
+                else None
+            ),
         )
     store = FakeStore()
     run_stage(store)
@@ -334,6 +386,15 @@ def part_a_stage() -> None:
         and store.calls[0][1] == (store.project, store.deployment_id)
         and store.calls[2][1] == (store.deployment_id, store.binding_id),
     )
+
+    for alias in ("sovra-staging/a", "sovra-staging/0", "sovra-staging/acme-1/b.c-d_e", ALIAS):
+        store = FakeStore()
+        store.binding_row = SimpleNamespace(**{**vars(store.binding_row), "alias": alias})
+        outcome, _ = run_stage(store)
+        check(
+            f"A: a staging alias that names something ({alias!r}) qualifies",
+            outcome.status == "QUALIFIED",
+        )
 
     # the happy path
     store = FakeStore()
@@ -686,15 +747,39 @@ def part_a_stage() -> None:
         "A: unstage withdraws that staging in that project and answers WITHDRAWN",
         outcome.ok
         and outcome.to_dict() == {"status": "WITHDRAWN", "staging_id": str(store.staging)}
-        and store.calls == [("withdraw", (store.project, store.staging))],
+        and store.calls == [("withdraw", (store.project, store.staging, sd.STAGE_INTERRUPT_AFTER))],
     )
     check(
-        "A: only QUALIFIED and WITHDRAWN are ok",
+        "A: a stage's interruption bound is longer than any one stage (30 minutes)",
+        sd.STAGE_INTERRUPT_AFTER == timedelta(minutes=30),
+    )
+    store = FakeStore(withdraw_answer=True)
+    outcome = sd.unstage(
+        store=store, project_id=store.project, staging_id=store.staging,
+        interrupt_after=timedelta(seconds=5),
+    )  # fmt: skip
+    check(
+        "A: unstage of a staging a stage left behind answers INTERRUPTED stage_interrupted, ok, with the bound asked",
+        outcome.ok
+        and outcome.to_dict()
+        == {"status": "INTERRUPTED", "code": "stage_interrupted", "staging_id": str(store.staging)}
+        and store.calls == [("withdraw", (store.project, store.staging, timedelta(seconds=5)))],
+    )
+    check(
+        "A: only QUALIFIED, WITHDRAWN and INTERRUPTED are ok",
         [
             sd.StagingOutcome(s).ok
-            for s in ("QUALIFIED", "WITHDRAWN", "FAILED", "BLOCKED", "REFUSED", "qualified")
+            for s in (
+                "QUALIFIED",
+                "WITHDRAWN",
+                "INTERRUPTED",
+                "FAILED",
+                "BLOCKED",
+                "REFUSED",
+                "qualified",
+            )
         ]
-        == [True, True, False, False, False, False],
+        == [True, True, True, False, False, False, False],
     )
 
 
@@ -873,7 +958,37 @@ def part_b_gateway_chat() -> None:
                 {"choices": [{"message": {"role": "Assistant ", "content": "ok"}}]}
             ).encode(),
         ),
+        (
+            "an assistant message with null content",
+            json.dumps({"choices": [{"message": {"role": "assistant", "content": None}}]}).encode(),
+        ),
+        (
+            "an assistant message with empty content",
+            json.dumps({"choices": [{"message": {"role": "assistant", "content": ""}}]}).encode(),
+        ),
+        (
+            "an assistant message with blank content",
+            json.dumps(
+                {"choices": [{"message": {"role": "assistant", "content": " \n\t"}}]}
+            ).encode(),
+        ),
+        (
+            "an assistant message without content",
+            json.dumps({"choices": [{"message": {"role": "assistant"}}]}).encode(),
+        ),
+        (
+            "an assistant message whose content is a list",
+            json.dumps(
+                {"choices": [{"message": {"role": "assistant", "content": ["ok"]}}]}
+            ).encode(),
+        ),
         ("an answer that is not JSON", b"ok"),
+        (
+            "an assistant message of whitespace only",
+            json.dumps(
+                {"choices": [{"message": {"role": "assistant", "content": "\u2003\u00a0"}}]}
+            ).encode(),
+        ),
         ("an answer that is a JSON list", b"[]"),
         ("an answer that is not UTF-8", b"\xff\xfe"),
     ):
@@ -1306,7 +1421,13 @@ def part_e_binding() -> None:
     }
     saved_attrs = {
         name: getattr(sdb, name)
-        for name in (*patches, "qualify_staging", "staging_of", "transition_staging")
+        for name in (
+            *patches,
+            "qualify_staging",
+            "staging_of",
+            "transition_staging",
+            "interrupt_staging",
+        )
     }
 
     def qualify(
@@ -1337,27 +1458,72 @@ def part_e_binding() -> None:
             and len(sessions) == 1,
         )
         transitions: list[Any] = []
+        interrupts: list[Any] = []
         sdb.transition_staging = lambda session, context, actor, **f: transitions.append(f)
+        sdb.interrupt_staging = lambda session, context, actor, **f: interrupts.append(f)
         other = uuid.uuid4()
         staging_id = uuid.uuid4()
+        bound = timedelta(minutes=7)
         for label, row, expected in (
             ("an unknown staging", None, "not_found"),
-            ("a staging of another project", SimpleNamespace(project_id=other), "not_found"),
+            (
+                "a staging of another project",
+                SimpleNamespace(project_id=other, state="qualified"),
+                "not_found",
+            ),
+            (
+                "a stuck staging of another project",
+                SimpleNamespace(project_id=other, state="staging"),
+                "not_found",
+            ),
         ):
             sdb.staging_of = lambda session, context, sid, _row=row: _row
             try:
-                store.withdraw(project, staging_id)
+                store.withdraw(project, staging_id, interrupt_after=bound)
                 got = None
             except ds.DeploymentStagingError as exc:
                 got = exc.code
-            check(f"E: withdraw refuses {label} ({got})", got == expected and transitions == [])
-        sdb.staging_of = lambda session, context, sid: SimpleNamespace(project_id=project)
-        store.withdraw(project, staging_id)
-        check(
-            "E: withdraw moves this project's staging qualified -> withdrawn",
-            transitions
-            == [{"staging_id": staging_id, "observed": "qualified", "state": "withdrawn"}],
+            check(
+                f"E: withdraw refuses {label} ({got})",
+                got == expected and transitions == [] and interrupts == [],
+            )
+        sdb.staging_of = lambda session, context, sid: SimpleNamespace(
+            project_id=project, state="qualified"
         )
+        got = store.withdraw(project, staging_id, interrupt_after=bound)
+        check(
+            "E: withdraw moves this project's qualified staging qualified -> withdrawn",
+            got is False
+            and transitions
+            == [{"staging_id": staging_id, "observed": "qualified", "state": "withdrawn"}]
+            and interrupts == [],
+        )
+        for state in ("created", "staging"):
+            transitions.clear()
+            interrupts.clear()
+            sdb.staging_of = lambda session, context, sid, _s=state: SimpleNamespace(
+                project_id=project, state=_s
+            )
+            got = store.withdraw(project, staging_id, interrupt_after=bound)
+            check(
+                f"E: withdraw of a {state} staging interrupts it with the asked bound, never withdraws",
+                got is True
+                and interrupts == [{"staging_id": staging_id, "older_than": bound}]
+                and transitions == [],
+            )
+        for state in ("failed", "blocked", "withdrawn", "Staging"):
+            transitions.clear()
+            interrupts.clear()
+            sdb.staging_of = lambda session, context, sid, _s=state: SimpleNamespace(
+                project_id=project, state=_s
+            )
+            store.withdraw(project, staging_id, interrupt_after=bound)
+            check(
+                f"E: withdraw of a {state!r} staging never interrupts it (the conditional qualified -> withdrawn decides)",
+                interrupts == []
+                and transitions
+                == [{"staging_id": staging_id, "observed": "qualified", "state": "withdrawn"}],
+            )
     finally:
         for name, value in saved_attrs.items():
             setattr(sdb, name, value)
@@ -1705,15 +1871,42 @@ def part_f_cli() -> None:
         f"F: `serving unstage` withdraws the asked staging, exit 0 ({code}, {answer})",
         code == 0
         and answer == {"status": "WITHDRAWN", "staging_id": str(store.staging)}
-        and store.calls[-1] == ("withdraw", (store.project, store.staging)),
+        and store.calls[-1]
+        == ("withdraw", (store.project, store.staging, sd.STAGE_INTERRUPT_AFTER)),
     )
+
+    code, answer = cli_run(
+        ["serving", "unstage", *scope, "--staging-id", str(store.staging)],
+        **{**options, "staging_interrupt_after": timedelta(seconds=3)},
+    )
+    check(
+        "F: a proof's harness may set the interruption bound (never the command line)",
+        code == 0
+        and store.calls[-1] == ("withdraw", (store.project, store.staging, timedelta(seconds=3))),
+    )
+    store.withdraw_answer = True
+    code, answer = cli_run(
+        ["serving", "unstage", *scope, "--staging-id", str(store.staging)], **options
+    )
+    check(
+        f"F: `serving unstage` of a staging a stage left behind is INTERRUPTED, exit 0 ({code}, {answer})",
+        code == 0
+        and answer
+        == {"status": "INTERRUPTED", "code": "stage_interrupted", "staging_id": str(store.staging)},
+    )
+    store.withdraw_answer = False
+    code, _ = cli_run(
+        ["serving", "unstage", *scope, "--staging-id", str(store.staging), "--older-than", "1"],
+        **options,
+    )
+    check("F: the command line cannot set the interruption bound", code == cli.EXIT_USAGE)
 
     class Refusing(FakeStore):
         def __init__(self, error: Exception) -> None:
             super().__init__()
             self.error = error
 
-        def withdraw(self, project_id: Any, staging_id: Any) -> None:
+        def withdraw(self, project_id: Any, staging_id: Any, *, interrupt_after: Any) -> bool:
             raise self.error
 
     from app.litellm.connection_crud import ConnectionNotFoundError
@@ -1855,6 +2048,107 @@ def part_f_cli() -> None:
     )
 
 
+# --- H ---------------------------------------------------------------------------------------------
+
+
+class Clock:
+    """The database clock's answer to `SELECT now()`."""
+
+    def __init__(self, value: datetime) -> None:
+        self.value = value
+        self.rowcount = 1
+
+    def scalar_one(self) -> datetime:
+        return self.value
+
+
+def part_h_interrupt() -> None:
+    d = p1.deployment()
+    b = p1.binding(d.id)
+    at = datetime(2026, 12, 18, 1, 0, tzinfo=UTC)
+    bound = timedelta(minutes=5)
+
+    def run(answers: list[Any], older_than: Any = bound) -> tuple[Any, list[str], list[str]]:
+        with doubles(answers) as (ran, audits):
+            got = p1.code_of(
+                ds.interrupt_staging,
+                Session(),
+                CTX,
+                ACTOR,
+                staging_id=uuid.uuid4(),
+                older_than=older_than,
+            )
+        return (
+            got,
+            [render(st).replace(" = ", "=") for _o, st in ran],
+            [a["action"] for a in audits],
+        )
+
+    got, sql, audits = run(
+        [
+            Result(staged(d, b, updated_at=at)),
+            Clock(at + bound + timedelta(seconds=1)),
+            Result(rowcount=1),
+        ]
+    )
+    check(
+        f"H: a staging unchanged for longer than the bound becomes failed stage_interrupted ({got})",
+        got is None
+        and sql[0].rstrip().endswith("FOR UPDATE")
+        and "deployment_stagings" in sql[0]
+        and f"organization_id='{ORG}'" in sql[0]
+        and sql[1].startswith("SELECT clock_timestamp()")
+        and "SET state='failed'" in sql[2]
+        and "failure_code='stage_interrupted'" in sql[2]
+        and "deployment_stagings.state='staging'" in sql[2]
+        and audits == ["deployment_staging.failed"],
+    )
+    got, sql, audits = run(
+        [
+            Result(staged(d, b, state="created", updated_at=at)),
+            Clock(at + timedelta(hours=2)),
+            Result(rowcount=1),
+            Result(rowcount=1),
+        ]
+    )
+    check(
+        "H: a created staging left behind goes through staging to failed (the guard's only edges)",
+        got is None
+        and "SET state='staging'" in sql[2]
+        and "deployment_stagings.state='created'" in sql[2]
+        and "SET state='failed'" in sql[3]
+        and audits == ["deployment_staging.staging", "deployment_staging.failed"],
+    )
+    for label, now in (
+        ("exactly the bound", at + bound),
+        ("younger than the bound", at + timedelta(seconds=30)),
+        ("a clock behind the row", at - timedelta(minutes=1)),
+        ("a clock behind the row by more than the bound", at - timedelta(minutes=10)),
+    ):
+        got, sql, audits = run([Result(staged(d, b, updated_at=at)), Clock(now)])
+        check(
+            f"H: a staging unchanged for {label} is staging_in_progress, nothing written",
+            got == "staging_in_progress" and len(sql) == 2 and audits == [],
+        )
+    for state in ("qualified", "failed", "blocked", "withdrawn", "Staging"):
+        got, sql, audits = run([Result(staged(d, b, state=state, updated_at=at))])
+        check(
+            f"H: a {state!r} staging is state_changed, nothing else runs",
+            got == "state_changed" and len(sql) == 1,
+        )
+    got, sql, _ = run([Result(None)])
+    check(
+        "H: an id this organization does not hold is not_found",
+        got == "not_found" and len(sql) == 1,
+    )
+    for value in (timedelta(0), timedelta(seconds=-1), 300, None):
+        got, sql, _ = run([], older_than=value)
+        check(
+            f"H: a bound that is not a positive duration ({value!r}) is invalid_request, nothing runs",
+            got == "invalid_request" and sql == [],
+        )
+
+
 def main() -> None:
     part_a_stage()
     part_b_gateway_chat()
@@ -1864,6 +2158,7 @@ def main() -> None:
     part_e_binding()
     part_f_cli()
     part_g_store()
+    part_h_interrupt()
     if FAILURES:
         print(f"{CRITERION}: {len(FAILURES)} failure(s)")
         sys.exit(1)

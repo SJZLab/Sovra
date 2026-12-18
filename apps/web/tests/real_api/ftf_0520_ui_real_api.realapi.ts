@@ -43,6 +43,7 @@ interface Seeds {
     size: number;
     upload: string;
     report: Report;
+    mapping: { version: number; sha: string; approvedBy: string };
   };
   manifest: {
     id: string;
@@ -123,7 +124,13 @@ test("R1 real: the database's counts, hashes, lineage, grant and split statistic
   expect(text("quality-sha")).toBe(S.train.report.sha);
   expect(text("quality-issues")).toBe(fmt(S.train.report.issues));
   expect(text("quality-blocking")).toBe(fmt(S.train.report.blocking));
-  expect(screen.getByTestId("mapping-none")).toBeTruthy();
+  // A split source's own approved mapping (FTF-0513-F1b), as the database holds it.
+  expect(
+    screen.getByTestId("mapping-state").querySelector('[data-status="approved"]'),
+  ).not.toBeNull();
+  expect(text("mapping-version")).toBe(fmt(S.train.mapping.version));
+  expect(text("mapping-sha")).toBe(S.train.mapping.sha);
+  expect(text("mapping-approved-by")).toBe(S.train.mapping.approvedBy);
   expect(text(`manifest-sha-${S.manifest.id}`)).toBe(S.manifest.sha);
   for (const [role, row] of Object.entries(S.manifest.roles)) {
     expect(text(`records-${S.manifest.id}-${role}`), role).toBe(fmt(row.records));
@@ -150,6 +157,7 @@ test("R2 real: no quality report recorded reads Validation required, and still a
   await settled();
   pending();
   expect(screen.getByTestId("splits-none")).toBeTruthy();
+  expect(screen.getByTestId("mapping-none")).toBeTruthy();
 });
 
 test("R3 real: a revoked source connection reads Blocked with the reason", async () => {

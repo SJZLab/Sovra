@@ -100,6 +100,9 @@ and loaded; the chart installed with the stand-ins (internal_production_values.y
       console message; a PUT from the page to an origin outside connect-src is blocked (a
       connect-src securitypolicyviolation, the console's refusal, no answer). Its verdict is pure
       and self-tested statically.
+  L27 (FTF-H027-F7) cloud metadata under the chart's own NetworkPolicies: a host-network listener
+      serves 169.254.169.254:80 on every node; a pod outside the release must reach it (an absent
+      or unreachable listener FAILS, never BLOCKED_EXTERNAL); from factory-api it is denied.
 Static R14 (FTF-R008-P2c-QW, P2c-S): the workload classes (training never preempting, serving
 preempting lower classes), their quotas and the two refusing quotas, no Node or simulated GPU,
 every pod in its class, the worker templates on sovra-worker passing FTF-0805's pod check with
@@ -2123,6 +2126,34 @@ def check_production(docs: Docs, inv: dict[str, Any]) -> list[str]:
 
 # R12: values the chart must refuse to render (a substring of the refusal it must give).
 RENDER_REFUSALS: list[tuple[str, list[str], str]] = [
+    # FTF-H027-F7: no declared network may overlap link-local (cloud metadata 169.254.169.254) or
+    # 100.100.100.200: every egress ipBlock is built from them, so default-deny keeps metadata
+    # unreachable only while none of them contains it.
+    (
+        "the provided network 169.254.0.0/16 (link-local, cloud metadata)",
+        ["--set", "provided.network=169.254.0.0/16"],
+        "must not overlap 169.254.0.0/16 (link-local, cloud metadata): declare a narrower range that excludes 169.254.0.0/16",
+    ),
+    (
+        "the upload store network 169.254.169.254/32 (the metadata address itself)",
+        ["--set", "provided.objectStore.upload.network=169.254.169.254/32"],
+        "must not overlap 169.254.0.0/16",
+    ),
+    (
+        "the identity provider network 169.0.0.0/8 (it contains link-local)",
+        ["--set", "provided.identityProvider.network=169.0.0.0/8"],
+        "must not overlap 169.254.0.0/16",
+    ),
+    (
+        "the cluster service network 100.100.100.200/32 (cloud metadata)",
+        ["--set", "clusterServiceNetwork=100.100.100.200/32"],
+        "must not overlap 100.100.100.200",
+    ),
+    (
+        "the provided network 100.64.0.0/10 (it contains 100.100.100.200)",
+        ["--set", "provided.network=100.64.0.0/10"],
+        "must not overlap 100.100.100.200 (cloud metadata): declare a narrower range that excludes 100.100.100.200",
+    ),
     # FTF-H027-P3c-2 (E2): the declared browser origin is the public web origin, or no render.
     (
         "a browser origin on another port than the public web origin",
@@ -2295,6 +2326,17 @@ RENDER_REFUSALS: list[tuple[str, list[str], str]] = [
         "a Temporal admin-tools image by tag",
         ["--set", "images.temporalAdminTools=temporalio/admin-tools:1.24.2"],
         "images.temporalAdminTools must be pinned by digest",
+    ),
+]
+
+
+# FTF-H027-F7: the metadata rule refuses only what contains a metadata address. A CGNAT range beside
+# 100.100.100.200 still renders, and its egress ipBlock is the declared range.
+RENDER_ACCEPTS: list[tuple[str, list[str], str]] = [
+    (
+        "the provided network 100.64.0.0/11 (CGNAT, excludes 100.100.100.200)",
+        ["--set", "provided.network=100.64.0.0/11"],
+        "cidr: 100.64.0.0/11",
     ),
 ]
 
@@ -4119,6 +4161,15 @@ def run_static() -> int:
             else f"FAIL R12 render not refused as expected: {label} (rc={rc}) {err.strip()[-300:]}"
         )
         missed += 0 if refused else 1
+    for label, extra, rendered in RENDER_ACCEPTS:
+        out = run(render_cmd(extra, "render-check", VALUES_PROVIDED))
+        accepted = out.returncode == 0 and rendered in out.stdout
+        print(
+            f"ok   R12 render accepted: {label}"
+            if accepted
+            else f"FAIL R12 render not accepted: {label} (rc={out.returncode}) {out.stderr.strip()[-300:]}"
+        )
+        missed += 0 if accepted else 1
     # R10
     blockers = strict_privacy(docs)
     print(
@@ -7235,6 +7286,91 @@ print("without_cert=" + hello(False))
 """
 
 
+METADATA_V4 = "169.254.169.254"
+METADATA_NAMESPACE = "sovra-f7-metadata"
+# FTF-H027-F7: the cloud metadata service served for real on every node (host network, the
+# address on the node's own interface), in a namespace of its own: the release namespace refuses
+# host-network pods (Pod Security restricted).
+METADATA_LISTENER = f"""apiVersion: v1
+kind: Namespace
+metadata: {{name: {METADATA_NAMESPACE}}}
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata: {{name: fake-metadata, namespace: {METADATA_NAMESPACE}}}
+spec:
+  selector: {{matchLabels: {{app: fake-metadata}}}}
+  template:
+    metadata: {{labels: {{app: fake-metadata}}}}
+    spec:
+      hostNetwork: true
+      tolerations: [{{operator: Exists}}]
+      containers:
+        - name: fake-metadata
+          image: busybox:1.36
+          securityContext: {{capabilities: {{add: [NET_ADMIN, NET_RAW]}}}}
+          command:
+            - sh
+            - -c
+            - >-
+              ip addr add {METADATA_V4}/32 dev eth0 2>/dev/null;
+              mkdir -p /www && echo ok > /www/index.html &&
+              exec httpd -f -p {METADATA_V4}:80 -h /www
+"""
+METADATA_PROBE = f"""
+import socket
+try:
+    socket.create_connection(("{METADATA_V4}", 80), timeout=4).close()
+    print("metadata=reached")
+except OSError as error:
+    print(f"metadata=none ({{type(error).__name__}})")
+"""
+
+
+def metadata_live() -> None:
+    """L27 (FTF-H027-F7): the cloud metadata address is denied by the CHART's own NetworkPolicies.
+    A listener serves 169.254.169.254:80 on every node. A pod outside the release (no policy selects
+    it) must reach it -- if it cannot, the probe could not see an open path, and the check FAILS
+    (never BLOCKED_EXTERNAL). Then the same address from a release pod is denied."""
+    ctx = ["kubectl", "--context", f"kind-{CLUSTER}"]
+    applied = run([*ctx, "apply", "-f", "-"], inp=METADATA_LISTENER, timeout=120)
+    ready = run(
+        [
+            *ctx,
+            "-n",
+            METADATA_NAMESPACE,
+            "rollout",
+            "status",
+            "daemonset/fake-metadata",
+            "--timeout=180s",
+        ],
+        timeout=240,
+    )
+    try:
+        live_check(
+            "L27",
+            "the metadata listener runs on every node (it must: an absent listener fails, never skips)",
+            applied.returncode == 0 and ready.returncode == 0,
+            (applied.stderr + ready.stderr)[-400:],
+        )
+        outside = probe_pod("metadata-outside-probe", METADATA_PROBE)
+        live_check(
+            "L27",
+            "baseline: a pod outside the release reaches 169.254.169.254:80 (the path is open, so a denial is the policy's)",
+            "metadata=reached" in outside,
+            outside[-400:],
+        )
+        inside = exec_py("factory-api", METADATA_PROBE)
+        live_check(
+            "L27",
+            "the chart's own NetworkPolicies deny 169.254.169.254:80 from a release pod (factory-api)",
+            "metadata=none" in inside and "metadata=reached" not in inside,
+            inside[-400:],
+        )
+    finally:
+        run([*ctx, "delete", "namespace", METADATA_NAMESPACE, "--wait=false"], timeout=120)
+
+
 def temporal_live() -> None:
     """L14: Temporal's frontend answers the Factory API's client certificate (from inside the API
     pod, the certificate mounted there) and the cluster is SERVING to it; no certificate,
@@ -10018,6 +10154,7 @@ def run_live() -> int:
         pod_security_live()
         argilla_live(creds)
         temporal_live()
+        metadata_live()
         argv_live()
         root, unseal_key = openbao_live()
         temporal_auth_live(root, unseal_key)

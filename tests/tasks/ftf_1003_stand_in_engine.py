@@ -266,6 +266,26 @@ def main() -> None:
                 if route in adapters and mode != "lora_ignored"
                 else "ok"
             )
+            # FTF-1008-P2-F1: told so (the tool_switch file), the staging smoke -- and only it --
+            # gets an answer without a completion: no choice, or a blank message
+            smoke_mode = (
+                Path("tool-mode").read_text().strip()
+                if mode == "tool_switch" and Path("tool-mode").exists()
+                else ""
+            )
+            if smoke_mode in ("smoke_empty", "smoke_blank") and "Staging smoke" in json.dumps(
+                body.get("messages", [])
+            ):
+                choices = (
+                    []
+                    if smoke_mode == "smoke_empty"
+                    else [{"index": 0, "finish_reason": "stop",
+                           "message": {"role": "assistant", "content": " "}}]
+                )  # fmt: skip
+                self._send(200, {"id": "chatcmpl-stand-in", "model": route, "choices": choices,
+                                 "usage": {"prompt_tokens": 9, "completion_tokens": 0,
+                                           "total_tokens": 9}})  # fmt: skip
+                return
             self._send(200, {"id": "chatcmpl-stand-in", "model": route,
                              "choices": [{"index": 0, "finish_reason": "length",
                                           "message": {"role": "assistant", "content": content}}],
