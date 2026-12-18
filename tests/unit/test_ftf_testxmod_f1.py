@@ -133,3 +133,45 @@ def test_the_callers_own_file_is_never_foreign(tmp_path: Path) -> None:
     # A guard started for test_foreign.py itself does not report test_foreign.py's entries.
     own = _run(tmp_path)["own_guard"]
     assert not any(line.startswith("test_foreign.py ") for line in own)
+
+
+CONFTEST = ROOT / "tests" / "tasks" / "conftest.py"
+
+PYTEST_MODULES = {
+    "test_foreign.py": MODULES["test_foreign.py"],
+    "test_driver.py": """
+        import test_foreign
+
+        FAILURES: list[str] = []
+
+
+        def test_drives_a_failing_foreign_check():
+            test_foreign.run(False)
+
+
+        def test_drives_a_passing_foreign_check():
+            test_foreign.run(True)
+    """,
+}
+
+
+def test_conftest_fails_a_pytest_test_on_a_foreign_failure(tmp_path: Path) -> None:
+    # The pytest side (FTF-TESTPYTEST-F1's conftest, extended here): a test whose check is
+    # recorded into ANOTHER task module's collector fails, quoting that entry.
+    shutil.copyfile(CONFTEST, tmp_path / "conftest.py")
+    shutil.copyfile(GUARD, tmp_path / "collectors_guard.py")
+    for name, body in PYTEST_MODULES.items():
+        (tmp_path / name).write_text(textwrap.dedent(body), encoding="utf-8")
+    run = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-rA", "test_driver.py"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    out = run.stdout
+    assert run.returncode == 1, out
+    assert "FAILED test_driver.py::test_drives_a_failing_foreign_check" in out
+    assert "PASSED test_driver.py::test_drives_a_passing_foreign_check" in out
+    assert "test_foreign.py FAILURES: FAIL [F-1] the foreign helper's check" in out

@@ -18,10 +18,11 @@ under pytest, so pytest reports "no tests ran" (exit 5) rather than a pass; run 
 A test that deliberately records failures and then removes them (`del FAILURES[before:]`) nets
 zero and stays green, which is what those meta-tests of `check()` intend.
 
-Known limits (pre-review advisories, not covered here): only the test's own module is read, so a
-check recorded into another tests/tasks module's collector is missed (FTF-TESTXMOD-F1 closes
-this); a collector cleared and then refilled with fewer entries than it held is missed (an earlier
-test already failed, so the file is red anyway); an entry appended asynchronously after a test
+FTF-TESTXMOD-F1: every other loaded tests/tasks test module's collectors are read too
+(tests/tasks/collectors_guard.py), so a check this test drives in another task module also fails
+it. Known limits (pre-review advisories, not covered here): a collector cleared and then
+refilled with fewer entries than it held is missed (an earlier test already failed, so the file
+is red anyway); an entry appended asynchronously after a test
 returns is charged to the next test; fixture setup and teardown are not watched (tests/tasks has
 no fixtures); and the main()-only parts of a file that also has `test_*` functions do not run.
 """
@@ -32,6 +33,7 @@ from collections.abc import Generator
 from types import ModuleType
 from typing import Any
 
+import collectors_guard
 import pytest
 
 FAILURE_LISTS = ("FAILURES", "_failures", "failures")
@@ -70,8 +72,10 @@ def new_check_failures(
 def pytest_runtest_call(item: pytest.Item) -> Generator[None, None, None]:
     module = getattr(item, "module", None)
     before = _collectors(module)
+    # FTF-TESTXMOD-F1: checks this test drives in OTHER tests/tasks modules count too.
+    guard = collectors_guard.start(getattr(module, "__file__", None))
     result = yield
-    failures = new_check_failures(module, before)
+    failures = new_check_failures(module, before) + guard.foreign_failures()
     if failures:
         pytest.fail(
             "check() recorded failures during this test:\n" + "\n".join(failures), pytrace=False
