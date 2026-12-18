@@ -303,10 +303,169 @@ def part_w() -> None:
     )
 
 
+def part_e() -> None:
+    """FTF-LOOP1A-F1: the catalog registry's eviction."""
+    import contextlib
+    import threading
+    import uuid
+
+    from fastapi.testclient import TestClient
+
+    import app.litellm.model_catalog_routes as _mcr
+    from app.auth.rbac_middleware import AuthenticatedPrincipal, Role
+    from app.projects.project_crud import ProjectNotFoundError
+
+    mcr: Any = _mcr
+    ids = [uuid.UUID(int=n) for n in range(1, 40)]
+
+    # (a) Distinct connections, each used and released: the registry stays at its cap, keeping the
+    # most recently used; a kept connection's record is the same object (its state survives).
+    reg = mcr._CatalogRegistry(cap=3)
+    with reg.pinned(ids[0]) as first:
+        pass
+    with reg.pinned(ids[0]) as again:
+        same = again is first
+    for cid in ids[1:10]:
+        with reg.pinned(cid):
+            pass
+    kept = list(reg._records)
+    check(
+        "E",
+        f"10 distinct connections used and released leave {len(reg)} records, the 3 most recent "
+        f"({[k.int for k in kept]}); a reused record is the same object ({same})",
+        len(reg) == 3 and kept == ids[7:10] and same,
+    )
+    with reg.pinned(ids[9]) as kept_rec:
+        pass
+    with reg.pinned(ids[9]) as kept_again:
+        check("E", "a kept connection keeps its record", kept_again is kept_rec)
+
+    # (a2) Recency, not insertion order: a reused old record outlives a newer idle one.
+    reg = mcr._CatalogRegistry(cap=3)
+    for cid in ids[:3]:
+        with reg.pinned(cid):
+            pass
+    with reg.pinned(ids[0]):
+        pass
+    with reg.pinned(ids[3]):
+        pass
+    order = [k.int for k in reg._records]
+    check(
+        "E",
+        f"connections 1,2,3 then 1 reused then 4: the least recently used (2) is evicted ({order})",
+        order == [3, 1, 4],
+    )
+
+    # (b) A record a request still uses is never evicted, even as the least recently used.
+    reg = mcr._CatalogRegistry(cap=3)
+    with reg.pinned(ids[0]) as busy:
+        for cid in ids[1:10]:
+            with reg.pinned(cid):
+                pass
+        present = reg._records.get(ids[0]) is busy
+        size_busy = len(reg)
+    check(
+        "E",
+        f"the pinned least-recently-used record survives 9 newer connections ({present}); "
+        f"size {size_busy}",
+        present and size_busy == 3,
+    )
+
+    # (c) Every record pinned: the registry admits over the cap (never blocks or fails), and
+    # shrinks back to the cap once they are released.
+    reg = mcr._CatalogRegistry(cap=3)
+    with contextlib.ExitStack() as stack:
+        for cid in ids[:5]:
+            stack.enter_context(reg.pinned(cid))
+        over = len(reg)
+    check(
+        "E",
+        f"5 pinned records with a cap of 3: {over} admitted; {len(reg)} once released",
+        over == 5 and len(reg) == 3,
+    )
+
+    # (d) A second request for a connection, while its first request holds the record's lock and
+    # evictions churn the registry, gets the SAME record and so serialises on the same lock.
+    reg = mcr._CatalogRegistry(cap=2)
+    target = ids[0]
+    holding = threading.Event()
+    done = threading.Event()
+    seen: dict[str, Any] = {}
+
+    def first_request() -> None:
+        with reg.pinned(target) as rec:
+            seen["first"] = rec
+            with rec.lock:
+                holding.set()
+                done.wait(5)
+
+    worker = threading.Thread(target=first_request)
+    worker.start()
+    holding.wait(5)
+    for cid in ids[1:20]:
+        with reg.pinned(cid):
+            pass
+    with reg.pinned(target) as rec:
+        seen["second"] = rec
+        blocked = not rec.lock.acquire(timeout=0.2)
+        if not blocked:
+            rec.lock.release()
+    done.set()
+    worker.join(5)
+    check(
+        "E",
+        f"a concurrent request during eviction gets the same record "
+        f"({seen['second'] is seen['first']}) and waits on its lock ({blocked})",
+        seen["second"] is seen["first"] and blocked,
+    )
+
+    # (e) The real router: one registry per router at the module cap; probe requests for more
+    # distinct connections than the cap leave exactly the cap.
+    saved = {n: getattr(mcr, n) for n in ("tenant_scoped_session_for", "get_project")}
+
+    @contextlib.contextmanager
+    def session_for(_factory: Any, _ctx: Any) -> Any:
+        yield object()
+
+    def no_project(*_a: Any, **_k: Any) -> Any:
+        raise ProjectNotFoundError("no such project")
+
+    mcr.tenant_scoped_session_for, mcr.get_project = session_for, no_project
+    try:
+        router = mcr.build_model_catalog_router(
+            lambda: None,  # type: ignore[arg-type,return-value]
+            principal_resolver=lambda _r: AuthenticatedPrincipal("https://i", "admin"),
+            role_lookup=lambda *_: Role.ORGANIZATION_ADMIN,
+            secret_manager_config_factory=lambda: None,
+        )
+        app = FastAPI()
+        app.include_router(router)
+        client = TestClient(app)
+        registry = router.catalog_registry
+        org = uuid.UUID(int=0xA)
+        extra = 20
+        for n in range(mcr.CATALOG_REGISTRY_CAP + extra):
+            client.post(
+                f"/api/v1/organizations/{org}/connections/litellm/{uuid.UUID(int=10_000 + n)}"
+                f"/models/m/probe?project_id={uuid.UUID(int=1)}",
+                json={"probe_type": "chat"},
+            )
+        check(
+            "E",
+            f"the router's registry is capped at {mcr.CATALOG_REGISTRY_CAP}: "
+            f"{mcr.CATALOG_REGISTRY_CAP + extra} distinct connections leave {len(registry)}",
+            mcr.CATALOG_REGISTRY_CAP == 1024 and len(registry) == 1024,
+        )
+    finally:
+        for n, v in saved.items():
+            setattr(mcr, n, v)
+
+
 def main() -> int:
     part_s()
     part_r()
     part_w()
+    part_e()
     part_l()
     if FAILURES:
         print(f"{CID} task proof: {len(FAILURES)} failed")

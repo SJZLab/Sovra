@@ -50,7 +50,10 @@ sync workflow" task (FTF-0215), not this task's own `files` list. Every
 `GET .../catalog` call feeds this call's own fresh `discover_models`
 result into that connection's registry entry, so the registry is always
 at least as fresh as the most recent call any admin made against it in
-this process's lifetime.
+this process's lifetime. FTF-LOOP1A-F1: the registry keeps at most
+`CATALOG_REGISTRY_CAP` records (least recently used out, never one a request
+still uses); an evicted connection behaves exactly like one after a process
+restart.
 
 Explicit project selection (this task's own acceptance clause): `POST
 .../probe` requires a real `project_id` query parameter, resolved through
@@ -81,10 +84,12 @@ from __future__ import annotations
 import sys
 import threading
 import uuid
-from collections.abc import Callable
-from dataclasses import replace
+from collections import OrderedDict
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Final, cast
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
@@ -275,6 +280,67 @@ def _serialize_probe_result(probe_type: str, result: _ProbeResult) -> dict[str, 
     return body
 
 
+#: FTF-LOOP1A-F1: the most connection records one router keeps in memory (least recently used
+#: first out, never one a request still uses).
+CATALOG_REGISTRY_CAP: Final = 1024
+
+
+@dataclass
+class _ConnectionRecord:
+    """FTF-LOOP1A-F1: one connection's in-memory catalog state, the lock guarding it, and how many
+    requests currently use it (only ever read or changed under the registry lock)."""
+
+    catalog: LastKnownGoodCatalog
+    detector: CatalogAnomalyDetector
+    lock: threading.Lock
+    pins: int = 0
+
+
+class _CatalogRegistry:
+    """FTF-LOOP1A-F1: one router's per-connection records, in least-recently-used order, capped
+    at `cap`. One lock guards the registry (get, create, pin, unpin, evict) and is never held
+    across a network or database call. `pinned` hands out a connection's record for the length of
+    a request; past the cap the least recently used record that no request pins is evicted --
+    never a pinned one, and if every record is pinned the registry admits over the cap rather than
+    block or fail. An evicted connection behaves exactly like one after a process restart."""
+
+    def __init__(self, cap: int = CATALOG_REGISTRY_CAP) -> None:
+        self._cap = cap
+        self._records: OrderedDict[uuid.UUID, _ConnectionRecord] = OrderedDict()
+        self._registry_lock = threading.Lock()
+
+    def __len__(self) -> int:
+        with self._registry_lock:
+            return len(self._records)
+
+    def _evict_idle(self) -> None:
+        # Called with self._registry_lock held.
+        while len(self._records) > self._cap:
+            idle = next((cid for cid, rec in self._records.items() if rec.pins == 0), None)
+            if idle is None:
+                return
+            del self._records[idle]
+
+    @contextmanager
+    def pinned(self, connection_id: uuid.UUID) -> Iterator[_ConnectionRecord]:
+        with self._registry_lock:
+            record = self._records.get(connection_id)
+            if record is None:
+                record = _ConnectionRecord(
+                    LastKnownGoodCatalog(), CatalogAnomalyDetector(), threading.Lock()
+                )
+                self._records[connection_id] = record
+            self._records.move_to_end(connection_id)
+            record.pins += 1
+            self._evict_idle()
+        try:
+            yield record
+        finally:
+            with self._registry_lock:
+                record.pins -= 1
+                self._evict_idle()
+
+
 class _LockedCatalog:
     """`probe`'s view of a connection's catalog: `require_model_access` reads it with
     `is_call_authorized` after its own database checks; that one in-memory read takes the
@@ -319,28 +385,18 @@ def build_model_catalog_router(
     # FTF-0208/FTF-0209: one real LastKnownGoodCatalog + CatalogAnomalyDetector
     # pair per connection, scoped to this router instance's own process
     # lifetime (this module's own docstring, "In-process catalog state").
-    _registry: dict[uuid.UUID, tuple[LastKnownGoodCatalog, CatalogAnomalyDetector]] = {}
     # FTF-LOOP1A: `catalog` runs on FastAPI's threadpool, so two requests can touch this state at
-    # once. One lock guards the registry (get-or-create of a pair); one lock per connection guards
-    # every in-memory read and write of that connection's pair. Neither is ever held across a
-    # network or database call, and two connections never share a lock.
-    _registry_lock = threading.Lock()
-    _pair_locks: dict[uuid.UUID, threading.Lock] = {}
-
-    def _catalog_for(
-        connection_id: uuid.UUID,
-    ) -> tuple[LastKnownGoodCatalog, CatalogAnomalyDetector]:
-        with _registry_lock:
-            pair = _registry.get(connection_id)
-            if pair is None:
-                pair = (LastKnownGoodCatalog(), CatalogAnomalyDetector())
-                _registry[connection_id] = pair
-                _pair_locks[connection_id] = threading.Lock()
-            return pair
-
-    def _lock_for(connection_id: uuid.UUID) -> threading.Lock:
-        with _registry_lock:
-            return _pair_locks.setdefault(connection_id, threading.Lock())
+    # once. One lock guards the registry (get, create, pin, unpin, evict); each record's own lock
+    # guards every in-memory read and write of that connection's pair. Neither is ever held across
+    # a network or database call, and two connections never share a lock.
+    # FTF-LOOP1A-F1: one record per connection (the pair, its lock and a pin count), kept in
+    # least-recently-used order and capped at CATALOG_REGISTRY_CAP: past the cap the least recently
+    # used record that no request pins is evicted (never a pinned one; if every record is pinned the
+    # registry admits over the cap rather than block or fail).
+    _registry = _CatalogRegistry()
+    _pinned = _registry.pinned
+    # Read by the task proof (tests/tasks/test_ftf_loop1a.py part E); no route reads it.
+    router.catalog_registry = _registry  # type: ignore[attr-defined]
 
     @router.get(_CATALOG_PATH)
     # FTF-LOOP1A: a plain def -- FastAPI runs it in the threadpool, so its network calls
@@ -394,83 +450,89 @@ def build_model_catalog_router(
         except (ConnectionNotFoundError, TenantContextError) as exc:
             raise HTTPException(status_code=404, detail="not_found") from exc
 
-        catalog_obj, detector = _catalog_for(connection_id)
-        pair_lock = _lock_for(connection_id)
+        # FTF-LOOP1A-F1: the record is pinned (not locked) for the whole request, so it is never
+        # evicted while this request still reads or writes it.
+        with _pinned(connection_id) as record:
+            catalog_obj, detector, pair_lock = record.catalog, record.detector, record.lock
 
-        if connection_status == "revoked":
-            # Factory-level revocation is a stronger, independent signal
-            # than anything the gateway itself could report (Section 65.1:
-            # "never trusting an arbitrary... value" extended to "never
-            # dialing out on behalf of a revoked connection at all") -- no
-            # network call is attempted, matching every sibling route's
-            # own 409-on-revoked precedent, just surfaced here as a
-            # historical, still-readable snapshot rather than a hard error
-            # so a revoked connection's catalog stays auditable.
-            with pair_lock:
-                held = catalog_obj.snapshot()
-            snapshot = _revoked_snapshot(held)
-            reconciliation = None
-        else:
-            result: ModelDiscoveryResult = discover_models(
-                base_url=base_url,
-                secret_ref=secret_ref,
-                secret_config=secret_manager_config_factory(),
-                policy=validation_policy_factory(),
-            )
-            with pair_lock:
-                snapshot, _ = detector.record(catalog_obj, result)
-
-            reconciliation = None
-            if result.state is DiscoveryState.DISCOVERED:
-                visible_ids = tuple(model.id for model in result.models)
-                enrichment = enrich_visible_models(
+            if connection_status == "revoked":
+                # Factory-level revocation is a stronger, independent signal
+                # than anything the gateway itself could report (Section 65.1:
+                # "never trusting an arbitrary... value" extended to "never
+                # dialing out on behalf of a revoked connection at all") -- no
+                # network call is attempted, matching every sibling route's
+                # own 409-on-revoked precedent, just surfaced here as a
+                # historical, still-readable snapshot rather than a hard error
+                # so a revoked connection's catalog stays auditable.
+                with pair_lock:
+                    held = catalog_obj.snapshot()
+                snapshot = _revoked_snapshot(held)
+                reconciliation = None
+            else:
+                result: ModelDiscoveryResult = discover_models(
                     base_url=base_url,
                     secret_ref=secret_ref,
                     secret_config=secret_manager_config_factory(),
                     policy=validation_policy_factory(),
-                    visible_model_ids=visible_ids,
                 )
-                reconciliation = reconcile_aliases(discovery=result, enrichment=enrichment)
+                with pair_lock:
+                    snapshot, _ = detector.record(catalog_obj, result)
 
-        view = build_access_snapshot(snapshot, reconciliation)
+                reconciliation = None
+                if result.state is DiscoveryState.DISCOVERED:
+                    visible_ids = tuple(model.id for model in result.models)
+                    enrichment = enrich_visible_models(
+                        base_url=base_url,
+                        secret_ref=secret_ref,
+                        secret_config=secret_manager_config_factory(),
+                        policy=validation_policy_factory(),
+                        visible_model_ids=visible_ids,
+                    )
+                    reconciliation = reconcile_aliases(discovery=result, enrichment=enrichment)
 
-        entries = view.entries
-        if status_filter is not None:
-            entries = tuple(e for e in entries if e.status is status_filter)
-        if metadata_filter is not None:
-            entries = tuple(e for e in entries if e.metadata_status is metadata_filter)
+            view = build_access_snapshot(snapshot, reconciliation)
 
-        groups: dict[str, object] | None = None
-        if connection_status != "revoked" and reconciliation is not None:
-            group_result = enrich_visible_model_groups(
-                base_url=base_url,
-                secret_ref=secret_ref,
-                secret_config=secret_manager_config_factory(),
-                policy=validation_policy_factory(),
-                visible_model_ids=tuple(model.id for model in reconciliation.models),
-                capability_supported=True,
-            )
-            groups = {
-                "state": group_result.state.value,
-                "detail": group_result.detail,
-                "entries": {entry.id: dict(entry.fields) for entry in group_result.entries},
+            entries = view.entries
+            if status_filter is not None:
+                entries = tuple(e for e in entries if e.status is status_filter)
+            if metadata_filter is not None:
+                entries = tuple(e for e in entries if e.metadata_status is metadata_filter)
+
+            groups: dict[str, object] | None = None
+            if connection_status != "revoked" and reconciliation is not None:
+                group_result = enrich_visible_model_groups(
+                    base_url=base_url,
+                    secret_ref=secret_ref,
+                    secret_config=secret_manager_config_factory(),
+                    policy=validation_policy_factory(),
+                    visible_model_ids=tuple(model.id for model in reconciliation.models),
+                    capability_supported=True,
+                )
+                groups = {
+                    "state": group_result.state.value,
+                    "detail": group_result.detail,
+                    "entries": {entry.id: dict(entry.fields) for entry in group_result.entries},
+                }
+
+            with pair_lock:
+                anomaly = _serialize_anomaly(detector.current)
+            body: dict[str, object] = {
+                "connection_status": connection_status,
+                "access_state": view.access_state.value,
+                "last_successful_check_at": (
+                    view.last_successful_check_at.isoformat()
+                    if view.last_successful_check_at
+                    else None
+                ),
+                "last_checked_at": (
+                    view.last_checked_at.isoformat() if view.last_checked_at else None
+                ),
+                "alert": view.alert,
+                "anomaly": anomaly,
+                "model_groups": groups,
+                "entries": [_serialize_entry(e) for e in entries],
             }
-
-        with pair_lock:
-            anomaly = _serialize_anomaly(detector.current)
-        body: dict[str, object] = {
-            "connection_status": connection_status,
-            "access_state": view.access_state.value,
-            "last_successful_check_at": (
-                view.last_successful_check_at.isoformat() if view.last_successful_check_at else None
-            ),
-            "last_checked_at": (view.last_checked_at.isoformat() if view.last_checked_at else None),
-            "alert": view.alert,
-            "anomaly": anomaly,
-            "model_groups": groups,
-            "entries": [_serialize_entry(e) for e in entries],
-        }
-        return JSONResponse(body)
+            return JSONResponse(body)
 
     @router.post(_PROBE_PATH)
     async def probe(
@@ -517,60 +579,61 @@ def build_model_catalog_router(
         probe_type: str,
         tenant_context: TenantContext,
     ) -> JSONResponse:
-        catalog_obj, _detector = _catalog_for(connection_id)
-        # FTF-LOOP1A: `catalog` may be updating this connection's pair on a worker thread.
-        guarded = cast(LastKnownGoodCatalog, _LockedCatalog(catalog_obj, _lock_for(connection_id)))
+        # FTF-LOOP1A-F1: pinned for the whole request (never evicted while in use).
+        with _pinned(connection_id) as record:
+            # FTF-LOOP1A: `catalog` may be updating this connection's pair on a worker thread.
+            guarded = cast(LastKnownGoodCatalog, _LockedCatalog(record.catalog, record.lock))
 
-        try:
-            with tenant_scoped_session_for(session_factory, tenant_context) as session:
-                try:
-                    get_project(session, tenant_context, project_id)
-                except ProjectNotFoundError as exc:
-                    raise HTTPException(status_code=404, detail="not_found") from exc
+            try:
+                with tenant_scoped_session_for(session_factory, tenant_context) as session:
+                    try:
+                        get_project(session, tenant_context, project_id)
+                    except ProjectNotFoundError as exc:
+                        raise HTTPException(status_code=404, detail="not_found") from exc
 
-                connection = get_connection(session, tenant_context, connection_id)
-                base_url = connection.base_url
-                secret_ref = connection.secret_ref
+                    connection = get_connection(session, tenant_context, connection_id)
+                    base_url = connection.base_url
+                    secret_ref = connection.secret_ref
 
-                try:
-                    require_model_access(
-                        session,
-                        tenant_context,
-                        LiteLLMConnection.__table__,
-                        LiteLLMConnection.__table__.c.id,
-                        LiteLLMConnection.__table__.c.organization_id,
-                        LiteLLMConnection.__table__.c.status,
-                        connection_id,
-                        guarded,
-                        model_id,
-                    )
-                except ModelAccessDeniedError as exc:
-                    raise HTTPException(
-                        status_code=403, detail=f"model_access_denied:{exc.reason.value}"
-                    ) from exc
-        except (ConnectionNotFoundError, TenantContextError) as exc:
-            raise HTTPException(status_code=404, detail="not_found") from exc
+                    try:
+                        require_model_access(
+                            session,
+                            tenant_context,
+                            LiteLLMConnection.__table__,
+                            LiteLLMConnection.__table__.c.id,
+                            LiteLLMConnection.__table__.c.organization_id,
+                            LiteLLMConnection.__table__.c.status,
+                            connection_id,
+                            guarded,
+                            model_id,
+                        )
+                    except ModelAccessDeniedError as exc:
+                        raise HTTPException(
+                            status_code=403, detail=f"model_access_denied:{exc.reason.value}"
+                        ) from exc
+            except (ConnectionNotFoundError, TenantContextError) as exc:
+                raise HTTPException(status_code=404, detail="not_found") from exc
 
-        secret_config = secret_manager_config_factory()
-        policy = validation_policy_factory()
-        approved_model_ids = frozenset({model_id})
+            secret_config = secret_manager_config_factory()
+            policy = validation_policy_factory()
+            approved_model_ids = frozenset({model_id})
 
-        # Resolved at call time (not import time) from the validated, exact probe kind.
-        probe_functions: dict[str, Callable[..., _ProbeResult]] = {
-            "chat": probe_chat,
-            "streaming": probe_stream_chat,
-            "tool_call": probe_tool_call,
-            "structured_output": probe_structured_output,
-        }
-        result = probe_functions[probe_type](
-            base_url=base_url,
-            model_id=model_id,
-            approved_model_ids=approved_model_ids,
-            secret_ref=secret_ref,
-            secret_config=secret_config,
-            policy=policy,
-        )
+            # Resolved at call time (not import time) from the validated, exact probe kind.
+            probe_functions: dict[str, Callable[..., _ProbeResult]] = {
+                "chat": probe_chat,
+                "streaming": probe_stream_chat,
+                "tool_call": probe_tool_call,
+                "structured_output": probe_structured_output,
+            }
+            result = probe_functions[probe_type](
+                base_url=base_url,
+                model_id=model_id,
+                approved_model_ids=approved_model_ids,
+                secret_ref=secret_ref,
+                secret_config=secret_config,
+                policy=policy,
+            )
 
-        return JSONResponse(_serialize_probe_result(probe_type, result))
+            return JSONResponse(_serialize_probe_result(probe_type, result))
 
     return router
