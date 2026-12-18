@@ -41,10 +41,12 @@ Run as CI does: uv run python3 tests/integration/test_ftf_h027_f5_temporal_backu
 from __future__ import annotations
 
 import argparse
+import atexit
 import importlib.util
 import json
 import os
 import secrets
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -231,6 +233,8 @@ def main() -> None:
     c1, c2 = write_workflows()
     key = secrets.token_hex(32)
     work = Path(tempfile.mkdtemp(prefix="ftfh027f5-"))
+    # The decrypted dumps live here: removed however the run ends (a failure or an exception too).
+    atexit.register(shutil.rmtree, work, True)
     plain: dict[str, bytes] = {}
     for database in DATABASES:
         source = with_database(dsn, database)
@@ -303,9 +307,6 @@ def main() -> None:
         f"the pinned Temporal server image, started through the shipped start.sh's archival-off block and its own template rendering, runs with archival disabled: cluster history and visibility and the namespace defaults ({states or error})",
         bool(states) and set(states.values()) == {"disabled"},
     )
-    for path in sorted(work.rglob("*"), reverse=True):
-        path.unlink() if path.is_file() else path.rmdir()
-    work.rmdir()
     if FAILURES:
         print("\n".join(FAILURES))
         print(f"{CID}: {len(FAILURES)} of {CHECKS[0]} check(s) failed")

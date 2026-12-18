@@ -35,6 +35,7 @@ Run as CI does: python3 tests/tasks/test_ftf_h027_f5.py
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import re
 import sys
@@ -331,6 +332,12 @@ def part_a() -> None:
         "disable_archival() {\n"
     )
     edit = """sed '/^archival:$/,/^namespaceDefaults:$/ s/^    state: "enabled"$/    state: "disabled"/' "$t" >"$t.sovra\""""
+    check(
+        "X6",
+        f"the archival-off block is exactly the reviewed text (sha256 {hashlib.sha256(DISABLE_BLOCK.encode()).hexdigest()[:12]})",
+        hashlib.sha256(DISABLE_BLOCK.encode()).hexdigest()
+        == "80287eb8d62b8d746a6cde746de76681e9788970afb08d0a3b95c00c2180767e",
+    )
     check(
         "X6",
         "the archival-off block names the pinned image's template hash and the result's, and edits only the two cluster state lines (anchored to the archival block)",
