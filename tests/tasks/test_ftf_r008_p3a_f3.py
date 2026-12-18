@@ -13,8 +13,8 @@ F3C the owner step prints the owner's API key (from its Secret file) on stdout a
     the key is in no line of the start script's output -- the container's log;
 F3D sending either stream of the owner step to the log is RED, in both placements;
 F3E a change to either start script selects internal-placement-integration and
-    internal-production-integration (the jobs that run it in a real container), RED without the
-    paths named in their ci.yml blocks;
+    internal-production-integration (the jobs that run it in a real container: a step in each job's
+    ci.yml block names both paths), RED without the paths;
 F3F each copy's poll loop sleeps in its `if pid == 0:` branch: a busy spin or a sleep moved to a
     branch that never runs is RED in both.
 Needs root or `sudo -n` (a PID and mount namespace), as P3b's PID-1 escalation does.
@@ -101,7 +101,8 @@ def main() -> int:
             )
 
     # F3E: a change to either start script selects both integration jobs that run it in a real
-    # container (ci_policy: a job block names the changed file); without the paths it does not.
+    # container (ci_policy: a job block names the changed file -- each job has a step that parses
+    # both scripts); without the paths it does not.
     sys.path.insert(0, str(ROOT / "scripts"))
     import ci_policy
 
@@ -114,7 +115,7 @@ def main() -> int:
         check("F3E", f"a change to {path} selects {wanted} ({got})", all(j in got for j in wanted))
     unnamed = workflow
     for path in paths:
-        unnamed = unnamed.replace(" " + path, "")
+        unnamed = unnamed.replace(path, "infra/internal/elsewhere.sh")
     for path in paths:
         got, _ = ci_policy.select_jobs([path], unnamed, unnamed, "", jobs)
         check(
