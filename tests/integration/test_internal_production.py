@@ -6237,7 +6237,7 @@ def bounded_poll_selftest() -> int:
         print(f"{'ok  ' if ok else 'FAIL'} L15 sealed predicate: {label}")
         missed += 0 if ok else 1
     jwt = "aaa.bbb.ccc"
-    for label, rc, stdout, want in (
+    for label, rc, stdout, expected in (
         ("a minted token is used", 0, jwt + "\n", jwt),
         (
             "fault 'the read failed (exit 2) but printed a token-shaped line' -> refused",
@@ -6251,7 +6251,7 @@ def bounded_poll_selftest() -> int:
         ("fault 'a token with three dots' -> refused", 0, "aaa.bbb.ccc.ddd", None),
     ):
         got = minted_token(subprocess.CompletedProcess([], rc, stdout, ""))
-        ok = got == want
+        ok = got == expected
         print(f"{'ok  ' if ok else 'FAIL'} L15 seal token (P2a-F1-A4): {label}")
         missed += 0 if ok else 1
     return missed
