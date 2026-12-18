@@ -28,8 +28,10 @@ Run: `uv run python3 tests/performance/split_leakage_streaming_test.py --equival
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import hashlib
 import json
+import multiprocessing as mp
 import os
 import random
 import resource
@@ -322,12 +324,22 @@ class WorkerPeaks(threading.Thread):
     """The largest VmHWM of this process's children (the worker processes) while it runs.
     Read from each child's own /proc status: its high-water mark since exec. (The children's
     `ru_maxrss` is no use here: Linux carries the parent's RSS at fork into it, so it grows with
-    the caller's manifest, not with anything the workers hold.)"""
+    the caller's manifest, not with anything the workers hold.)
+
+    Fail closed: every child counts except one still in the window between fork (vfork) and
+    exec, when it has the parent's memory and so the parent's VmHWM (a full-scope CI run once
+    read 304 MiB at 200k records that way). Such a child still has the parent's command line,
+    read before and after its status, so only a child whose command line is the parent's, or
+    changed between the two reads, is skipped. A pool worker after exec, the resource tracker
+    and any other child count. `spawn_workers` holds the children seen as multiprocessing
+    spawn workers (the start method the scan uses; `measure` asserts it)."""
 
     def __init__(self) -> None:
         super().__init__(daemon=True)
         self.peak = 0
+        self.spawn_workers: set[str] = set()
         self.done = threading.Event()
+        self.parent_argv = Path("/proc/self/cmdline").read_bytes()
 
     def run(self) -> None:
         while not self.done.wait(0.2):
@@ -337,17 +349,16 @@ class WorkerPeaks(threading.Thread):
                 except OSError:
                     continue
                 for pid in pids:
-                    # Only a pool worker after its exec. Between fork (vfork) and exec a new
-                    # child still has the parent's memory, so its VmHWM is the parent's RSS
-                    # (a full-scope CI run once read 304 MiB at 200k records that way); the
-                    # resource tracker is not a worker either.
                     try:
-                        argv = Path(f"/proc/{pid}/cmdline").read_bytes()
+                        before = Path(f"/proc/{pid}/cmdline").read_bytes()
                         status = Path(f"/proc/{pid}/status").read_text()
+                        after = Path(f"/proc/{pid}/cmdline").read_bytes()
                     except OSError:
                         continue
-                    if b"spawn_main" not in argv or b"--multiprocessing-fork" not in argv:
-                        continue
+                    if before != after or after == self.parent_argv:
+                        continue  # not yet exec'd: its memory is still the parent's
+                    if b"spawn_main" in after and b"--multiprocessing-fork" in after:
+                        self.spawn_workers.add(pid)
                     for line in status.splitlines():
                         if line.startswith("VmHWM:"):
                             self.peak = max(self.peak, int(line.split()[1]) * 1024)
@@ -409,6 +420,19 @@ def measure(
     setattr(ss, "_verify_manifest", timed_verify)  # noqa: B010 -- measurement hook
     setattr(ss, "_findings", sized_findings)  # noqa: B010 -- measurement hook
     setattr(ss, "_semantic", phased_semantic)  # noqa: B010 -- measurement hook
+    # The start method the scan's pool is really created with (the worker-peak filter relies on
+    # spawned workers exec'ing; a pool that forks would never be measured).
+    pool_class = concurrent.futures.ProcessPoolExecutor
+    start_methods: list[str] = []
+
+    def recorded_pool(*args: Any, **kwargs: Any) -> Any:
+        context = kwargs.get("mp_context")
+        start_methods.append(
+            context.get_start_method() if context is not None else mp.get_start_method()
+        )
+        return pool_class(*args, **kwargs)
+
+    setattr(concurrent.futures, "ProcessPoolExecutor", recorded_pool)  # noqa: B010 -- hook
     workers = WorkerPeaks()
     workers.start()
     try:
@@ -434,6 +458,7 @@ def measure(
     finally:
         tracemalloc.stop()
         ss._verify_manifest, ss._findings, ss._semantic = verify, findings, semantic
+        setattr(concurrent.futures, "ProcessPoolExecutor", pool_class)  # noqa: B010 -- hook
         worker_peak = workers.stop()
     found = {
         frozenset({f.record_id_a, f.record_id_b})
@@ -460,6 +485,8 @@ def measure(
         "verify_traced_peak_bytes": verify_traced_peak,
         "after_verify_peak_rss_bytes": after_verify_peak,
         "worker_peak_rss_bytes": worker_peak,
+        "pool_start_methods": start_methods,
+        "spawn_workers_seen": len(workers.spawn_workers),
         **parts,
     }
 
@@ -554,6 +581,16 @@ def memory(sizes: tuple[int, int], processes: int, work: Path) -> dict[str, Any]
             f"{large['after_verify_peak_rss_bytes'] >> 20} MiB, ceiling "
             f"{SCAN_RSS_CEILING_BYTES >> 20} MiB",
             ceiling < SCAN_RSS_CEILING_BYTES,
+        )
+        check(
+            "MEMORY",
+            f"the scan's pool starts its workers with spawn (start methods "
+            f"{small['pool_start_methods']} / {large['pool_start_methods']}, spawned workers seen "
+            f"{small['spawn_workers_seen']} / {large['spawn_workers_seen']} of {processes})",
+            all(
+                run["pool_start_methods"] == ["spawn"] and run["spawn_workers_seen"] >= processes
+                for run in (small, large)
+            ),
         )
         worker_grow = large["worker_peak_rss_bytes"] - small["worker_peak_rss_bytes"]
         check(
