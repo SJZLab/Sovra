@@ -517,10 +517,15 @@ class S3Client:
         *,
         sse_c_headers: Mapping[str, str] | None = None,
         retention_headers: Mapping[str, str] | None = None,
+        if_none_match: bool = False,
     ) -> dict[str, str]:
+        """`if_none_match`: a conditional write (`If-None-Match: *`) -- a server that honours it
+        answers 412 (an `S3Error`) instead of overwriting an existing key (FTF-0712-P3)."""
         headers: dict[str, str] = {}
         headers.update(sse_c_headers or {})
         headers.update(retention_headers or {})
+        if if_none_match:
+            headers["if-none-match"] = "*"
         status, response_headers, _ = self._request("PUT", bucket, key, headers=headers, body=body)
         return {
             "etag": response_headers.get("etag", "").strip('"'),
@@ -620,10 +625,13 @@ class S3Client:
     def abort_multipart_upload(self, bucket: str, key: str, upload_id: str) -> None:
         self._request("DELETE", bucket, key, query={"uploadId": upload_id})
 
-    def head_object(self, bucket: str, key: str) -> dict[str, str]:
+    def head_object(
+        self, bucket: str, key: str, *, sse_c_headers: Mapping[str, str] | None = None
+    ) -> dict[str, str]:
         """Lower-cased response headers of a HEAD (`content-length`,
-        `content-type`, `etag`, ...). A missing object raises `S3Error` 404."""
-        _, headers, _ = self._request("HEAD", bucket, key)
+        `content-type`, `etag`, ...). A missing object raises `S3Error` 404. An SSE-C
+        object needs its customer key on the HEAD too (`sse_c_headers`)."""
+        _, headers, _ = self._request("HEAD", bucket, key, headers=sse_c_headers or {})
         return headers
 
     def get_object_range(self, bucket: str, key: str, first: int, last: int) -> bytes:
@@ -672,6 +680,7 @@ class S3Client:
         *,
         window_bytes: int = 8 * 1024 * 1024,
         chunk_size: int = 1024 * 1024,
+        sse_c_headers: Mapping[str, str] | None = None,
     ):
         """Yields the object's bytes in `chunk_size` pieces, fetched as
         consecutive HTTP Range windows of at most `window_bytes` (FTF-0502-P1-F1).
@@ -683,14 +692,18 @@ class S3Client:
         total size, so a window of another object version is never spliced onto
         the first: that raises `S3ObjectChanged`. A missing ETag, an answer that
         is not a 206 for exactly the requested start, or a window that ends
-        short raises instead of being guessed at."""
+        short raises instead of being guessed at. `sse_c_headers`: the customer key of an
+        SSE-C object, sent on every window (FTF-0712-P3)."""
         if chunk_size <= 0 or window_bytes <= 0:
             raise ValueError("window_bytes and chunk_size must be positive")
         offset = 0
         total: int | None = None
         etag = ""
         while total is None or offset < total:
-            headers = {"range": f"bytes={offset}-{offset + window_bytes - 1}"}
+            headers = {
+                **(sse_c_headers or {}),
+                "range": f"bytes={offset}-{offset + window_bytes - 1}",
+            }
             if total is not None:
                 headers["if-match"] = etag
             signed = sign_request(

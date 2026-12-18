@@ -63,6 +63,7 @@ __all__ = [
     "ManifestError",
     "PublishedManifest",
     "build_manifest",
+    "checkpoint_entry",
     "manifest_sha256",
     "published_artifact",
     "resume_eligibility",
@@ -150,6 +151,14 @@ def _checkpoint_entry(
         "full_resume_eligible": not reasons,
         "not_eligible_reasons": reasons,
     }
+
+
+def checkpoint_entry(
+    step: int, files: Iterable[Sequence[Any]], config: Mapping[str, Any]
+) -> dict[str, Any]:
+    """FTF-0712-P3: one checkpoint's manifest entry, exactly as `build_manifest` writes it, from
+    the files as hashed -- what the in-run publisher signs into the checkpoint's manifest."""
+    return _checkpoint_entry(step, files, config)
 
 
 def build_manifest(

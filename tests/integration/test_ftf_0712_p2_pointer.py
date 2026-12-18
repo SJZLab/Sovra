@@ -26,6 +26,12 @@ a project and job, seeded as the migration owner); every write under test is mad
     hex, a previous digest equal to the new one, step 0, an empty prefix and generation 0.
   - L6 two writers that saw the same head: exactly one advances it; the other is
     `previous_mismatch` (the advisory lock).
+  - L7 (FTF-0712-P3, migration 0076) the guard reads the lease FOR SHARE, live in two sessions: a
+    pointer insert that meets an uncommitted release waits for it and is then `lease_not_active`;
+    a release waits for an open pointer insert to commit or abort, and the lease then takes no
+    further row. The guard function's search path is pinned to `pg_catalog, public`.
+  - L8 the replaced-worker rule is scoped: a larger epoch of ANOTHER organization's lease bound to
+    the same job id, or a smaller epoch of this organization's, never refuses the writer.
 
 Requires SOVRA_DATABASE_URL (migration-owner role) and SOVRA_APP_DB_PASSWORD.
 Run as CI does: uv run --no-sync python3 tests/integration/test_ftf_0712_p2_pointer.py
@@ -51,6 +57,7 @@ sys.path.insert(0, str(ROOT / "apps" / "api"))
 EXERCISES = (
     "apps.api.app.training.checkpoint_pointer_store",
     "apps.api.alembic.versions.0072_checkpoint_publications",
+    "apps.api.alembic.versions.0076_checkpoint_pointer_share",
 )
 
 
@@ -229,10 +236,11 @@ def section_pointer(w: World) -> None:
     first, error = advance(w, lease, step=4, manifest_sha256=sha(1))
     check(f"a first row with no previous digest is accepted ({code_of(error)})", first is not None)
     now = w.env.rows("SELECT now() AS t")[0]["t"]
-    stamped = w.env.rows(f"SELECT published_at FROM {TABLE} WHERE job_id = :j", j=job)[0][
-        "published_at"
-    ]
-    check("published_at is the database clock", abs((now - stamped).total_seconds()) < 60)
+    stamped = w.env.rows(f"SELECT published_at FROM {TABLE} WHERE job_id = :j", j=job)
+    check(
+        f"published_at is the database clock ({stamped})",
+        len(stamped) == 1 and abs((now - stamped[0]["published_at"]).total_seconds()) < 60,
+    )
     got = head(w, w.ctx_a, job)
     check(
         f"the head is step 4 with the manifest's digest ({got})",
@@ -569,10 +577,11 @@ def section_guard_alone(w: World) -> None:
         f"a row that names its own timestamp is accepted by the owner ({error_text})",
         error_text is None,
     )
-    stored = w.env.rows(f"SELECT published_at, now() AS t FROM {TABLE} WHERE job_id = :j", j=job)[0]
+    rows = w.env.rows(f"SELECT published_at, now() AS t FROM {TABLE} WHERE job_id = :j", j=job)
+    stored = rows[0] if len(rows) == 1 else {}
     check(
-        f"...and the database overwrites the timestamp with its own clock ({stored})",
-        abs((stored["t"] - stored["published_at"]).total_seconds()) < 60,
+        f"...and the database overwrites the timestamp with its own clock ({rows})",
+        bool(stored) and abs((stored["t"] - stored["published_at"]).total_seconds()) < 60,
     )
 
 
@@ -638,6 +647,167 @@ def section_race(w: World) -> None:
     check("two rows are stored, never three", count(w, job) == 2)
 
 
+def section_replaced_scope(w: World) -> None:
+    """L8: only a larger epoch of THIS organization's lease bound to the job replaces the writer."""
+    job = uuid.uuid4()
+    smaller = w.lease(w.org_a, job, f"holder-{uuid.uuid4().hex[:6]}")
+    writer = w.lease(w.org_a, job, f"holder-{uuid.uuid4().hex[:6]}")
+    other = w.lease(w.org_b, job, f"holder-{uuid.uuid4().hex[:6]}")
+    check(
+        "the scope case is set up: this organization's smaller epoch, another organization's larger",
+        smaller["fencing_epoch"] < writer["fencing_epoch"] < other["fencing_epoch"],
+    )
+    got, error = advance(w, writer, step=4, manifest_sha256=sha(1))
+    check(
+        f"a larger epoch of another organization's lease bound to the same job id, and a smaller one of this organization's, do not refuse the writer ({code_of(error)})",
+        got is not None and code_of(error) is None,
+    )
+    # the guard's own predicate, where row-level security does not hide the other organization's
+    # heartbeat (the migration owner sees every row)
+    job = uuid.uuid4()
+    writer = w.lease(w.org_a, job, f"holder-{uuid.uuid4().hex[:6]}")
+    w.lease(w.org_b, job, f"holder-{uuid.uuid4().hex[:6]}")
+    try:
+        with w.env.owner.begin() as connection:
+            connection.execute(
+                text(
+                    f"INSERT INTO {TABLE} (organization_id, project_id, job_id, lease_id, holder_ref, "
+                    "fencing_epoch, generation, step, manifest_prefix, manifest_sha256) "
+                    "VALUES (:o, :p, :j, :l, :h, :e, 1, 4, 'p', :m)"
+                ),
+                {"o": w.org_a, "p": w.project, "j": job, "l": writer["lease_id"], "h": writer["holder_ref"],
+                 "e": writer["fencing_epoch"], "m": sha(1)},
+            )  # fmt: skip
+        owner_error = None
+    except Exception as exc:  # noqa: BLE001
+        owner_error = str(exc)[:120]
+    check(
+        f"the guard itself (as the owner, every heartbeat visible) ignores another organization's larger epoch ({owner_error})",
+        owner_error is None and count(w, job) == 1,
+    )
+
+
+def _owner_release(w: World, lease_id: uuid.UUID) -> Any:
+    """An open owner transaction that has released `lease_id` (not yet committed)."""
+    connection = w.env.owner.connect()
+    transaction = connection.begin()
+    connection.execute(text("SET LOCAL session_replication_role = replica"))
+    connection.execute(text("SET LOCAL lock_timeout = '30s'"))
+    connection.execute(
+        text(
+            "UPDATE compute_device_leases SET state = 'released', released_at = now() WHERE id = :i"
+        ),
+        {"i": lease_id},
+    )
+    return connection, transaction
+
+
+def section_lease_share(w: World) -> None:
+    """L7: the guard's lease read takes FOR SHARE (migration 0076), live in two sessions."""
+    proconfig = w.env.rows(
+        "SELECT p.proconfig FROM pg_proc p WHERE p.proname = :n",
+        n="training_checkpoint_publications_guard",
+    )
+    check(
+        f"the guard resolves names through search_path pg_catalog, public ({proconfig})",
+        len(proconfig) == 1
+        and "search_path=pg_catalog, public" in (proconfig[0]["proconfig"] or []),
+    )
+
+    # (a) a release in flight: the insert waits for it, then reads the released lease
+    job = uuid.uuid4()
+    lease = w.lease(w.org_a, job, f"holder-{uuid.uuid4().hex[:6]}")
+    connection, transaction = _owner_release(w, lease["lease_id"])
+    outcome: dict[str, Any] = {}
+
+    def write() -> None:
+        outcome["got"], outcome["error"] = advance(w, lease, step=4, manifest_sha256=sha(1))
+
+    writer = threading.Thread(target=write, daemon=True)
+    writer.start()
+    writer.join(1.5)
+    waited = writer.is_alive()
+    transaction.commit()
+    connection.close()
+    writer.join(30)
+    check(
+        f"a pointer insert waits for an uncommitted release of its lease (waited: {waited})", waited
+    )
+    check(
+        f"...then reads the released lease: lease_not_active ({code_of(outcome.get('error'))})",
+        outcome.get("got") is None and code_of(outcome.get("error")) == "lease_not_active",
+    )
+    check("...and nothing was stored", count(w, job) == 0)
+
+    # (b) an open insert: the release waits for it to commit, then the lease takes no further row
+    for end in ("commit", "abort"):
+        _release_behind_open_insert(w, end)
+
+
+class _Abort(Exception):
+    pass
+
+
+def _release_behind_open_insert(w: World, end: str) -> None:
+    job = uuid.uuid4()
+    lease = w.lease(w.org_a, job, f"holder-{uuid.uuid4().hex[:6]}")
+    written, may_end = threading.Event(), threading.Event()
+    result: dict[str, Any] = {}
+
+    def open_insert() -> None:
+        try:
+            with tenant_scoped_session_for(w.env.factory, w.ctx_a) as session:
+                result["row"] = cp.advance_pointer(
+                    session, w.ctx_a, project_id=w.project, job_id=job, lease_id=lease["lease_id"],
+                    holder_ref=lease["holder_ref"], fencing_epoch=lease["fencing_epoch"], generation=1,
+                    step=4, manifest_prefix="p/4", manifest_sha256=sha(1),
+                    previous_manifest_sha256=None, actor=ACTOR,
+                )  # fmt: skip
+                written.set()
+                may_end.wait(30)
+                if end == "abort":
+                    raise _Abort
+        except _Abort:
+            result["aborted"] = True
+        except BaseException as error:  # noqa: BLE001
+            result["error"] = error
+            written.set()
+
+    def release() -> None:
+        connection, transaction = _owner_release(w, lease["lease_id"])
+        transaction.commit()
+        connection.close()
+        result["released"] = True
+
+    inserter = threading.Thread(target=open_insert, daemon=True)
+    inserter.start()
+    written.wait(30)
+    releaser = threading.Thread(target=release, daemon=True)
+    releaser.start()
+    releaser.join(1.5)
+    blocked = releaser.is_alive()
+    may_end.set()
+    inserter.join(30)
+    releaser.join(30)
+    check(
+        f"a release waits for an open pointer insert ({end}; blocked: {blocked}; {code_of(result.get('error'))})",
+        blocked and "error" not in result,
+    )
+    check(f"...then the release completes ({end})", result.get("released") is True)
+    check(
+        f"...the pointer row is {'kept' if end == 'commit' else 'gone'} ({end})",
+        count(w, job) == (1 if end == "commit" else 0),
+    )
+    later, error = advance(
+        w, lease, step=8, manifest_sha256=sha(2),
+        previous_manifest_sha256=sha(1) if end == "commit" else None,
+    )  # fmt: skip
+    check(
+        f"...and the released lease takes no further row: lease_not_active ({end}; {code_of(error)})",
+        later is None and code_of(error) == "lease_not_active",
+    )
+
+
 def main() -> None:
     migration_url = p2._required_env("SOVRA_DATABASE_URL")
     app_password = p2._required_env("SOVRA_APP_DB_PASSWORD")
@@ -656,6 +826,8 @@ def main() -> None:
     section_checks(world)
     section_guard_alone(world)
     section_race(world)
+    section_replaced_scope(world)
+    section_lease_share(world)
     finish()
 
 
