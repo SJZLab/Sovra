@@ -466,6 +466,28 @@
       "timeout_seconds": 900,
       "resource_profile": "local-axolotl-extra",
       "note": "Written by the Control-plane record cert/next30 after the L2 whole-task CERTIFY of session_01TEaAUwd5Rwr9hiZo4p2t8v (verdict 2026-12-17T14:48Z), who reported verify_task BLOCKED for want of this entry. 'commit' is FTF-0711's evidence_hash in docs/spec-matrix.yaml: the merge of PR #1401 (FTF-0711-P3); the earlier slices are P1 5fc01bea (PR #1384) and P2 884b5d1a (PR #1392). The three commands are the slices' no-database task proofs; each prints 'FTF-0711-P<n> ...: all checks passed'. P1 and P2 carry `# ci-extra: axolotl`: they need workers/training's optional axolotl extra (torch), so run them as CI's mutation gate does, after `uv sync --all-packages --frozen --extra axolotl`; without the extra they fail, never pass. The PostgreSQL and SeaweedFS halves are the integration proofs in the matrix's proving_test, run by CI's training-prepare-integration and idor-suite jobs."
+    },
+    "FTF-0614": {
+      "commit": "089b42b65f3650f161fbcbd05e4afe73423ed204",
+      "commands": [
+        [
+          "python3",
+          "tests/tasks/test_ftf_0614_p1.py"
+        ],
+        [
+          "python3",
+          "tests/tasks/test_ftf_0614_p2.py"
+        ],
+        [
+          "python3",
+          "tests/tasks/test_ftf_0614_p3.py"
+        ]
+      ],
+      "expected_output_contains": "checks passed",
+      "expected_skipped": 0,
+      "timeout_seconds": 900,
+      "resource_profile": "local",
+      "note": "Written by the Control-plane record cert/next31 after the L2 whole-task CERTIFY of session_01TEaAUwd5Rwr9hiZo4p2t8v (verdict 2026-12-18T02:41Z). 'commit' is FTF-0614's evidence_hash in docs/spec-matrix.yaml: the merge of PR #1434 (FTF-0614-F1, head 732cab2b); the earlier slices are P1 12948c63 (PR #1143), P2 e4198766 (PR #1177) with P2-F1 5d205db5 (PR #1220), and P3 a748ab7b (PR #1247) with P3-F1 4cea4f07 (PR #1280). The three commands are the slices' no-database task proofs; each prints 'FTF-0614-P<n> ...: all <N> checks passed' (the count sits inside the sentence, so the marker is 'checks passed'). The PostgreSQL 16 and SeaweedFS halves (P1 case artifacts, P2 job runner, F1 route under row-level security) are the integration proofs in the matrix's proving_test, run by CI's evaluation-case-artifact-integration job. The real-gateway proof tests/integration/test_ftf_0614_p3_gateway.py is owed (docs/certifications/gpu-owed.md) and exits 2 BLOCKED_EXTERNAL without its three variables, so it is not listed here."
     }
   }
 }
