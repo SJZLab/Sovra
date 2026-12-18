@@ -667,3 +667,21 @@ Everything else is per request: the session (`tenant_scoped_session_for`, a fres
 - Proofs (extending the existing LOOP-2-T proofs, with no new CI step):
   - `tests/tasks/test_ftf_loop2t.py`: A (the options and constants, `is_database_busy`), H (57014 answers 503), M (the claim re-raises 55P03 and 57014, and refuses P0001, 23514 and a driver error without SQLSTATE);
   - `tests/integration/test_ftf_loop2t_database_busy.py`: M (the real `create_app()` engine shows `statement_timeout` 30 s); S (with the bounds swapped, a PATCH on a held row is cancelled at 2 s into 503 `database_busy` with `Retry-After: 5`, and the row is unchanged).
+
+## FTF-LOOP-0-F1 and FTF-LOOP0-F2: a database the API cannot reach
+
+- `database_unavailable` (503, `Retry-After: 5`, `app/db/database_busy.py` `is_database_unavailable`): a refused or lost connection, meaning one of:
+  - no SQLSTATE;
+  - class 08 or 53;
+  - 57P01-03;
+  - an invalidated connection.
+- Answered by:
+  - `require_role` and the my-role guard (`lookup_role_or_outage`, FTF-LOOP-0-F1);
+  - FTF-LOOP0-F2: app-wide by `install_database_busy_handler`;
+  - FTF-LOOP0-F2: every other role lookup (the evaluation suite's member lookup and the reviewer sync; an AST walk in `tests/tasks/test_loop_0.py` part G finds no role lookup outside the helper);
+  - FTF-LOOP0-F2: the sign-in callback, with a 303 to `/?login=database_unavailable`, a closed front-door value.
+- Each is logged once as a warning carrying the driver error's type and SQLSTATE only, never its message (which can carry a host or role). So a permanent misconfiguration, such as a wrong password (also no SQLSTATE), stays visible even though it is answered as transient.
+- Proofs:
+  - `tests/tasks/test_ftf_loop2t.py` H (app-wide, with the log line) and F (the callback);
+  - `tests/tasks/test_loop_0.py` E and G;
+  - `tests/integration/test_ftf_loop2t_database_busy.py` C and R, live, against a port nothing listens on.

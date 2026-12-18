@@ -11,8 +11,10 @@ W  the wiring in apps/api/app/main.py: the one engine is created with
 H  the handlers, through FastAPI's TestClient: a lock wait past the bound (SQLSTATE 55P03) and a
    pool with no free connection (`sqlalchemy.exc.TimeoutError`) answer 503 `database_busy` with
    `Retry-After: 5`, and so does a statement cancelled at `statement_timeout` (57014,
-   FTF-LOOP-2-T-F1); any other database error (another SQLSTATE, an IntegrityError, a driver
-   error without a SQLSTATE) and any other exception are still a 500, re-raised as themselves.
+   FTF-LOOP-2-T-F1); a database the API cannot reach (no SQLSTATE, 08006, 57P01) answers 503
+   `database_unavailable`, logged by type and SQLSTATE only (FTF-LOOP0-F2); any other database
+   error (another SQLSTATE, an IntegrityError) and any other exception are still a 500,
+   re-raised as themselves.
 
 M  FTF-LOOP-2-T-F2: `claim_model_import_job` maps a refused claim update to
    `job_already_claimed`, but a lock or statement timeout propagates as itself (a busy database,
@@ -210,10 +212,45 @@ def part_h() -> None:
     strict = TestClient(app, raise_server_exceptions=True)
     other_cases: tuple[tuple[str, BaseException], ...] = (
         ("another SQLSTATE (40001)", _operational("40001")),
-        ("a driver error without a SQLSTATE", _operational(None)),
         ("an IntegrityError (23505)", IntegrityError("INSERT", {}, _Driver("23505"))),
         ("a non-database error", RuntimeError("boom")),
     )
+    # FTF-LOOP0-F2: a database the API cannot reach answers 503 database_unavailable app-wide,
+    # logged with the driver error's type and SQLSTATE only (never its message).
+    import logging
+
+    records: list[logging.LogRecord] = []
+
+    class _Keep(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record)
+
+    keep = _Keep()
+    logging.getLogger("app.db.database_busy").addHandler(keep)
+    try:
+        for label, exc in (
+            ("a driver error without a SQLSTATE (a refused connection)", _operational(None)),
+            ("a lost connection (08006)", _operational("08006")),
+            ("an administrator shutdown (57P01)", _operational("57P01")),
+        ):
+            records.clear()
+            raised["exc"] = exc
+            got = client.get("/boom")
+            logged = [r.getMessage() for r in records]
+            check(
+                "H",
+                f"{label} answers {got.status_code} {got.text} Retry-After="
+                f"{got.headers.get('retry-after')}, logged {logged}",
+                got.status_code == 503
+                and got.json() == {"detail": "database_unavailable"}
+                and got.headers.get("retry-after") == "5"
+                and len(records) == 1
+                and records[0].levelno == logging.WARNING
+                and "_Driver" in logged[0]
+                and "driver error text" not in logged[0],
+            )
+    finally:
+        logging.getLogger("app.db.database_busy").removeHandler(keep)
     for label, exc in other_cases:
         raised["exc"] = exc
         got = client.get("/boom")
@@ -393,6 +430,23 @@ def part_f() -> None:
                 )
                 and not any(c.startswith("sovra_session=") for c in set_cookies),
             )
+        # FTF-LOOP0-F2: a database the API cannot reach lands on its own front-door notice.
+        for label, exc in (
+            ("a driver error without a SQLSTATE (refused)", _operational(None)),
+            ("a lost connection (08006)", _operational("08006")),
+        ):
+            state["raise"] = exc
+            got = sign_in(strict=True)
+            set_cookies = cookies(got)
+            check(
+                "F",
+                f"{label}: {got.status_code} -> {got.headers.get('location')}",
+                got.status_code == 303
+                and got.headers.get("location")
+                == "http://localhost:3000/?login=database_unavailable"
+                and any(c.startswith('sovra_oidc_txn=""') for c in set_cookies)
+                and not any(c.startswith("sovra_session=") for c in set_cookies),
+            )
         slash = oidc.web_front_door_url(
             dataclasses.replace(settings, allowed_origin="https://factory.example/"),
             oidc.LOGIN_DATABASE_BUSY_PATH,
@@ -453,7 +507,6 @@ def part_f() -> None:
             )
         other_cases: tuple[tuple[str, BaseException], ...] = (
             ("another SQLSTATE (40001)", _operational("40001")),
-            ("a driver error without a SQLSTATE", _operational(None)),
             ("an IntegrityError (23505)", IntegrityError("SELECT", {}, _Driver("23505"))),
             ("a non-database error", RuntimeError("boom")),
         )

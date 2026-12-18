@@ -26,12 +26,15 @@ it; a statement that would exceed it fails visibly (Law 17) instead of pinning a
 
 from __future__ import annotations
 
+import logging
 from typing import Any, Final
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from sqlalchemy.exc import DBAPIError, OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
+
+_log = logging.getLogger(__name__)
 
 __all__ = [
     "API_LOCK_TIMEOUT_MS",
@@ -42,6 +45,8 @@ __all__ = [
     "DATABASE_BUSY_RETRY_AFTER_SECONDS",
     "DATABASE_UNAVAILABLE",
     "database_outage",
+    "database_unavailable_response",
+    "log_database_unavailable",
     "is_database_unavailable",
     "LOCK_NOT_AVAILABLE_SQLSTATE",
     "api_engine_connect_args",
@@ -132,8 +137,32 @@ def database_outage(exc: BaseException) -> HTTPException | None:
     if isinstance(exc, PoolTimeoutError) or is_database_busy(exc):
         return HTTPException(status_code=503, detail=DATABASE_BUSY, headers=retry)
     if is_database_unavailable(exc):
+        log_database_unavailable(exc)
         return HTTPException(status_code=503, detail=DATABASE_UNAVAILABLE, headers=retry)
     return None
+
+
+def log_database_unavailable(exc: BaseException) -> None:
+    """FTF-LOOP0-F2: one warning for a database the API cannot reach. Only the driver error's type
+    and SQLSTATE are logged -- never its message, which can carry a host, a role name or a DSN.
+    A permanent misconfiguration (a wrong password, a missing database: no SQLSTATE either) is
+    answered as transient ``database_unavailable``; this line is what makes it visible."""
+    orig = getattr(exc, "orig", None)
+    _log.warning(
+        "database unavailable: %s (sqlstate=%s, connection_invalidated=%s)",
+        type(orig).__name__ if orig is not None else type(exc).__name__,
+        getattr(orig, "sqlstate", None),
+        getattr(exc, "connection_invalidated", False),
+    )
+
+
+def database_unavailable_response() -> JSONResponse:
+    """FTF-LOOP0-F2: 503 ``database_unavailable`` with ``Retry-After``, in the API's envelope."""
+    return JSONResponse(
+        {"detail": DATABASE_UNAVAILABLE},
+        status_code=503,
+        headers={"Retry-After": str(DATABASE_BUSY_RETRY_AFTER_SECONDS)},
+    )
 
 
 def database_busy_response() -> JSONResponse:
@@ -147,7 +176,9 @@ def database_busy_response() -> JSONResponse:
 
 def install_database_busy_handler(app: FastAPI) -> None:
     """Answers a lock wait past the bound, and a pool with no free connection, as 503
-    ``database_busy``. Any other database error is re-raised unchanged (still a 500)."""
+    ``database_busy``; a database the API cannot reach (FTF-LOOP0-F2: ``is_database_unavailable``)
+    as 503 ``database_unavailable``, logged. Any other database error is re-raised unchanged
+    (still a 500)."""
 
     async def on_pool_timeout(_request: Request, _exc: Exception) -> JSONResponse:
         return database_busy_response()
@@ -155,6 +186,9 @@ def install_database_busy_handler(app: FastAPI) -> None:
     async def on_database_error(_request: Request, exc: Exception) -> JSONResponse:
         if is_database_busy(exc):
             return database_busy_response()
+        if is_database_unavailable(exc):
+            log_database_unavailable(exc)
+            return database_unavailable_response()
         raise exc
 
     app.add_exception_handler(PoolTimeoutError, on_pool_timeout)

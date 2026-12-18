@@ -89,7 +89,7 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from app.auth.oidc_settings import OidcSettings, is_internal_redirect_path
-from app.db.database_busy import is_database_busy
+from app.db.database_busy import DATABASE_UNAVAILABLE, database_outage
 
 _ALLOWED_ALGS = {"RS256", "ES256"}
 _TXN_COOKIE_NAME = "sovra_oidc_txn"
@@ -102,6 +102,8 @@ _TXN_SALT = "sovra-oidc-txn"
 # callback is a top-level browser navigation, so a 503 JSON body would be a raw page; the front
 # door reads this one closed `login` value and shows the shared busy text above sign-in.
 LOGIN_DATABASE_BUSY_PATH = "/?login=database_busy"
+# FTF-LOOP0-F2: the same for a database the API cannot reach (its own closed `login` value).
+LOGIN_DATABASE_UNAVAILABLE_PATH = "/?login=database_unavailable"
 
 
 def web_front_door_url(settings: OidcSettings, path: str) -> str:
@@ -610,14 +612,20 @@ def build_oidc_login_router(
         except (PoolTimeoutError, DBAPIError) as exc:
             # FTF-LOOP-2-T-F3: a busy database (no free pooled connection, a lock wait or a
             # statement past its bound) sends the browser back to the web front door with the shared
-            # busy notice, never a raw 503 JSON page. The login transaction is spent (its code
-            # was exchanged), so its cookie goes; signing in again starts a fresh one. Any other
-            # database error still reaches the app's handlers unchanged.
-            if isinstance(exc, DBAPIError) and not is_database_busy(exc):
+            # busy notice, never a raw 503 JSON page; FTF-LOOP0-F2: so does a database the API
+            # cannot reach (the same outage classification as the role guards), with its own
+            # notice. The login transaction is spent (its code was exchanged), so its cookie goes;
+            # signing in again starts a fresh one. Any other database error still reaches the
+            # app's handlers unchanged.
+            outage = database_outage(exc)
+            if outage is None:
                 raise
-            busy = RedirectResponse(
-                web_front_door_url(settings, LOGIN_DATABASE_BUSY_PATH), status_code=303
+            path = (
+                LOGIN_DATABASE_UNAVAILABLE_PATH
+                if outage.detail == DATABASE_UNAVAILABLE
+                else LOGIN_DATABASE_BUSY_PATH
             )
+            busy = RedirectResponse(web_front_door_url(settings, path), status_code=303)
             busy.delete_cookie(_TXN_COOKIE_NAME, secure=True, httponly=True, samesite="lax")
             return busy
         if membership is not MembershipStatus.ACTIVE:

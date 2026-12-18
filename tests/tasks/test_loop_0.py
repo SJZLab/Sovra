@@ -32,6 +32,12 @@ E  FTF-LOOP-0-F1: a database outage during the role lookup is a typed 503 from t
    programming or interface error with no SQLSTATE (the connection is fine) and a non-database
    error still surface as themselves.
 
+G  FTF-LOOP0-F2: every role lookup in apps/api goes through `lookup_role_or_outage` -- an AST
+   walk finds no other call to a `role_lookup` (the evaluation suite's member lookup and the
+   reviewer sync included); the evaluation suite's member lookup answers a busy or unreachable
+   database as the typed 503 and lets a programming error surface; and the walk is shown able
+   to fail on a demo module that calls the lookup directly.
+
 The live proof (real server process, PostgreSQL holding the lookup) is
 tests/integration/test_loop_0_role_lookup_off_loop.py; FTF-LOOP-0-F1's live outages (a refused
 connection, an exhausted pool, a statement and a lock past their bounds, a terminated backend)
@@ -657,11 +663,86 @@ def part_e() -> None:
             )
 
 
+# --------------------------------------------------------------------------------------- G
+def _direct_role_lookup_calls(source: str, name: str) -> list[str]:
+    """Calls to a `role_lookup` (any name ending in `role_lookup`) outside
+    `lookup_role_or_outage`, as `module:line`."""
+    import ast
+
+    tree = ast.parse(source)
+    allowed: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name == "lookup_role_or_outage":
+            allowed |= {id(n) for n in ast.walk(node)}
+    found = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or id(node) in allowed:
+            continue
+        func = node.func
+        called = func.id if isinstance(func, ast.Name) else getattr(func, "attr", "")
+        if called.endswith("role_lookup") and called not in {"build_role_lookup"}:
+            found.append(f"{name}:{node.lineno}")
+    return found
+
+
+def part_g() -> None:
+    from sqlalchemy.exc import OperationalError, ProgrammingError
+
+    from app.evaluation import evaluation_suite_routes as suites
+
+    api = ROOT / "apps" / "api" / "app"
+    direct = [
+        hit
+        for path in sorted(api.rglob("*.py"))
+        for hit in _direct_role_lookup_calls(
+            path.read_text(encoding="utf-8"), str(path.relative_to(api))
+        )
+    ]
+    check(
+        "G", f"no role lookup in apps/api bypasses lookup_role_or_outage ({direct})", direct == []
+    )
+    demo = "def f(role_lookup):\n    return role_lookup('i', 's', 'o')\n"
+    check(
+        "G",
+        "the walk refuses a demo module that calls a role lookup directly",
+        _direct_role_lookup_calls(demo, "demo.py") == ["demo.py:2"],
+    )
+
+    principal = AuthenticatedPrincipal(issuer="https://idp.example", subject="admin")
+    ctx = AuthorizedContext(
+        principal=principal, organization_id=ORG_A, role=Role.ORGANIZATION_ADMIN
+    )
+    for label, exc, want in (
+        ("a lock wait past the bound", OperationalError("SELECT", {}, _Driver("55P03")), 503),
+        ("a refused connection", OperationalError("SELECT", {}, _Driver(None)), 503),
+        ("a programming error", ProgrammingError("SELECT", {}, _Driver("42P01")), None),
+    ):
+
+        def lookup(_i: str, _s: str, _o: uuid.UUID, exc: BaseException = exc) -> Role | None:
+            raise exc
+
+        member = suites._member_lookup_for(ctx, lookup)
+        try:
+            member(ORG_A, "reviewer")
+            got: Any = "returned"
+        except HTTPException as caught:
+            got = (caught.status_code, caught.detail)
+        except BaseException as caught:  # noqa: BLE001
+            got = "itself" if caught is exc else type(caught).__name__
+        expected = (
+            (want, "database_busy" if "lock" in label else "database_unavailable")
+            if want
+            else "itself"
+        )
+        check("G", f"evaluation suite member lookup: {label} -> {got}", got == expected)
+
+
 def main() -> int:
     part_d()
     part_b()
     part_t()
     part_e()
+    part_g()
     if FAILURES:
         print(f"{CID} task proof: {len(FAILURES)} failed")
         return 1
