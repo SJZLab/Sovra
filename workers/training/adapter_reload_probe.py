@@ -63,7 +63,7 @@ from app.artifacts.artifact_crud import ActorInfo, ArtifactNotFoundError, get_ar
 from app.auth.audit_event_writer import write_audit_event
 from app.db.tenant_context import TenantContext, tenant_scoped_session_for
 from app.model_versions.model_version_crud import ModelVersionNotFoundError, get_model_version
-from workers.deploy.adapters.vllm_adapter.lora_loading import PARITY_PROMPT
+from workers.deploy.adapters.vllm_adapter.lora_loading import PARITY_DECODING, PARITY_PROMPT
 from workers.training import artifact_reload_inference as ari
 from workers.training.adapters.axolotl_adapter import supervisor as sv
 
@@ -96,8 +96,9 @@ RELOAD_PROBE_ERROR_CODES: Final = (
 PROBE_CHILD: Final = Path(sv.__file__).resolve().with_name("reload_probe.py")
 RELOAD_PROBE_SECONDS: Final = 600
 SERVING_PROFILE: Final = "cpu-peft"
-# The FTF-1003 serving probe's decoding (`LoraEngineProbe`): greedy, seeded, 16 new tokens.
-DECODING: Final[Mapping[str, int]] = {"temperature": 0, "seed": 0, "max_tokens": 16}
+# The FTF-1003 serving probe's own decoding (`LoraEngineProbe`: greedy, seeded, 16 new tokens),
+# taken from it, not restated: the reference answer is recorded under exactly what serving asks.
+DECODING: Final[Mapping[str, int]] = PARITY_DECODING
 AUDIT_PROBED: Final = "adapter_reload.probe"
 AUDIT_PROBE_FAILED: Final = "adapter_reload.probe_failed"
 
@@ -138,7 +139,7 @@ def _sha256_text(value: str) -> str:
 
 
 def _canonical(value: Mapping[str, object]) -> str:
-    return json.dumps(value, sort_keys=True, separators=(",", ":"))
+    return json.dumps(dict(value), sort_keys=True, separators=(",", ":"))
 
 
 PROBE_PROMPT_SHA256: Final = _sha256_text(PARITY_PROMPT)

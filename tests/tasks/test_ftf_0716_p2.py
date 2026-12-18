@@ -175,8 +175,8 @@ def probe_identity_suite() -> None:
     )
     check(
         "P2 decoding is the serving probe's: greedy (temperature 0), seed 0, 16 new tokens",
-        dict(arp.DECODING) == {"temperature": 0, "seed": 0, "max_tokens": 16}
-        and arp.DECODING["max_tokens"] == lora_loading._PARITY_MAX_TOKENS,
+        arp.DECODING is lora_loading.PARITY_DECODING
+        and dict(arp.DECODING) == {"temperature": 0, "seed": 0, "max_tokens": 16},
     )
     check(
         "P3 the prompt's sha256 is the prompt's own",
@@ -1210,6 +1210,58 @@ def binding_suite() -> None:
     )
 
 
+def from_environment_suite() -> None:
+    """FTF-0716-P1-F1 (P1 certification advisory E3): a serving store built by `from_environment`
+    (the live `deploy serving` path) carries the approved roots to the adapter gate."""
+    from workers.deploy import serving_store_binding as ssb
+
+    from app.serving.serving_deployment_store import ServingDeploymentError
+
+    seen: list[Any] = []
+
+    @contextlib.contextmanager
+    def session(factory: Any, context: Any) -> Iterator[Any]:
+        yield object()
+
+    def gate(*args: Any, approved_roots: Any = None) -> Any:
+        seen.append(approved_roots)
+        raise ServingDeploymentError("adapter_not_approved")
+
+    names = ("create_platform_engine", "install_tenant_pool_reset_guard",
+             "tenant_scoped_session_for", "approve_adapter_for_serving")  # fmt: skip
+    ssb_any: Any = ssb
+    saved = {name: getattr(ssb, name) for name in names}
+    ssb_any.create_platform_engine = lambda url: SimpleNamespace(url=url)
+    ssb_any.install_tenant_pool_reset_guard = lambda engine: None
+    ssb_any.tenant_scoped_session_for = session
+    ssb_any.approve_adapter_for_serving = gate
+    roots = (Path("/srv/serving-a"), Path("/srv/serving-b"))
+    try:
+        store = ssb.SqlServingStore.from_environment(
+            {ssb.DATABASE_URL_ENV: "postgresql+psycopg://sovra_app@db:5432/sovra"},
+            ORG,
+            request_id="req-f1",
+            approved_roots=roots,
+        )
+        with contextlib.suppress(ServingDeploymentError):
+            store.approve_adapter(PROJECT, VERSION)
+        bare = ssb.SqlServingStore.from_environment(
+            {ssb.DATABASE_URL_ENV: "postgresql+psycopg://sovra_app@db:5432/sovra"},
+            ORG,
+            request_id="req-f1b",
+        )
+        with contextlib.suppress(ServingDeploymentError):
+            bare.approve_adapter(PROJECT, VERSION)
+    finally:
+        for name, value in saved.items():
+            setattr(ssb_any, name, value)
+    check(
+        f"F1 an approval through a from_environment store reaches the gate with its roots; one "
+        f"built without roots passes none ({seen})",
+        seen == [roots, ()],
+    )
+
+
 def main() -> None:
     probe_identity_suite()
     report_suite()
@@ -1218,6 +1270,7 @@ def main() -> None:
     version_suite()
     command_suite()
     binding_suite()
+    from_environment_suite()
     real_child_suite()
     if FAILURES:
         print("\n".join(FAILURES))
