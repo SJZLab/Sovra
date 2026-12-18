@@ -64,7 +64,9 @@ cannot be read is state `blocked`, code `object_store_unavailable`; every other 
 the job's partially written base directory.
 
 Errors carry a stable code and a static reason only: no path, key, digest, field value or the text
-of an underlying exception reaches the message or the exception chain (META-LEAK).
+of an underlying exception reaches the message or the exception chain (META-LEAK). A refusal
+`outside_the_connection_policy` also names the layer that refused (`layer`, one of
+`REFUSAL_LAYERS`, FTF-R003-P5c-F3) on the error and in the refusal log; the reason is unchanged.
 
 Scope disclosed: tensors are verified (safe format, exact header/size coverage, digests) but not
 materialized into framework tensors -- that is the Axolotl load in FTF-R003/FTF-0708. Each object is
@@ -97,7 +99,11 @@ from packages.security.privacy_boundary import (
     guarded_fetch_in_boundary,
     runtime_private_boundary,
 )
-from packages.security.url_policy import ConnectionPolicy, OutboundPolicyError
+from packages.security.url_policy import (
+    ConnectionPolicy,
+    OutboundPolicyError,
+    validate_url_shape,
+)
 from tokenizers import Tokenizer
 
 from app.artifacts.adapter_package_identity import is_adapter_package
@@ -145,6 +151,8 @@ __all__ = [
     "STATE_FAILED",
     "BaseArtifactLoadError",
     "LoadedBaseArtifact",
+    "REFUSAL_LAYERS",
+    "refusal_layer",
     "load_base_artifact",
     "verify_base_artifact",
     "worker_artifact_policy",
@@ -262,6 +270,55 @@ class BaseArtifactLoadError(Exception):
         self.code = code
         self.reason = reason
         self.state = state
+        # FTF-R003-P5c-F3: which layer refused an `outside_the_connection_policy` store (see
+        # `REFUSAL_LAYERS`); None for every other refusal. Additive: the reason is unchanged.
+        self.layer: str | None = None
+
+
+# FTF-R003-P5c-F3: the layer that refused a store `outside_the_connection_policy`, in the order
+# the fetch checks them: the URL's scheme, its port, the rest of its shape (userinfo, host; all
+# FTF-H006 shape, before any socket), then the declared private boundary when one is enforced (it
+# pins the address into the declared network), else FTF-H006's own resolved-address check (no
+# private or loopback address). Inferred from the policy and the process's boundary, so it names
+# the layer for the production fetch; an injected fetch may refuse for its own reasons.
+REFUSAL_LAYERS: Final = ("scheme", "port", "shape", "boundary", "address")
+_DENIED_BY_POLICY: Final = "outside_the_connection_policy"
+
+
+def refusal_layer(connection: PrivateS3ConnectionConfig, policy: ConnectionPolicy) -> str:
+    """The layer that refused `connection`'s store under `policy` (one of `REFUSAL_LAYERS`),
+    worked out with FTF-H006's own checks in the fetch's order."""
+    endpoint = connection.endpoint
+    scheme = endpoint.scheme.lower()
+    if scheme not in policy.allowed_schemes:
+        return "scheme"
+    try:
+        # The port alone, on a host that cannot fail the shape check (no DNS is involved).
+        validate_url_shape(f"{scheme}://port.invalid:{endpoint.port}/", policy)
+    except OutboundPolicyError:
+        return "port"
+    try:
+        validate_url_shape(f"{endpoint.base_url}/", policy)
+    except OutboundPolicyError:
+        return "shape"  # userinfo in the host, an empty or unparseable host
+    try:
+        enforced = runtime_private_boundary() is not None
+    except PrivacyBoundaryError:
+        enforced = True  # configured but unloadable: the boundary itself fails closed
+    return "boundary" if enforced else "address"
+
+
+def _with_layer(
+    exc: BaseArtifactLoadError, connection: PrivateS3ConnectionConfig, policy: ConnectionPolicy
+) -> None:
+    if exc.reason == _DENIED_BY_POLICY:
+        exc.layer = refusal_layer(connection, policy)
+
+
+def _refused_event(event: str, exc: BaseArtifactLoadError) -> str:
+    """The refusal log's message: the event, and the layer when there is one. In the message, not
+    only in `extra`, so a worker with no log formatter still prints it on stderr."""
+    return event if exc.layer is None else f"{event} layer={exc.layer}"
 
 
 def _fail(code: str, reason: str) -> BaseArtifactLoadError:
@@ -668,13 +725,15 @@ def load_base_artifact(
     try:
         loaded = _load(config, artifact, connection, directory, active_policy, fetch)
     except BaseArtifactLoadError as exc:
+        _with_layer(exc, connection, active_policy)
         _log.warning(
-            "base_artifact_load_refused",
+            _refused_event("base_artifact_load_refused", exc),
             extra={
                 "artifact_id": str(artifact.id),
                 "config_sha256": config.config_sha256,
                 "code": exc.code,
                 "state": exc.state,
+                "layer": exc.layer,
                 "elapsed_ms": int((time.monotonic() - started) * 1000),
             },
         )
@@ -708,12 +767,14 @@ def verify_base_artifact(
     try:
         loaded = _load(None, artifact, connection, directory, active_policy, fetch)
     except BaseArtifactLoadError as exc:
+        _with_layer(exc, connection, active_policy)
         _log.warning(
-            "base_artifact_verify_refused",
+            _refused_event("base_artifact_verify_refused", exc),
             extra={
                 "artifact_id": str(artifact.id),
                 "code": exc.code,
                 "state": exc.state,
+                "layer": exc.layer,
                 "elapsed_ms": int((time.monotonic() - started) * 1000),
             },
         )
