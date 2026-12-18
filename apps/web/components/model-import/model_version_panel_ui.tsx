@@ -46,6 +46,7 @@ import {
   type UiError,
   useFocusNext,
   accessError,
+  isDatabaseBusy,
   isServerFailure,
   serverError,
 } from "../ui";
@@ -722,7 +723,7 @@ function Inner({
         // A retry whose first request did land: the role IS revoked. Show that state, not an error.
         attempt.current = null;
         setOutcome({ kind: "notice", text: "alreadyRevoked", role: a.role });
-      } else if (isServerFailure(reply.status)) {
+      } else if (isDatabaseBusy(reply.status, code)) {
         // FTF-LOOP-2-T-W: a busy database (503, its transaction rolled back) changed nothing: keep
         // the attempt -- an assign retry reuses its key and replays, a revoke retry
         // that did land answers role_not_assigned (shown as revoked above) -- and offer retry.
