@@ -179,6 +179,107 @@ def record_problems() -> list[str]:
     except cc.AxolotlConfigError as refused:
         if refused.code != "inputs_tampered":
             found.append(f"a rewritten fingerprint: {refused.code}")
+    # a malformed recorded fingerprint is refused at load, even under its own digest
+    for label, bad in (
+        ("not an object", "f" * 64),
+        ("a short sha256", {"sha256": "f" * 63, "tokenizer_revision": "r"}),
+        ("an uppercase sha256", {"sha256": "F" * 64, "tokenizer_revision": "r"}),
+        ("a non-string sha256", {"sha256": 7, "tokenizer_revision": "r"}),
+        ("an empty revision", {"sha256": "f" * 64, "tokenizer_revision": ""}),
+        ("a non-string revision", {"sha256": "f" * 64, "tokenizer_revision": 7}),
+        ("an extra key", {"sha256": "f" * 64, "tokenizer_revision": "r", "x": 1}),
+        ("a missing revision", {"sha256": "f" * 64}),
+    ):
+        broken, _d, _c = prepared_job()
+        manifest = json.loads((broken / "axolotl" / "compiled.json").read_text())
+        manifest["template_quantization_fingerprint"] = bad
+        try:
+            cc.load_compiled_inputs(broken, _write_manifest(broken, manifest))
+            found.append(f"a recorded fingerprint that is {label} loads")
+        except cc.AxolotlConfigError as refused:
+            if (refused.code, refused.reason) != ("inputs_tampered", "manifest_unreadable"):
+                found.append(f"a recorded fingerprint that is {label}: {refused.code}")
+    found.extend(_compile_problems())
+    return found
+
+
+def _compile(
+    revision: str | None, *, base_facts: dict[str, Any] | None = None, edit: Any = None
+) -> Any:
+    """Compile a fresh prepared job with this revision (and base facts); the compile or its
+    refusal."""
+    from workers.training.training_job_preparation import prepare_training_job
+
+    case = t2.fix.build()
+    prepared = prepare_training_job(
+        case.config,
+        case.artifact,
+        connection=t2.fix.fx.CONNECTION,
+        workspace_root=case.root,
+        mount_datasets=t2.fix.mount,
+        training_conversations=lambda _m: case.train,
+        fetch=case.store.fetch,
+    )
+    if edit is not None:
+        edit(prepared.base.directory)
+    facts = None
+    if base_facts is not None:
+        facts = {
+            **base_facts,
+            "base_manifest_sha256": sv.base_manifest_sha256(prepared.base.directory),
+        }
+    try:
+        return cc.compile_axolotl_inputs(
+            case.config,
+            job_directory=prepared.job_directory,
+            base_directory=prepared.base.directory,
+            renderer=prepared.chat_renderer,
+            splits=case.splits(),
+            base_facts=facts,
+            tokenizer_revision=revision,
+        )
+    except cc.AxolotlConfigError as refused:
+        return refused
+
+
+def _compile_problems() -> list[str]:
+    found: list[str] = []
+    plain = _compile(None)
+    if isinstance(plain, cc.AxolotlConfigError):
+        return [f"a compile without a revision is refused: {plain.code}"]
+    manifest = json.loads((plain.directory / cc.INPUTS_MANIFEST).read_text())
+    if "template_quantization_fingerprint" in manifest:
+        found.append("a compile without a revision records a fingerprint")
+    other = _compile("rev-a", base_facts={"tokenizer_revision": "rev-b"})
+    if not isinstance(other, cc.AxolotlConfigError) or (other.code, other.reason) != (
+        "base_facts_not_this_base",
+        "base_facts_record_another_tokenizer",
+    ):
+        found.append(
+            f"base facts of another tokenizer revision: {getattr(other, 'code', 'compiled')}"
+        )
+    same = _compile("rev-a", base_facts={"tokenizer_revision": "rev-a"})
+    if isinstance(same, cc.AxolotlConfigError):
+        found.append(f"base facts of the same revision are refused: {same.code} {same.reason}")
+    else:
+        recorded = json.loads((same.directory / cc.INPUTS_MANIFEST).read_text())
+        if (
+            recorded.get("template_quantization_fingerprint", {}).get("tokenizer_revision")
+            != "rev-a"
+        ):
+            found.append("the compile does not record the revision it was given")
+
+    def unreadable(base: Path) -> None:
+        (base / "tokenizer_config.json").write_text("{not json")
+
+    broken = _compile("rev-a", edit=unreadable)
+    if not isinstance(broken, cc.AxolotlConfigError) or (broken.code, broken.reason) != (
+        "fingerprint_unavailable",
+        "tokenizer_config_unreadable",
+    ):
+        found.append(
+            f"an unreadable tokenizer config compiles: {getattr(broken, 'code', 'compiled')}"
+        )
     return found
 
 
