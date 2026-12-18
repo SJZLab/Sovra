@@ -63,6 +63,12 @@ SCAN_TRACED_SLACK_BYTES = 8 << 20
 SCAN_RSS_CEILING_BYTES = 128 << 20  # declared: coarse RSS ceiling of the scan after verification
 VERIFY_RATIO_LIMIT = 2.5  # declared: verify_manifest's peak over the manifest's own size
 WORKER_SLACK_BYTES = 8 << 20  # declared: a worker process may peak this much higher
+# Per-record bounds on the scan's phases, where the worker read-ahead window (the noise in the
+# whole-scan peak) is not in play, tight enough that a compact O(N) array (4 B per record) fails:
+# what pass 1 leaves allocated when pass 2 starts, and pass 3's peak above its entry, whose only
+# declared O(N) term is the 4-byte partner counter per record.
+PASS1_RETAINED_BYTES_PER_RECORD = 1.0
+SEMANTIC_BYTES_PER_RECORD = 4.0 + 1.0
 BUCKET_MEMBER_BYTES = 620  # declared: the scan's memory per member of the current bucket
 TIME_RATIO_LIMIT = 1.2  # declared: time per record at 10x the records may grow at most 20%
 FAILURES: list[str] = []
@@ -361,7 +367,7 @@ def measure(
     verify_traced_peak = tracemalloc.get_traced_memory()[1] - manifest_bytes
     tracemalloc.stop()
     parts: dict[str, int] = {}
-    verify, findings = ss._verify_manifest, ss._findings
+    verify, findings, semantic = ss._verify_manifest, ss._findings, ss._semantic
 
     def timed_verify(checked: Any) -> None:
         start = _status("VmRSS")
@@ -373,13 +379,27 @@ def measure(
             tracemalloc.start()
 
     def sized_findings(scan: Any, *args: Any) -> Any:
+        if traced:  # what pass 1 left allocated (the read-ahead window has drained)
+            parts["pass1_retained_bytes"] = tracemalloc.get_traced_memory()[0]
         parts["largest_bucket"] = scan.db.execute(
             "SELECT coalesce(max(c), 0) FROM (SELECT count(*) AS c FROM band GROUP BY k)"
         ).fetchone()[0]
         return findings(scan, *args)
 
+    def phased_semantic(scan: Any, *args: Any) -> Any:
+        if not traced:
+            return semantic(scan, *args)
+        current, peak = tracemalloc.get_traced_memory()
+        parts["traced_peak_before_semantic"] = peak
+        tracemalloc.reset_peak()
+        try:
+            return semantic(scan, *args)
+        finally:
+            parts["semantic_peak_above_entry_bytes"] = tracemalloc.get_traced_memory()[1] - current
+
     setattr(ss, "_verify_manifest", timed_verify)  # noqa: B010 -- measurement hook
     setattr(ss, "_findings", sized_findings)  # noqa: B010 -- measurement hook
+    setattr(ss, "_semantic", phased_semantic)  # noqa: B010 -- measurement hook
     workers = WorkerPeaks()
     workers.start()
     try:
@@ -399,10 +419,12 @@ def measure(
         baseline = parts.pop("after_verify_baseline")
         after_verify_peak = _status("VmHWM") - baseline
         if traced:
-            parts["after_verify_traced_peak_bytes"] = tracemalloc.get_traced_memory()[1]
+            parts["after_verify_traced_peak_bytes"] = max(
+                parts.pop("traced_peak_before_semantic", 0), tracemalloc.get_traced_memory()[1]
+            )
     finally:
         tracemalloc.stop()
-        ss._verify_manifest, ss._findings = verify, findings
+        ss._verify_manifest, ss._findings, ss._semantic = verify, findings, semantic
         worker_peak = workers.stop()
     found = {
         frozenset({f.record_id_a, f.record_id_b})
@@ -489,10 +511,31 @@ def memory(sizes: tuple[int, int], processes: int, work: Path) -> dict[str, Any]
             f"scan after verification, Python allocations (tracemalloc): {sizes[1]} records "
             f"peak {grow / 2**20:+.2f} MiB vs {sizes[0]} "
             f"({small['after_verify_traced_peak_bytes'] / 2**20:.2f} -> "
-            f"{large['after_verify_traced_peak_bytes'] / 2**20:.2f} MiB), declared slack "
-            f"{SCAN_TRACED_SLACK_BYTES / 2**20:.0f} MiB",
+            f"{large['after_verify_traced_peak_bytes'] / 2**20:.2f} MiB, "
+            f"{grow / (large['records'] - small['records']):+.1f} B per added record), "
+            f"declared slack {SCAN_TRACED_SLACK_BYTES / 2**20:.0f} MiB",
             grow < SCAN_TRACED_SLACK_BYTES,
         )
+        added = large["records"] - small["records"]
+        for key, limit, label in (
+            (
+                "pass1_retained_bytes",
+                PASS1_RETAINED_BYTES_PER_RECORD,
+                "what pass 1 leaves allocated when pass 2 starts",
+            ),
+            (
+                "semantic_peak_above_entry_bytes",
+                SEMANTIC_BYTES_PER_RECORD,
+                "pass 3's peak above its entry (declared: a 4-byte partner counter per record)",
+            ),
+        ):
+            per_record = (large[key] - small[key]) / added
+            check(
+                "MEMORY",
+                f"{label}: {per_record:+.2f} B per added record ({small[key] / 2**20:.2f} -> "
+                f"{large[key] / 2**20:.2f} MiB), limit {limit:.1f} B",
+                per_record <= limit,
+            )
         ceiling = max(r["after_verify_peak_rss_bytes"] for r in (small, large))
         check(
             "MEMORY",
@@ -530,6 +573,8 @@ def memory(sizes: tuple[int, int], processes: int, work: Path) -> dict[str, Any]
         "scan_traced_slack_bytes": SCAN_TRACED_SLACK_BYTES,
         "scan_rss_ceiling_bytes": SCAN_RSS_CEILING_BYTES,
         "verify_ratio_limit": VERIFY_RATIO_LIMIT,
+        "pass1_retained_bytes_per_record": PASS1_RETAINED_BYTES_PER_RECORD,
+        "semantic_bytes_per_record": SEMANTIC_BYTES_PER_RECORD,
     }
 
 
@@ -544,7 +589,11 @@ def duplicates(sizes: tuple[int, int], work: Path) -> dict[str, Any]:
             f"{run.get('records')} copies across roles: {run.get('status')}/"
             f"{run.get('reason_code')}, {run.get('findings')} findings, peak "
             f"{int(run.get('scan_peak_rss_bytes', 0)) >> 20} MiB",
-            run.get("findings") == sl.DEFAULT_MAX_FINDINGS,  # the walk stopped at the limit
+            run.get("findings") == sl.DEFAULT_MAX_FINDINGS  # the walk stopped at the limit
+            # the route is blocked on purpose (only the hash methods run): a change in route
+            # semantics shows here
+            and (run.get("status"), run.get("reason_code"))
+            == ("blocked", "security_profile_route_blocked"),
         )
     if "scan_peak_rss_bytes" in small and "scan_peak_rss_bytes" in large:
         grow = large["scan_peak_rss_bytes"] - small["scan_peak_rss_bytes"]
