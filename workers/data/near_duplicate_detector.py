@@ -103,6 +103,7 @@ import hashlib
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from operator import methodcaller
 
 __all__ = [
     "SUPPORTED_PURPOSES",
@@ -135,6 +136,8 @@ _MINHASH_FUNCTIONS = 32
 _LSH_BANDS = 16
 _LSH_ROWS_PER_BAND = _MINHASH_FUNCTIONS // _LSH_BANDS
 _EMBEDDING_DIMENSIONS = 256
+_MINHASH_SALTS = tuple(salt.to_bytes(4, "big") for salt in range(_MINHASH_FUNCTIONS))
+_DIGEST = methodcaller("digest")
 
 
 class NearDuplicateDetectionError(ValueError):
@@ -250,17 +253,17 @@ def _minhash_signature(shingles: frozenset[str]) -> tuple[int, ...]:
     of raising."""
     if not shingles:
         return tuple(0 for _ in range(_MINHASH_FUNCTIONS))
-    signature: list[int] = []
-    for salt in range(_MINHASH_FUNCTIONS):
-        salt_bytes = salt.to_bytes(4, "big")
-        min_value = min(
-            int.from_bytes(
-                hashlib.blake2b(salt_bytes + shingle.encode("utf-8")).digest()[:8], "big"
-            )
-            for shingle in shingles
+    # Each value is min over shingles of int(first 8 bytes of BLAKE2b(salt || shingle)). The
+    # smallest full digest (bytes compare lexicographically) has the smallest 8-byte prefix, so
+    # taking `min` over the digests and converting once gives the same value with the loop in C
+    # (FTF-0513-F1: about a third faster, bit-identical, proven in tests/tasks/test_ftf_0513_f1.py).
+    encoded = [shingle.encode("utf-8") for shingle in shingles]
+    return tuple(
+        int.from_bytes(
+            min(map(_DIGEST, map(hashlib.blake2b, map(salt.__add__, encoded))))[:8], "big"
         )
-        signature.append(min_value)
-    return tuple(signature)
+        for salt in _MINHASH_SALTS
+    )
 
 
 def _lsh_bucket_keys(signature: tuple[int, ...]) -> tuple[str, ...]:
@@ -415,6 +418,53 @@ def _extract_features(content: object) -> _ConversationFeatures:
         user_goal=user_goal,
         tool_sequence=tuple(tool_sequence),
         output_template=output_template,
+    )
+
+
+def _features_from_parts(
+    normalized_text: str, user_goal: str, tool_sequence: tuple[str, ...], output_template: str
+) -> _ConversationFeatures:
+    """The features of one record rebuilt from the four parts `_extract_features` extracted
+    (FTF-0513-F1's streaming scan spills those parts to disk and rebuilds from them). Tokens and
+    shingles are derived exactly as `_extract_features` derives them; tests/tasks/
+    test_ftf_0513_f1.py proves the rebuilt features equal the extracted ones."""
+    return _ConversationFeatures(
+        normalized_text=normalized_text,
+        tokens=_tokenize_words(normalized_text),
+        shingles=_char_ngrams(normalized_text),
+        user_goal=user_goal,
+        tool_sequence=tool_sequence,
+        output_template=output_template,
+    )
+
+
+def _structure(features: _ConversationFeatures) -> tuple[tuple[str, ...], str, str]:
+    """Method 7's agent-trace shape: tool sequence, user goal and output template."""
+    return features.tool_sequence, features.user_goal, features.output_template
+
+
+def _pair_scores(
+    features_a: _ConversationFeatures,
+    embedding_a: tuple[float, ...],
+    features_b: _ConversationFeatures,
+    embedding_b: tuple[float, ...],
+) -> tuple[float, float, float, bool]:
+    """Methods 4-7 for one candidate pair, as `detect_near_duplicates` scores it: character
+    n-gram Jaccard, token Jaccard, embedding cosine and the agent-trace structural match.
+    FTF-0513-F1's streaming scan scores its pairs here; its proofs show every report equals
+    the in-memory scan's, scores included."""
+    character_ngram_similarity = _jaccard(features_a.shingles, features_b.shingles)
+    token_jaccard_similarity = _jaccard(frozenset(features_a.tokens), frozenset(features_b.tokens))
+    embedding_cosine_similarity = _cosine_similarity(embedding_a, embedding_b)
+    # The same three fields `detect_near_duplicates` compares, as one tuple per side.
+    structural_match = _structure(features_a) == _structure(features_b) and bool(
+        features_a.tool_sequence or features_a.user_goal
+    )
+    return (
+        character_ngram_similarity,
+        token_jaccard_similarity,
+        embedding_cosine_similarity,
+        structural_match,
     )
 
 
