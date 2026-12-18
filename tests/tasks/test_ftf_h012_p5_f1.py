@@ -811,6 +811,64 @@ def outage_problems() -> list[str]:
                 restore()
             if got != expected:
                 found.append(f"a rename refused by {constraint}: {got}, not {expected}")
+        # ...and every other answer of the edit route, so the handler is pinned whole
+        from app.auth.tenant_isolation_query_guards import TenantContextError
+
+        def answer(outcome: Any) -> Callable[..., Any]:
+            def edit(*_a: Any, **_k: Any) -> Any:
+                if isinstance(outcome, BaseException):
+                    raise outcome
+                return outcome
+
+            return edit
+
+        for label, outcome, expected in (
+            ("an edit applied", "edited-row", (200, {"row": "edited-row"})),
+            (
+                "an unknown source",
+                crud.DatasetSourceConnectionNotFoundError("x"),
+                (404, {"detail": "not_found"}),
+            ),
+            ("no tenant context", TenantContextError("x"), (404, {"detail": "not_found"})),
+            (
+                "a revoked source",
+                crud.DatasetSourceConnectionStateError("revoked"),
+                (409, {"detail": "revoked"}),
+            ),
+            (
+                "an invalid edit",
+                ValueError("display_name too long"),
+                (400, {"detail": "display_name too long"}),
+            ),
+        ):
+            restores_edit = [
+                _swap(routes, "update_dataset_source_connection", answer(outcome)),
+                _swap(routes, "_serialize", lambda row: {"row": row}),
+            ]
+            app = FastAPI()
+            app.include_router(
+                routes.build_dataset_source_connection_router(
+                    lambda: None,  # type: ignore[arg-type,return-value]
+                    principal_resolver=lambda _r: AuthenticatedPrincipal("https://i", "admin"),
+                    role_lookup=lambda *_: Role.ORGANIZATION_ADMIN,
+                    secret_manager_config_factory=lambda: None,
+                )
+            )
+            try:
+                reply = TestClient(app, raise_server_exceptions=False).patch(
+                    f"/api/v1/organizations/{org}/projects/{project}/dataset-sources/"
+                    f"{uuid.uuid4()}",
+                    json={"display_name": "x"},
+                )
+                try:
+                    got = (reply.status_code, reply.json())
+                except ValueError:
+                    got = (reply.status_code, None)
+            finally:
+                for undo in restores_edit:
+                    undo()
+            if got != expected:
+                found.append(f"edit, {label}: {got}, not {expected}")
         # the same create with the backend up: stored and inserted with the request's own values
         backend = _Backend(_kv())
         sessions.append(_Session())
