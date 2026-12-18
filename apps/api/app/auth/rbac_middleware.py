@@ -64,6 +64,10 @@ from enum import Enum
 
 from fastapi import HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
+
+from app.db.database_busy import database_outage
 
 _MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
@@ -195,6 +199,23 @@ async def _read_json_body(request: Request, oversize: tuple[int, str]) -> object
         return None
 
 
+def lookup_role_or_outage(
+    role_lookup: RoleLookup, issuer: str, subject: str, organization_id: uuid.UUID
+) -> Role | None:
+    """FTF-LOOP-0-F1: the role lookup, run in the threadpool by `require_role` and by the my-role
+    guard. A database outage during it is a typed 503 (`database_busy` for a lock or statement
+    past its bound or no free pooled connection, `database_unavailable` for a refused or lost
+    connection), never an untyped 500 (Law 17); any other error -- a programming error included
+    -- surfaces as itself."""
+    try:
+        return role_lookup(issuer, subject, organization_id)
+    except (DBAPIError, PoolTimeoutError) as exc:
+        outage = database_outage(exc)
+        if outage is None:
+            raise
+        raise outage from exc
+
+
 def require_role(
     allowed_roles: frozenset[Role] | set[Role],
     *,
@@ -236,7 +257,7 @@ def require_role(
         # by the database (a lock, a slow statement) waits on its own thread while every other
         # request is served. The organization is passed explicitly, never through a context var.
         role = await run_in_threadpool(
-            role_lookup, principal.issuer, principal.subject, organization_id
+            lookup_role_or_outage, role_lookup, principal.issuer, principal.subject, organization_id
         )
         if role is None or role not in allowed:
             raise HTTPException(status_code=403, detail="role_not_authorized")

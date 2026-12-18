@@ -318,6 +318,8 @@ def wait_state(case: str, lease: str, wanted: set[str], timeout: float = 300) ->
         if rc != 0 or state in wanted:
             break
         time.sleep(3)
+    else:  # never reached a wanted state: a timeout, never the last state passing as an end
+        state = f"timed out at {state!r}, wanted one of {sorted(wanted)}"
     return state, seen
 
 
@@ -1217,7 +1219,7 @@ def run_p4(allowed_ip: str) -> None:
         rc == 0 and sub.get("status") == "SUBMITTED",
         sub,
     )
-    state, _ = wait_state("p4-submit", lease, {"SUCCEEDED", "FAILED"}, timeout=420)
+    state, _ = wait_state("p4-submit", lease, {"succeeded", "failed"}, timeout=420)
     rc, logs = worker("p4-logs", "logs", "--lease-id", lease)
     lines = str(logs.get("text", "")).splitlines()
     line = next((x for x in lines if x.startswith("SOVRA-P4-RESULT ")), "")
@@ -1225,8 +1227,11 @@ def run_p4(allowed_ip: str) -> None:
     check(
         "p4-own",
         f"the job wrote and read back its own prefix ({state})",
-        got.get("own_put") == 200 and got.get("own_get") == 200 and got.get("own_body_ok") is True,
-        got,
+        state == "succeeded"
+        and got.get("own_put") == 200
+        and got.get("own_get") == 200
+        and got.get("own_body_ok") is True,
+        {"state": state, **got},
     )
     for label in ("other_tenant", "other_project"):
         check(
