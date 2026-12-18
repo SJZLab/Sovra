@@ -2594,8 +2594,7 @@ def run_argv_sampler(step: str, secret_value: str) -> tuple[int | None, int | No
 def argv_control_selftest(rounds: int = 3) -> int:
     """S24 (FTF-R008-P2a2b-F3): P13's control is deterministic. Run with the real sampler, the
     control with a secret on its command line is counted every time (it lives until two sampler
-    passes have run, not a fixed 30 ms), and the same control without the secret is never counted;
-    the old 30 ms control is shown for comparison only."""
+    passes have run, not a fixed 30 ms), and the same control without the secret is never counted."""
     missed = 0
     value = secrets.token_urlsafe(18)
     for n in range(rounds):
@@ -4942,8 +4941,13 @@ def argv_control(argument: str) -> str:
         # first argument to be python3 itself, not for text the shell's script also contains.
         'until tr "\\000" "\\n" < /proc/$c/cmdline 2>/dev/null | head -n 1 | grep -qx python3 '
         "|| [ $i -ge 200 ]; do sleep 0.005; i=$((i + 1)); done; "
-        "n0=$(cat /tmp/.sovra-n 2>/dev/null || echo 0); i=0; "
-        'while [ "$(cat /tmp/.sovra-n 2>/dev/null || echo 0)" -lt $((n0 + 2)) ] '
+        # The sampler rewrites its pass counter each pass (the file is empty for an instant), so a
+        # read that is not a number is read again: never taken as 0, which would end the wait.
+        "passes() { v=; j=0; while :; do v=$(cat /tmp/.sovra-n 2>/dev/null); "
+        "case $v in ''|*[!0-9]*) [ $j -ge 100 ] && v=0 && break; j=$((j + 1)); sleep 0.001;; "
+        "*) break;; esac; done; echo $v; }; "
+        "n0=$(passes); i=0; "
+        'while [ "$(passes)" -lt $((n0 + 2)) ] '
         "&& [ $i -lt 500 ]; do sleep 0.01; i=$((i + 1)); done; "
         "kill $c 2>/dev/null; wait $c 2>/dev/null"
     )
