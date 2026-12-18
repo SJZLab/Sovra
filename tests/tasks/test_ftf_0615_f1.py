@@ -58,7 +58,7 @@ PREFLIGHT_MARKER = "<!-- preflight: 0063_case_status_reason_pair -->"
 # even from a client that sends each statement separately and so drops `SET row_security`)
 ROLE_GUARD = """DO $$
 BEGIN
-  IF NOT (SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = current_user) THEN
+  IF NOT COALESCE((SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = current_user), false) THEN
     RAISE EXCEPTION 'upgrade preflight: run as a superuser or a BYPASSRLS role';
   END IF;
 END

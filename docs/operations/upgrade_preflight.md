@@ -38,7 +38,7 @@ condition is false. The condition never evaluates to NULL, so no refused row is 
 ```sql
 DO $$
 BEGIN
-  IF NOT (SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = current_user) THEN
+  IF NOT COALESCE((SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = current_user), false) THEN
     RAISE EXCEPTION 'upgrade preflight: run as a superuser or a BYPASSRLS role';
   END IF;
 END
