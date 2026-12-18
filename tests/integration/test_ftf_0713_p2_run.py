@@ -15,7 +15,15 @@ checkpoints every 4 steps.
     `base_manifest_sha256` is the base manifest the compile recorded and the manifest's model
     section names. Every published checkpoint is `full_resume_eligible` with no reason; the final
     artifact is `adapter_only`, never eligible. The manifest's data section lists the train and
-    validation files only (Law 12).
+    validation files only (Law 12). The trainer trained on exactly the compiled rows (A4): the
+    manifest's train row count is the split's served count, the trainer's own train dataset
+    (the preflight child's `train_rows`) holds that many rows, and the run's global step, the
+    trainer state's and its `max_steps` are Axolotl's ceil(rows x epochs / (micro batch x
+    accumulation)) from the compiled config, whose three values must be the experiment's own, the
+    trainer state reporting that micro batch.
+  - A5: L2 and L3 run whenever L1 left a completed first run with checkpoint 4, whatever else L1
+    judged; when it left none, each section that could not run is reported as a failure naming
+    it, so a red L1 never hides the checks that did not run.
   - L3 refusals, each on a fresh "killed right after checkpoint 4" state (every later checkpoint
     and the final adapter deleted) under a fresh lease, with the publication and its manifest
     re-recorded consistently so that ONLY eligibility can refuse (the files re-hash to the
@@ -44,6 +52,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import math
 import shutil
 import sys
 import threading
@@ -184,6 +193,47 @@ def rerecord(job: Path, step: int, *, eligible_claim: bool = False) -> None:
     write_publication(job, document)
 
 
+def compiled_train_rows(manifest: dict[str, Any]) -> object:
+    """The compiled train split's row count as the publication manifest's data section records it
+    (`checkpoint_manifest`, from the compile's own file entry), or None when it names no train file."""
+    rows = [d.get("rows") for d in manifest.get("data", []) if d.get("role") == "train"]
+    return rows[0] if len(rows) == 1 else None
+
+
+def trainer_train_rows(job: Path) -> int | None:
+    """How many rows the trainer's own train dataset held: the `train_rows` the preflight child
+    reported (the last JSON line of the kept `run/preflight.log`; the child builds the trainer
+    exactly as `axolotl.cli.train` does), or None when there is no such report."""
+    try:
+        lines = (job / "run" / "preflight.log").read_text("utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    for line in reversed(lines):
+        if line.startswith("{"):
+            try:
+                report = json.loads(line)
+            except ValueError:
+                return None
+            rows = report.get("train_rows") if type(report) is dict else None
+            return len(rows) if type(rows) is list else None
+    return None
+
+
+def trainer_state(checkpoint: Path) -> dict[str, Any]:
+    """The trainer's own `trainer_state.json` in a checkpoint ({} when unreadable)."""
+    try:
+        state = json.loads((checkpoint / "trainer_state.json").read_text("utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return state if type(state) is dict else {}
+
+
+def skipped(section: str) -> None:
+    """A section that cannot run because L1 left no state for it: an explicit failure naming it,
+    never a silent skip (a red L1 must not hide how many checks did not run)."""
+    check(f"{section} NOT RUN because L1 failed (no completed first run to start from)", False)
+
+
 # ---- the database ----------------------------------------------------------------------------
 def trainers(live: Any, lease_id: str) -> int:
     return int(
@@ -261,23 +311,89 @@ class Job:
         return code, result
 
 
-def section_first_run(job: Job) -> dict[int, float]:
+def section_first_run(job: Job) -> dict[int, float] | None:
+    """L1. Returns the uninterrupted run's losses, or None when the run left no completed state
+    (a published checkpoint 4) for L2/L3 to start from."""
     live = job.live
     started = time.monotonic()
     code, result = job.run(job.lease, job.holder)
     receipt = result.get("receipt", {})
-    steps = -(-live.proof.role_count["train"] // 2)
+    completed = code == cli.EXIT_SUPPORTED and result.get("status") == "COMPLETED"
     check(
-        f"L1 run: COMPLETED on cpu by the real pinned Axolotl, {steps} steps, checkpoints every "
-        f"{INTERVAL} ({code} {result}, {time.monotonic() - started:.0f} s)",
-        code == cli.EXIT_SUPPORTED
-        and result.get("status") == "COMPLETED"
-        and receipt.get("global_step") == steps
+        f"L1 run: COMPLETED on cpu by the real pinned Axolotl, generation 1, not a resume "
+        f"({code} {result}, {time.monotonic() - started:.0f} s)",
+        completed
         and receipt.get("publication_generation") == 1
         and receipt.get("resumed_from_step") is None,
     )
+    if not (job.directory / "publication.json").is_file():
+        check("L1 the run published publication.json", False)
+        return None
     document = publication(job.directory)
     manifest = document.get("manifest", {})
+    output = job.directory / "output"
+    # FTF-0713-P2 A4: the rows the trainer trained on are the compiled dataset's rows, counted
+    # from the publication manifest (the compile's record), never a literal.
+    compiled = compiled_train_rows(manifest)
+    trained = trainer_train_rows(job.directory)
+    check(
+        f"L1 the compiled train row count the manifest records is the split's served count "
+        f"({compiled} vs {live.proof.role_count.get('train')})",
+        type(compiled) is int and compiled > 0 and compiled == live.proof.role_count.get("train"),
+    )
+    check(
+        f"L1 the trainer's own train dataset held exactly the compiled rows (preflight "
+        f"train_rows {trained} vs manifest {compiled})",
+        type(compiled) is int and trained == compiled,
+    )
+    final = max(checkpoint_steps(output), default=None) if output.is_dir() else None
+    state = trainer_state(output / f"checkpoint-{final}") if final is not None else {}
+    # The batch, accumulation and epochs of the compiled config the trainer was given; the
+    # trainer's own state must report that batch (one CPU device).
+    config = cc.load_compiled_inputs(job.directory, job.digest).inputs.config
+    micro, accumulate, epochs = (
+        config.get("micro_batch_size"),
+        config.get("gradient_accumulation_steps"),
+        config.get("num_epochs"),
+    )
+    # The compiled values are the code under test: they must be the experiment's own choice (its
+    # stored config, an independent source), or a compile that maps them wrong would pass here.
+    chosen = (getattr(live.experiment, "config_json", None) or {}).get("hyperparameters", {})
+    check(
+        f"L1 the compiled micro batch, accumulation and epochs are the experiment's "
+        f"({micro}, {accumulate}, {epochs} vs {chosen.get('micro_batch_size')}, "
+        f"{chosen.get('gradient_accumulation_steps')}, {chosen.get('epochs')})",
+        micro is not None
+        and (micro, accumulate, epochs)
+        == (
+            chosen.get("micro_batch_size"),
+            chosen.get("gradient_accumulation_steps"),
+            chosen.get("epochs"),
+        ),
+    )
+    # Axolotl's own step count (`axolotl.utils.trainer.calculate_total_num_steps`, no sample
+    # packing, one device): ceil(rows x epochs / (micro batch x accumulation)), set as max_steps.
+    expected: int | None = None
+    if (
+        type(compiled) is int
+        and type(micro) is int
+        and type(accumulate) is int
+        and type(epochs) is int
+        and min(compiled, micro, accumulate, epochs) > 0
+    ):
+        expected = math.ceil(compiled * epochs / (micro * accumulate))
+    check(
+        f"L1 the trainer stepped through exactly the compiled rows: global_step "
+        f"{receipt.get('global_step')} (trainer_state {state.get('global_step')}, max_steps "
+        f"{state.get('max_steps')}, batch {state.get('train_batch_size')}) == "
+        f"ceil({compiled} rows x {epochs} epoch(s) / (micro batch {micro} x accumulation "
+        f"{accumulate})) = {expected}",
+        expected is not None
+        and state.get("train_batch_size") == micro
+        and receipt.get("global_step") == expected
+        and state.get("global_step") == expected
+        and state.get("max_steps") == expected,
+    )
     check(
         f"L1 the receipt's manifest_sha256 is the publication manifest's own sha256 and the one "
         f"its content hashes to ({receipt.get('manifest_sha256')} vs "
@@ -322,8 +438,9 @@ def section_first_run(job: Job) -> dict[int, float]:
             f"L1 resume_eligibility on the real publication: checkpoint {step} eligible ({reasons})",
             eligible,
         )
-    output = job.directory / "output"
-    uninterrupted = real.losses(output / f"checkpoint-{max(checkpoint_steps(output))}")
+    if not (completed and final is not None and RESUME_STEP in checkpoint_steps(output)):
+        return None
+    uninterrupted = real.losses(output / f"checkpoint-{final}")
     shutil.copytree(job.directory, job.snapshot, symlinks=True)
     return uninterrupted
 
@@ -503,7 +620,15 @@ def main() -> None:
     job = Job(live)
     try:
         uninterrupted = section_first_run(job)
-        if not FAILURES:
+        # FTF-0713-P2 A5: an L1 failure never silently skips L2/L3. Both run whenever the first
+        # run left a completed state to start from, whatever else L1 judged; when it left none,
+        # each section that could not run is an explicit failure naming it.
+        if uninterrupted is None:
+            skipped(
+                "L3 refusals (optimizer_state_missing, rng_state_missing, manifest_absent, manifest_inconsistent)"
+            )
+            skipped("L2 resume after a kill right after checkpoint 4")
+        else:
             section_refusals(job)
             section_resume(job, uninterrupted)
     finally:
