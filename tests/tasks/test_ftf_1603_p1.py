@@ -1,0 +1,601 @@
+# ruff: noqa: E501
+"""FTF-1603-P1 -- paused restore, without a database (its behaviour on PostgreSQL is
+tests/integration/test_ftf_1603_p1_restore.py).
+
+  A  `restore` order and refusals: role, clean target, database restore, organisations, a hold for
+     every organisation, read-back, then the buckets; a non-clean target, a role that cannot bypass
+     row-level security, an organisation without an object backup and an incomplete hold each stop
+     it with their code and no later step runs; an unvalidated database restore is still held.
+  B  `parse_object_backups` accepts only canonical organisation ids with a backup id.
+  C  `restore_hold_block`: held -> `effects_paused_after_restore`; any read failure ->
+     `effect_hold_unreadable`; no database url -> None; released -> None.
+  D  the six effect entry points print the typed BLOCKED result and exit 3 before launching.
+  E  the store: the gate's statement is scoped to the organisation and to `held`, a held row raises,
+     `hold_organizations` refuses an empty list, `release_hold` moves only a `held` row.
+  F  migration 0074 (offline SQL): columns, constraints, SELECT-only grant for sovra_app,
+     ENABLE + FORCE row-level security with one tenant policy, the guard's transitions and a
+     downgrade that refuses while a hold is `held`.
+
+Run: python3 tests/tasks/test_ftf_1603_p1.py
+"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import subprocess
+import sys
+import uuid
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path[:0] = [str(ROOT), str(ROOT / "apps" / "api"), str(ROOT / "scripts")]
+
+import restore_automation as ra  # noqa: E402
+from sqlalchemy.dialects import postgresql  # noqa: E402
+from workers import effect_gate  # noqa: E402
+
+from app.db.tenant_context import TenantContext  # noqa: E402
+from app.operations import effect_hold_store as ehs  # noqa: E402
+
+FAILURES: list[str] = []
+store: Any = ehs  # bound untyped: the proof passes recording doubles for sessions
+ORG = uuid.uuid4()
+RID = uuid.uuid4()
+CODE = "effects_paused_after_restore"
+
+
+def noted(log: list[str], entry: str, value: Any = None) -> Any:
+    log.append(entry)
+    return value
+
+
+def check(description: str, condition: object) -> None:
+    print(f"[{'PASS' if condition else 'FAIL'}] {description}", flush=True)
+    if not condition:
+        FAILURES.append(description)
+
+
+# --- A ----------------------------------------------------------------------------------------
+
+
+def ports(log: list[str], **over: Any) -> ra.Ports:
+    orgs = [str(uuid.uuid4()), str(uuid.uuid4())]
+    base = dict(
+        assert_role=lambda d: noted(log, "role"),
+        assert_clean=lambda d: noted(log, "clean"),
+        restore_database=lambda *a, **k: (
+            noted(log, "database", SimpleNamespace(restoration_validated=True, backup_id="b"))
+        ),
+        organizations=lambda d: orgs,
+        hold=lambda d, r: noted(log, "hold", len(orgs)),
+        holds=lambda d, r: [{"organization_id": o, "state": "held"} for o in orgs],
+        restore_objects=lambda o, e: noted(log, "objects"),
+    )
+    base.update(over)
+    p = ra.Ports(**base)
+    p._orgs = orgs
+    return p
+
+
+def run_restore(p: ra.Ports, backups: dict[str, dict[str, str]] | None = None) -> dict[str, Any]:
+    return ra.restore(
+        dsn="postgresql://x",
+        backup_file=Path("b"),
+        metadata_file=Path("m"),
+        encryption_key="k",
+        database_name="d",
+        object_backups=backups if backups is not None else {o: {"backup_id": "x"} for o in p._orgs},
+        restore_id=RID,
+        ports=p,
+    )
+
+
+def refusal(p: ra.Ports, backups: dict[str, dict[str, str]] | None = None) -> str | None:
+    try:
+        run_restore(p, backups)
+    except ra.RestoreAutomationError as exc:
+        return exc.code
+    return None
+
+
+def section_a() -> None:
+    log: list[str] = []
+    result = run_restore(ports(log))
+    check(
+        "A: the order is role, clean, database, hold, then one bucket restore per organisation",
+        log == ["role", "clean", "database", "hold", "objects", "objects"],
+    )
+    check(
+        "A: the result is RESTORED_PAUSED with every organisation held",
+        result["status"] == "RESTORED_PAUSED" and result["held"] == result["organizations"] == 2,
+    )
+
+    def stop(name: str, **over: Any) -> tuple[str | None, list[str]]:
+        entries: list[str] = []
+        return refusal(ports(entries, **over)), entries
+
+    def dirty(d: str) -> None:
+        raise ra.RestoreAutomationError("target_not_clean")
+
+    code, entries = stop("clean", assert_clean=dirty)
+    check(
+        "A: a non-clean target is refused before the database restore",
+        code == "target_not_clean" and "database" not in entries,
+    )
+
+    def bypass(d: str) -> None:
+        raise ra.RestoreAutomationError("restore_role_cannot_bypass_rls")
+
+    code, entries = stop("role", assert_role=bypass)
+    check(
+        "A: a role that cannot bypass RLS is refused before anything else",
+        code == "restore_role_cannot_bypass_rls" and entries == [],
+    )
+    log = []
+    p = ports(log)
+    code = refusal(p, {p._orgs[0]: {"backup_id": "x"}})
+    check(
+        "A: an organisation without an object backup is refused, held, and no bucket is restored",
+        code == "object_backup_missing" and "hold" in log and "objects" not in log,
+    )
+    log = []
+    check(
+        "A: a short hold is refused `holds_incomplete` before any bucket",
+        refusal(ports(log, hold=lambda d, r: noted(log, "hold", 1))) == "holds_incomplete"
+        and "objects" not in log,
+    )
+    log = []
+    check(
+        "A: a hold read back as released is refused `holds_incomplete`",
+        refusal(ports(log, holds=lambda d, r: [{"organization_id": "o", "state": "released"}] * 2))
+        == "holds_incomplete"
+        and "objects" not in log,
+    )
+    log = []
+    p = ports(
+        log,
+        restore_database=lambda *a, **k: SimpleNamespace(
+            restoration_validated=False, backup_id="b"
+        ),
+    )
+    check(
+        "A: an unvalidated database restore is refused and still held, no bucket restored",
+        refusal(p) == "database_restore_unvalidated" and "hold" in log and "objects" not in log,
+    )
+
+
+# --- B ----------------------------------------------------------------------------------------
+
+
+def section_b() -> None:
+    org = str(uuid.uuid4())
+    ok = ra.parse_object_backups(json.dumps({org: {"backup_id": "x", "manifest_sha256": "ab"}}))
+    check(
+        "B: a canonical organisation with a backup id parses",
+        ok == {org: {"backup_id": "x", "manifest_sha256": "ab"}},
+    )
+    for label, raw in (
+        ("not json", "{"),
+        ("a list", "[]"),
+        ("a non-uuid key", json.dumps({"x": {"backup_id": "b"}})),
+        ("an upper-case uuid", json.dumps({org.upper(): {"backup_id": "b"}})),
+        ("an entry that is not an object", json.dumps({org: "b"})),
+        ("a missing backup id", json.dumps({org: {}})),
+        ("a blank backup id", json.dumps({org: {"backup_id": ""}})),
+        ("a numeric backup id", json.dumps({org: {"backup_id": 1}})),
+    ):
+        try:
+            ra.parse_object_backups(raw)
+            check(f"B: {label} is refused", False)
+        except ra.RestoreAutomationError as exc:
+            check(
+                f"B: {label} is refused `object_backups_malformed`",
+                exc.code == "object_backups_malformed",
+            )
+
+
+# --- C / D ------------------------------------------------------------------------------------
+
+ENV = {"SOVRA_DATABASE_URL": "postgresql+psycopg://x:y@localhost/z"}
+
+
+def reader(outcome: BaseException | None):
+    def read(environ: Any, org: uuid.UUID) -> None:
+        if outcome is not None:
+            raise outcome
+
+    return read
+
+
+def section_c() -> None:
+    saved = effect_gate.GATE_READER
+    try:
+        effect_gate.GATE_READER = reader(store.EffectsPausedAfterRestore([RID]))
+        check(
+            "C: a held organisation is BLOCKED with the pause code",
+            effect_gate.restore_hold_block(ENV, ORG)
+            == {"status": "BLOCKED", "code": CODE, "launched": False},
+        )
+        effect_gate.GATE_READER = reader(RuntimeError("down"))
+        check(
+            "C: an unreadable hold table is BLOCKED `effect_hold_unreadable`",
+            effect_gate.restore_hold_block(ENV, ORG)
+            == {"status": "BLOCKED", "code": "effect_hold_unreadable", "launched": False},
+        )
+        effect_gate.GATE_READER = reader(None)
+        check("C: a released organisation passes", effect_gate.restore_hold_block(ENV, ORG) is None)
+        effect_gate.GATE_READER = reader(store.EffectsPausedAfterRestore([RID]))
+        check(
+            "C: no database url means no hold to read",
+            effect_gate.restore_hold_block({}, ORG) is None,
+        )
+    finally:
+        effect_gate.GATE_READER = saved
+
+
+def run_cli(target: Any, argv: list[str], env: dict[str, str]) -> tuple[int, str]:
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = target(argv, env)
+    return code, out.getvalue() + err.getvalue()
+
+
+def section_d() -> None:
+    from workers.deploy.__main__ import main as deploy_main
+    from workers.evaluation.__main__ import main as evaluation_main
+    from workers.training.__main__ import main as training_main
+
+    o, p, u = str(ORG), str(uuid.uuid4()), str(uuid.uuid4())
+    cases = {
+        "device-lease provision": (
+            training_main,
+            [
+                "device-lease",
+                "provision",
+                "--organization-id",
+                o,
+                "--holder-ref",
+                "h",
+                "--min-vram-gb",
+                "1",
+                "--min-free-storage-gb",
+                "1",
+            ],
+        ),
+        "training-job run": (
+            training_main,
+            [
+                "training-job",
+                "run",
+                "--job-directory",
+                "/tmp/j",
+                "--inputs-sha256",
+                "0" * 64,
+                "--organization-id",
+                o,
+                "--project-id",
+                p,
+                "--job-id",
+                u,
+                "--lease-id",
+                u,
+                "--holder-ref",
+                "h",
+                "--worker-id",
+                "w",
+                "--device",
+                "cpu",
+            ],
+        ),
+        "byoc-kubernetes submit": (
+            training_main,
+            [
+                "byoc-kubernetes",
+                "submit",
+                "--context",
+                "c",
+                "--namespace",
+                "n",
+                "--organization-id",
+                o,
+                "--project-id",
+                p,
+                "--service-account",
+                "sa",
+                "--job-label",
+                "a=b",
+                "--probe-image",
+                "i",
+                "--allowed-egress",
+                "h:1",
+                "--denied-egress",
+                "h:2",
+                "--holder-ref",
+                "h",
+                "--image",
+                "i",
+                "--command-json",
+                "[]",
+                "--cpu-millicores",
+                "1",
+                "--memory-mib",
+                "1",
+                "--ephemeral-storage-mib",
+                "1",
+                "--gpu-count",
+                "0",
+                "--active-deadline-seconds",
+                "1",
+            ],
+        ),
+        "serving start": (
+            deploy_main,
+            [
+                "serving",
+                "start",
+                "--organization-id",
+                o,
+                "--project-id",
+                p,
+                "--model-version-id",
+                u,
+                "--deployment-key",
+                "k",
+                "--config",
+                "/tmp/none.json",
+            ],
+        ),
+        "serving register": (
+            deploy_main,
+            [
+                "serving",
+                "register",
+                "--organization-id",
+                o,
+                "--project-id",
+                p,
+                "--deployment-id",
+                u,
+                "--connection-id",
+                u,
+                "--alias",
+                "a",
+            ],
+        ),
+        "run-development-suite": (
+            evaluation_main,
+            [
+                "run-development-suite",
+                "--organization-id",
+                o,
+                "--project-id",
+                p,
+                "--suite-id",
+                u,
+                "--model-version-id",
+                u,
+                "--adapter",
+                "a",
+                "--expected-source-fingerprint",
+                "f",
+                "--tenant-namespace",
+                "t",
+                "--bridge-run-id",
+                "b",
+                "--max-steps",
+                "1",
+                "--case-seconds",
+                "1",
+                "--run-seconds",
+                "1",
+                "--allowed-tool",
+                "t",
+                "--model-route",
+                "route",
+            ],
+        ),
+    }
+    saved = effect_gate.GATE_READER
+    try:
+        effect_gate.GATE_READER = reader(store.EffectsPausedAfterRestore([RID]))
+        for name, (target, argv) in cases.items():
+            code, output = run_cli(target, argv, {**ENV, "SOVRA_EVAL_WORKER_ID": "w"})
+            doc: dict[str, Any] = next(
+                (json.loads(line) for line in output.splitlines() if line.startswith("{")), {}
+            )
+            check(
+                f"D: {name} is BLOCKED {CODE}, exit 3, nothing launched",
+                code == 3 and doc.get("code") == CODE and doc.get("launched") is False,
+            )
+        effect_gate.GATE_READER = reader(None)
+        for name, (target, argv) in cases.items():
+            code, output = run_cli(target, argv, {**ENV, "SOVRA_EVAL_WORKER_ID": "w"})
+            check(f"D: {name} is not stopped by the gate once released", CODE not in output)
+    finally:
+        effect_gate.GATE_READER = saved
+
+
+# --- E ----------------------------------------------------------------------------------------
+
+
+class FakeResult:
+    def __init__(self, values: list[Any]) -> None:
+        self.values = values
+
+    def scalars(self) -> FakeResult:
+        return self
+
+    def all(self) -> list[Any]:
+        return self.values
+
+
+class FakeSession:
+    def __init__(self, found: Any = None) -> None:
+        self.added: list[Any] = []
+        self.flushed = 0
+        self.found = found
+
+    def add(self, row: Any) -> None:
+        self.added.append(row)
+
+    def flush(self) -> None:
+        self.flushed += 1
+
+    def execute(self, statement: Any) -> Any:
+        found = self.found
+        return SimpleNamespace(scalar_one_or_none=lambda: found)
+
+
+def section_e() -> None:
+    seen: list[Any] = []
+    real = store.execute_tenant_scoped
+    try:
+
+        def scoped(s: Any, o: Any, st: Any) -> FakeResult:
+            seen.append((o, st))
+            return FakeResult([RID])
+
+        store.execute_tenant_scoped = scoped
+        try:
+            store.assert_effects_released(FakeSession(), TenantContext(organization_id=ORG))
+            check("E: a held row raises", False)
+        except store.EffectsPausedAfterRestore as exc:
+            check(
+                "E: a held row raises with the code and the restore id",
+                exc.code == CODE and exc.restore_ids == (RID,) and str(exc) == CODE,
+            )
+        sql = str(
+            seen[0][1].compile(dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True})
+        )
+        check(
+            "E: the statement is scoped to this organisation and to `held`",
+            str(ORG) in sql and "state = 'held'" in sql and seen[0][0] == ORG,
+        )
+        store.execute_tenant_scoped = lambda s, o, st: FakeResult([])
+        check(
+            "E: no held row passes",
+            store.assert_effects_released(FakeSession(), TenantContext(organization_id=ORG))
+            is None,
+        )
+    finally:
+        store.execute_tenant_scoped = real
+    session = FakeSession()
+    a, b = sorted([uuid.uuid4(), uuid.uuid4()], key=str)
+    done = store.hold_organizations(session, RID, [b, a, b], actor="op")
+    check(
+        "E: hold_organizations inserts one `held` row per distinct organisation, sorted, and flushes",
+        done == [a, b]
+        and [r.organization_id for r in session.added] == [a, b]
+        and all(
+            r.state == "held" and r.restore_id == RID and r.created_by == "op"
+            for r in session.added
+        )
+        and session.flushed == 1,
+    )
+    try:
+        store.hold_organizations(FakeSession(), RID, [], actor="op")
+        check("E: an empty organisation list is refused", False)
+    except ValueError:
+        check("E: an empty organisation list is refused", True)
+    row = SimpleNamespace(state="held", released_at=None, released_by=None)
+    session = FakeSession(found=row)
+    check(
+        "E: release_hold moves a held row to released with actor and time",
+        store.release_hold(session, RID, ORG, actor="op") is True
+        and row.state == "released"
+        and row.released_by == "op"
+        and row.released_at is not None
+        and session.flushed == 1,
+    )
+    check(
+        "E: release_hold of nothing held is False",
+        store.release_hold(FakeSession(), RID, ORG, actor="op") is False,
+    )
+
+
+# --- F ----------------------------------------------------------------------------------------
+
+
+def alembic_sql(action: str, revisions: str) -> str:
+    result = subprocess.run(
+        [sys.executable, "-m", "alembic", action, revisions, "--sql"],
+        cwd=str(ROOT / "apps" / "api"),
+        capture_output=True,
+        text=True,
+        env={**os.environ, "SOVRA_DATABASE_URL": "postgresql+psycopg://x:y@localhost/z"},
+    )
+    check(f"F: alembic {action} --sql exits 0 ({result.stderr[-200:]})", result.returncode == 0)
+    return result.stdout
+
+
+def section_f() -> None:
+    up = alembic_sql("upgrade", "0073_deployment_stagings:0074_restore_effect_holds")
+    up = up[up.find("-- Running upgrade 0073_deployment_stagings -> 0074_restore_effect_holds") :]
+    down = alembic_sql("downgrade", "0074_restore_effect_holds:0073_deployment_stagings")
+    flat = " ".join(up.split())
+    for line in (
+        "id UUID DEFAULT gen_random_uuid() NOT NULL,",
+        "organization_id UUID NOT NULL,",
+        "restore_id UUID NOT NULL,",
+        "state VARCHAR(16) DEFAULT 'held' NOT NULL,",
+        "released_at TIMESTAMP WITH TIME ZONE,",
+        "released_by VARCHAR(200),",
+        "CONSTRAINT uq_restore_effect_holds_org_restore UNIQUE (organization_id, restore_id)",
+        "CONSTRAINT ck_restore_effect_holds_state CHECK (state IN ('held', 'released'))",
+        "FOREIGN KEY(organization_id) REFERENCES organizations (id) ON DELETE RESTRICT",
+    ):
+        check(f"F: upgrade declares {line[:60]}", line in flat)
+    check(
+        "F: sovra_app holds SELECT only",
+        'GRANT SELECT ON restore_effect_holds TO "sovra_app"' in up
+        and "GRANT INSERT" not in up
+        and "GRANT UPDATE" not in up
+        and "GRANT ALL" not in up
+        and "GRANT DELETE" not in up,
+    )
+    check(
+        "F: ENABLE and FORCE row-level security with one tenant policy",
+        "ALTER TABLE restore_effect_holds ENABLE ROW LEVEL SECURITY" in up
+        and "ALTER TABLE restore_effect_holds FORCE ROW LEVEL SECURITY" in up
+        and up.count("CREATE POLICY") == 1
+        and "tenant_isolation" in up
+        and "USING (true)" not in up,
+    )
+    check(
+        "F: the guard refuses every DELETE, a non-held insert and any update but held to released",
+        "TG_OP = 'DELETE'" in flat
+        and "restore_effect_hold_immutable" in flat
+        and "NEW.state <> 'held'" in flat
+        and "OLD.state <> 'held' OR NEW.state <> 'released'" in flat,
+    )
+    check(
+        "F: the guard pins the identity columns",
+        all(
+            f"NEW.{c} IS DISTINCT FROM OLD.{c}" in flat
+            for c in ("id", "organization_id", "restore_id", "created_by", "created_at")
+        ),
+    )
+    check(
+        "F: the downgrade refuses while a hold is held",
+        "state = 'held'" in down
+        and "restore_effect_holds_held" in down
+        and "DROP TABLE restore_effect_holds" in down,
+    )
+
+
+def main() -> None:
+    for section in (section_a, section_b, section_c, section_d, section_e, section_f):
+        section()
+    if FAILURES:
+        print(f"FTF-1603-P1: {len(FAILURES)} failed")
+        sys.exit(1)
+    print("FTF-1603-P1: all passed")
+
+
+if __name__ == "__main__":
+    main()

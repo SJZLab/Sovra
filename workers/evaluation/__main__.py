@@ -88,6 +88,14 @@ def run_development_suite_command(
     from workers.evaluation.gateway_route import openbao_credential_resolver
     from workers.evaluation.job_runner import JobRequest, RunLimits, run_development_suite
 
+    if args.model_route:
+        # FTF-1603-P1: a suite that calls a model route is an effect; a restored system holds it
+        from workers import effect_gate
+
+        held = effect_gate.restore_hold_block(environ, args.organization_id)
+        if held is not None:
+            return EXIT_BLOCKED, held
+
     url = environ.get(DATABASE_URL_ENV, "")
     worker_id = environ.get(WORKER_ID_ENV, "").strip()
     if not url or not worker_id:
