@@ -392,6 +392,8 @@ def compiled_job(
         base_directory=prepared.base.directory,
         renderer=prepared.chat_renderer,
         splits=case.splits() if splits is None else splits(case),
+        # FTF-H014-P2: `training-job run` requires the template and quantization fingerprint.
+        tokenizer_revision=case.config.doc["tokenizer"]["revision"],
     )
     return case, compiled, prepared.job_directory
 

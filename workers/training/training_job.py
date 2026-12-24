@@ -17,6 +17,10 @@ code and nothing launched:
      lease must be this organization's (row-level security), `local_nvidia`, ACTIVE and held by
      `holder_ref`. The lease is the job's authority and fence -- holder, fencing epoch,
      heartbeat -- so every run needs it, `--device cpu` included;
+     FTF-H014-P2: the template and quantization fingerprint `prepare` recorded is recomputed
+     from the base on disk and the compiled config (`template_or_quantization_changed`; a job
+     prepared without one is `fingerprint_missing`), and again on the resume config before a
+     resume;
   3. `cuda`: the latest unexpired SUPPORTED FTF-0705 hardware profile this worker recorded for
      the organization must qualify the leased device (`profile_missing`); its GPU is the leased
      one only;
@@ -91,6 +95,7 @@ from workers.training.adapters.axolotl_adapter.supervisor import (
     QualifiedGpu,
     published_state,
     require_compiled_base,
+    require_same_fingerprint,
     resume_axolotl_run,
     supervise_axolotl_run,
 )
@@ -344,6 +349,17 @@ def _first_beat(
     return beater
 
 
+def _recorded_fingerprint(job: Any) -> tuple[str, str] | JobOutcome:
+    """The fingerprint `prepare` recorded and the tokenizer revision it was computed with (both
+    under the inputs digest), or BLOCKED `fingerprint_missing`."""
+    recorded = job.template_quantization_fingerprint
+    if recorded is None:
+        # A job prepared before FTF-H014-P2 (or compiled without a revision): typed, never a crash;
+        # the operator re-prepares it (`training-job prepare`), which records the fingerprint.
+        return _blocked("fingerprint_missing", "prepared_without_a_fingerprint_re-prepare_the_job")
+    return recorded["sha256"], recorded["tokenizer_revision"]
+
+
 def run_compiled_job(
     request: JobRequest,
     *,
@@ -384,6 +400,15 @@ def run_compiled_job(
         return _blocked("base_manifest_missing", "job_compiled_without_its_base_manifest")
     try:
         require_compiled_base(compiled.config, job.base_manifest_sha256)
+    except AxolotlRunError as refused:
+        return _blocked(refused.code, refused.reason)
+    # FTF-H014-P2: the chat template, tokenizer and quantization the job was prepared with are the
+    # ones it runs with; a job prepared without its fingerprint is never run on trust.
+    fingerprint = _recorded_fingerprint(job)
+    if isinstance(fingerprint, JobOutcome):
+        return fingerprint
+    try:
+        require_same_fingerprint(compiled.config, *fingerprint)
     except AxolotlRunError as refused:
         return _blocked(refused.code, refused.reason)
     if server_key is None:
@@ -485,6 +510,7 @@ def run_compiled_job(
                         wall_clock_seconds=job.max_wall_clock_seconds,
                         interpreter=interpreter,
                         compiled_base_sha256=job.base_manifest_sha256,
+                        fingerprint=fingerprint,
                     )
             # FTF-0711-P2 (A6): the last write and the attempt's end row while the lease still
             # beats, so it cannot lose a race with the lease's own expiry.

@@ -127,6 +127,10 @@ from workers.training.adapters.axolotl_adapter.config_compiler import (
 )
 from workers.training.auto_config_rule_table import RULE_TABLE
 from workers.training.process_identity import identity_of
+from workers.training.template_quantization_fingerprint import (
+    FingerprintUnavailable,
+    same_fingerprint,
+)
 from workers.training.worker_heartbeat import RUN_HEARTBEAT, RUN_TRAINER_RECORD
 
 __all__ = [
@@ -719,6 +723,22 @@ def require_compiled_base(config: Mapping[str, Any], expected: str | None) -> No
         return
     if not same_digest(expected, base_manifest_sha256(Path(config["base_model"]))):
         raise _fail("base_modified", "base_differs_from_the_compiled_base")
+
+
+def require_same_fingerprint(config: Mapping[str, Any], recorded: str, revision: str) -> None:
+    """FTF-H014-P2: the template and quantization fingerprint recomputed from this config and its
+    base on disk is the one `prepare` recorded, or BLOCKED `template_or_quantization_changed`
+    before anything starts; unreadable inputs are BLOCKED `fingerprint_unavailable`."""
+    try:
+        same = same_fingerprint(recorded, config, Path(config["base_model"]), revision)
+    except FingerprintUnavailable as refused:
+        raise AxolotlRunError(refused.code, refused.reason, state=STATE_BLOCKED) from None
+    if not same:
+        raise AxolotlRunError(
+            "template_or_quantization_changed",
+            "fingerprint_differs_from_the_prepared_job",
+            state=STATE_BLOCKED,
+        )
 
 
 def _remaining(deadline: float, cap: float) -> float:
@@ -1560,13 +1580,16 @@ def resume_axolotl_run(
     lock_path: Path | None = None,
     gpus: Sequence[QualifiedGpu] = (),
     compiled_base_sha256: str | None = None,
+    fingerprint: tuple[str, str] | None = None,
 ) -> EngineRunReceipt:
     """Resumes a compiled job from its own published `checkpoint-<step>` (Section 17: exact resume
     under the same locked configuration): the checkpoint is trusted first
     (`trusted_resume_checkpoint`), then the same config plus `resume_from_checkpoint` is compiled
     and validated by the installed release, then supervised like any run (where the checkpoint
     is trusted again immediately before launch). The trainer restores the adapter, optimizer,
-    scheduler and RNG state from the checkpoint; the publication's generation advances."""
+    scheduler and RNG state from the checkpoint; the publication's generation advances. With
+    `fingerprint` (the recorded fingerprint and its tokenizer revision) the resume config is held
+    to the prepared job's template and quantization (`template_or_quantization_changed`)."""
     checkpoint = job_directory / "output" / f"checkpoint-{step}"
     # The resumed run's base is the compiled one, checked before the resume config is written.
     require_compiled_base(compiled.config, compiled_base_sha256)
@@ -1574,6 +1597,14 @@ def resume_axolotl_run(
         job_directory, checkpoint, compiled.training_config_sha256, config=compiled.config
     )
     resumed = compile_resume_config(compiled, job_directory=job_directory, checkpoint=checkpoint)
+    if fingerprint is not None:
+        # FTF-H014-P2: the resume config, as written, still has the prepared job's template and
+        # quantization; a resume that would train on another is refused before it launches.
+        try:
+            require_same_fingerprint(resumed.config, *fingerprint)
+        except AxolotlRunError:
+            resumed.config_path.unlink(missing_ok=True)
+            raise
     return supervise_axolotl_run(
         resumed,
         job_directory=job_directory,

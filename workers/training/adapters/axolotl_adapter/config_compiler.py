@@ -97,6 +97,10 @@ from workers.training.chat_template_validation import (
     TrainingConversation,
     TrainingExample,
 )
+from workers.training.template_quantization_fingerprint import (
+    FingerprintUnavailable,
+    template_quantization_fingerprint,
+)
 from workers.training.training_config_schema import (
     HELDOUT_ROLES,
     ResolvedTrainingConfig,
@@ -902,6 +906,7 @@ def compile_axolotl_inputs(
     project_id: str | None = None,
     launch_gate: Mapping[str, Any] | None = None,
     base_facts: Mapping[str, Any] | None = None,
+    tokenizer_revision: str | None = None,
 ) -> CompiledAxolotlInputs:
     """Compiles one prepared job (FTF-0706 `PreparedTrainingJob`: its `job_directory`,
     `base.directory` and `chat_renderer`) into Axolotl's local config and dataset files under
@@ -912,7 +917,11 @@ def compile_axolotl_inputs(
     recorded there too, under the manifest digest, for the run to re-judge on the leased device.
     `base_facts` (FTF-0715-P3, `final_adapter_packaging.base_facts` of the verified base) is
     recorded the same way, for the package to be built from; its `base_manifest_sha256` must be
-    the manifest of `base_directory` (`base_facts_not_this_base`)."""
+    the manifest of `base_directory` (`base_facts_not_this_base`). With `tokenizer_revision`
+    (FTF-H014-P2, the resolved configuration's pinned revision) the template and quantization
+    fingerprint of the compiled config and the base is recorded there too
+    (`template_quantization_fingerprint`), for the run and every resume to recompute; when
+    base facts are recorded the revision must be theirs (`base_facts_not_this_base`)."""
     for value in (organization_id, project_id):
         if value is not None and not _canonical_uuid(value):
             raise _fail("config_value_invalid", "owner_id_is_not_a_canonical_uuid")
@@ -962,6 +971,22 @@ def compile_axolotl_inputs(
         compiled_base = _compiled_base_manifest(base_directory)
         if base_facts is not None and base_facts.get("base_manifest_sha256") != compiled_base:
             raise _fail("base_facts_not_this_base", "base_facts_record_another_base_manifest")
+        fingerprint = None
+        if tokenizer_revision is not None:
+            if (
+                base_facts is not None
+                and base_facts.get("tokenizer_revision") != tokenizer_revision
+            ):
+                raise _fail("base_facts_not_this_base", "base_facts_record_another_tokenizer")
+            try:
+                fingerprint = {
+                    "sha256": template_quantization_fingerprint(
+                        document, base_directory, tokenizer_revision
+                    ),
+                    "tokenizer_revision": tokenizer_revision,
+                }
+            except FingerprintUnavailable as refused:
+                raise _fail(refused.code, refused.reason) from None
         _write_manifest(
             directory,
             training_config_sha256=config.config_sha256,
@@ -975,6 +1000,7 @@ def compile_axolotl_inputs(
             launch_gate=launch_gate,
             base_manifest_sha256=compiled_base,
             base_facts=base_facts,
+            template_quantization_fingerprint=fingerprint,
         )
     except BaseException:
         for leftover in sorted(directory.glob("*")):
@@ -1006,8 +1032,11 @@ def _manifest_document(
     launch_gate: Mapping[str, Any] | None = None,
     base_manifest_sha256: str | None = None,
     base_facts: Mapping[str, Any] | None = None,
+    template_quantization_fingerprint: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     gate: dict[str, Any] = {} if launch_gate is None else {"launch_gate": dict(launch_gate)}
+    if template_quantization_fingerprint is not None:
+        gate["template_quantization_fingerprint"] = dict(template_quantization_fingerprint)
     if base_manifest_sha256 is not None:
         gate["base_manifest_sha256"] = base_manifest_sha256
     if base_facts is not None:
@@ -1062,6 +1091,18 @@ def _write_manifest(directory: Path, **values: Any) -> None:
         handle.write(raw)
 
 
+def _fingerprint_shape(value: object) -> bool:
+    """A recorded fingerprint: exactly a sha256 and a non-empty tokenizer revision."""
+    return (
+        type(value) is dict
+        and set(value) == {"sha256", "tokenizer_revision"}
+        and type(value["sha256"]) is str
+        and _SHA256_HEX.fullmatch(value["sha256"]) is not None
+        and type(value["tokenizer_revision"]) is str
+        and bool(value["tokenizer_revision"])
+    )
+
+
 def _canonical_uuid(value: object) -> bool:
     try:
         return type(value) is str and str(uuid.UUID(value)) == value
@@ -1085,6 +1126,9 @@ class CompiledJob:
     # FTF-0715-P3: the base facts `prepare` recorded (`ftf.base_facts.v1`; None: none recorded),
     # under the same digest, read by the package and checked there.
     base_facts: Mapping[str, Any] | None = None
+    # FTF-H014-P2: the template and quantization fingerprint `prepare` recorded, with the tokenizer
+    # revision it was computed with (`{"sha256", "tokenizer_revision"}`; None: none recorded).
+    template_quantization_fingerprint: Mapping[str, str] | None = None
 
 
 def inputs_sha256(compiled: CompiledAxolotlInputs) -> str:
@@ -1133,7 +1177,8 @@ def load_compiled_inputs(job_directory: Path, expected_sha256: str) -> CompiledJ
         gate = manifest.get("launch_gate")
         base = manifest.get("base_manifest_sha256")
         facts = manifest.get("base_facts")
-        if (
+        fingerprint = manifest.get("template_quantization_fingerprint")
+        if (fingerprint is not None and not _fingerprint_shape(fingerprint)) or (
             (gate is not None and type(gate) is not dict)
             or (facts is not None and type(facts) is not dict)
             or (base is not None and (type(base) is not str or not _SHA256_HEX.fullmatch(base)))
@@ -1197,6 +1242,7 @@ def load_compiled_inputs(job_directory: Path, expected_sha256: str) -> CompiledJ
         launch_gate=gate,
         base_manifest_sha256=base,
         base_facts=facts,
+        template_quantization_fingerprint=fingerprint,
     )
 
 
