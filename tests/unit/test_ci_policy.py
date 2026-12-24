@@ -1664,3 +1664,47 @@ def test_the_import_walk_follows_relative_and_package_imports():
     found = _first_party_imports("app.auth.membership_admin_cli")
     assert {"app.auth.membership_store", "packages.security.boundary_database"} <= found
     assert "app.auth.membership_admin_cli" in found and "sqlalchemy" not in found
+
+
+# --- GOV-F17: the workflow size cap -------------------------------------------------------
+
+
+def test_the_real_workflow_is_under_the_size_cap_with_room():
+    size = len(CI.read_bytes())
+    assert cp.workflow_size_problem(CI.read_text()) is None
+    assert size <= cp.WORKFLOW_BYTE_CAP - 50_000, f"{size} bytes leaves under 50 KB of headroom"
+    assert cp.WORKFLOW_BYTE_CAP == 480_000
+
+
+def test_the_size_cap_refuses_one_byte_over_with_the_reason():
+    assert cp.workflow_size_problem("x" * 480_000) is None
+    problem = cp.workflow_size_problem("x" * 480_001)
+    assert problem and "480,001 bytes" in problem and "480,000-byte cap" in problem
+    assert "docs/ci/JOBS.md" in problem
+    # bytes, not characters: a multi-byte character counts for its encoded size
+    assert cp.workflow_size_problem("é" * 240_001) is not None
+
+
+def test_the_verdict_fails_on_a_workflow_over_the_cap(tmp_path, monkeypatch):
+    wf = tmp_path / "ci.yml"
+    small = "name: CI\njobs:\n  gate:\n    x: 1\n  ci-verdict:\n    x: 1\n"
+    wf.write_text(small + "# " + "x" * 480_000 + "\n")
+    needs = tmp_path / "needs.json"
+    needs.write_text(json.dumps({"gate": {"result": "success"}}))
+    ev = tmp_path / "ev.json"
+    args = ["verdict", "--needs-json", str(needs), "--workflow", str(wf), "--scope", "full"]
+    assert cp.main([*args, "--evidence", str(ev)]) == 1
+    rec = json.loads(ev.read_text())
+    assert rec["verdict"] == "fail" and any("-byte cap" in p for p in rec["problems"])
+    wf.write_text(small)
+    assert cp.main([*args, "--evidence", str(ev)]) == 0
+
+
+def test_every_job_keeps_a_pointer_to_its_notes_and_the_notes_exist():
+    jobs_doc = (ROOT / "docs/ci/JOBS.md").read_text()
+    _, blocks = cp._job_blocks(CI.read_text())
+    for job, block in blocks.items():
+        if f"section {job}." in block:
+            assert f"\n## {job}\n" in jobs_doc, job
+    # the pointer never names the notes file as a path: a change to it must select no job
+    assert "docs/ci/JOBS.md" not in CI.read_text()
