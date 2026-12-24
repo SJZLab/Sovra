@@ -604,6 +604,20 @@ def guard_suite() -> None:
         ):
             refused(label, with_(**over), "lm_eval_integration_refused")
         refused("a non-lm_eval plugin", with_(plugins=["x.Y"]), "plugin_refused")
+        # DEP-F1: the settings that need gradio, trackio or orjson (excluded from the lock).
+        for label, over in (
+            ("gradio_share", {"gradio_share": True}),
+            ("gradio_server_port", {"gradio_server_port": 7860}),
+            ("gradio_title", {"gradio_title": "x"}),
+            ("kd_online_server_base_url", {"kd_online_server_base_url": "http://teacher"}),
+            ("kd_online_topk", {"kd_online_topk": 8}),
+            ("kd_online_server", {"kd_online_server": "vllm"}),
+        ):
+            refused(label, with_(**over), "excluded_dependency_refused")
+        refused("use_trackio", with_(use_trackio=True), "external_callback_refused")
+        refused(
+            "trackio_project_name", with_(trackio_project_name="x"), "external_callback_refused"
+        )
         # Keys are case-sensitive: "PLUGINS" is not Axolotl's `plugins`, whatever it names.
         refused(
             "key 'PLUGINS' naming lm_eval",
@@ -1020,6 +1034,21 @@ def installed_suite() -> None:
                 lambda r: r.__setitem__("plugins", ["axolotl.integrations.lm_eval.LMEvalPlugin"]),
                 "lm_eval_integration_refused",
             ),
+            (
+                "validator enables gradio_share",
+                lambda r: r.__setitem__("gradio_share", True),
+                "excluded_dependency_refused",
+            ),
+            (
+                "validator sets a KD online teacher",
+                lambda r: r.__setitem__("kd_online_server_base_url", "http://teacher"),
+                "excluded_dependency_refused",
+            ),
+            (
+                "validator enables trackio",
+                lambda r: r.__setitem__("use_trackio", True),
+                "external_callback_refused",
+            ),
         ]
         faults += [
             (
@@ -1129,15 +1158,18 @@ def lock_suite() -> None:
     import tomllib
 
     names = {p["name"] for p in tomllib.loads((ROOT / "uv.lock").read_text())["package"]}
-    for name in ("lm-eval", "sqlitedict"):
+    # DEP-F1: gradio and trackio (axolotl's), and the orjson they pulled in (PYSEC-2026-4403..4406,
+    # no fixed release), stay out of the lock.
+    for name in ("lm-eval", "sqlitedict", "gradio", "trackio", "orjson"):
         check(f"{name} is not in uv.lock", name not in names)
     check("axolotl is locked", "axolotl" in names)
     uv = tomllib.loads((ROOT / "pyproject.toml").read_text())["tool"]["uv"]
-    check(
-        "lm-eval is excluded from the resolution",
-        "lm-eval" in uv.get("exclude-dependencies", []),
-    )
-    for module in ("lm_eval", "sqlitedict"):
+    for name in ("lm-eval", "gradio", "trackio"):
+        check(
+            f"{name} is excluded from the resolution",
+            name in uv.get("exclude-dependencies", []),
+        )
+    for module in ("lm_eval", "sqlitedict", "gradio", "trackio", "orjson"):
         check(
             f"{module} is not importable in the training environment",
             importlib.util.find_spec(module) is None,
