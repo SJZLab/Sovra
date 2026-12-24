@@ -544,6 +544,7 @@ class Registry:
     def __init__(self, world: World) -> None:
         self.world = world
         self.audits: list[tuple[str, dict[str, Any]]] = []
+        self.records: list[dict[str, Any]] = []
         self.reads: list[Any] = []
         self.base_project = PROJECT
         self.audit_fails = False
@@ -585,7 +586,14 @@ class Registry:
                 raise OperationalError("insert", {}, Exception("down"))
             self.audits.append((kwargs["action"], kwargs["details"]))
 
+        def add_reload_record(session: Any, context: Any, **fields: Any) -> None:
+            # FTF-0716-P4: the record written with the audit event (asserted in test_ftf_0716_p4)
+            if self.audit_fails:
+                raise OperationalError("insert", {}, Exception("down"))
+            self.records.append(fields)
+
         swaps = {
+            "add_reload_record": add_reload_record,
             "tenant_scoped_session_for": session,
             "get_model_version": get_model_version,
             "get_artifact": lambda *a: self.artifact,
@@ -685,6 +693,9 @@ def version_suite() -> None:
                             "simulated": False,
                             "answer_sha256": want["answer_sha256"],
                             "base_answer_sha256": want["base_answer_sha256"],
+                            # FTF-0716-P4: the record's status and change, content-free
+                            "status": "smoke_passed",
+                            "max_logit_delta": 0.25,
                         },
                     )
                 ],

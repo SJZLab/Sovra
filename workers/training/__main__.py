@@ -418,6 +418,14 @@ def _parser() -> argparse.ArgumentParser:
     for flag in ("--organization-id", "--project-id", "--model-version-id"):
         job_reload.add_argument(flag, required=True)
     job_reload.set_defaults(handler=_training_job_reload_probe)
+    status_help = (
+        "FTF-0716-P4: the newest reload record of an adapter's binding (smoke status, never "
+        "qualification); refused unless it is a non-simulated smoke_passed"
+    )
+    job_status = job_ops.add_parser("reload-status", description=status_help, help=status_help)
+    for flag in ("--organization-id", "--project-id", "--model-version-id"):
+        job_status.add_argument(flag, required=True)
+    job_status.set_defaults(handler=_training_job_reload_status)
     prepare_help = (
         "prepare and compile one stored experiment's job on its approved dataset version, under "
         "the same lease `run` needs (FTF-R003-P5b); prints the --job-directory and "
@@ -2281,6 +2289,45 @@ def _training_job_reload_probe(
         "answer_sha256": probe.answer_sha256,
         "base_answer_sha256": probe.base_answer_sha256,
         "max_logit_delta": probe.max_logit_delta,
+    }, sort_keys=True))  # fmt: skip
+    return EXIT_SUPPORTED
+
+
+def _training_job_reload_status(
+    args: argparse.Namespace, environ: Mapping[str, str], host: HostAccess | None
+) -> int:
+    """`training-job reload-status`: see `workers/training/adapter_reload_probe.py`."""
+    _api_on_path()
+    from workers.training import adapter_reload_probe as arp
+
+    try:
+        org = _canonical_uuid(args.organization_id)
+        project = _canonical_uuid(args.project_id)
+        version = _canonical_uuid(args.model_version_id)
+    except ValueError as exc:
+        print(json.dumps({"status": "USAGE_ERROR", "detail": str(exc)}), file=sys.stderr)
+        return EXIT_USAGE
+    binding = RELOAD_BINDING(environ)
+    if isinstance(binding, str):
+        print(json.dumps({"status": "BLOCKED", "code": "registry_unconfigured",
+                          "reason": binding}, sort_keys=True))  # fmt: skip
+        return EXIT_BLOCKED
+    try:
+        found = arp.reload_status_version(
+            binding, organization_id=org, project_id=project, model_version_id=version
+        )
+    except arp.ReloadProbeError as refused:
+        print(json.dumps({"status": "REFUSED", "code": refused.code, "reason": refused.reason},
+                         sort_keys=True))  # fmt: skip
+        return EXIT_BLOCKED
+    print(json.dumps({
+        "status": found.status.upper(),
+        "serving_profile": found.serving_profile,
+        "simulated": found.simulated,
+        "max_logit_delta": found.max_logit_delta,
+        "answer_sha256": found.answer_sha256,
+        "record_id": str(found.record_id),
+        "qualification": "not_a_qualification",
     }, sort_keys=True))  # fmt: skip
     return EXIT_SUPPORTED
 
