@@ -717,6 +717,17 @@ def main(
         return EXIT_BLOCKED
 
 
+def _restore_hold(environ: Mapping[str, str], organization_id: uuid.UUID) -> dict[str, Any] | None:
+    """The typed BLOCKED result while the organisation holds a restore hold (or the hold cannot be
+    read), else None (FTF-1603-P1)."""
+    api = str(Path(__file__).resolve().parents[2] / "apps" / "api")
+    if api not in sys.path:
+        sys.path.insert(0, api)
+    from app.operations import effect_gate
+
+    return effect_gate.restore_hold_block(environ, organization_id)
+
+
 def _main(
     argv: Sequence[str] | None,
     env: Mapping[str, str] | None,
@@ -741,6 +752,16 @@ def _main(
     try:
         organization_id = _uuid(args.organization_id)
         project_id = _uuid(args.project_id)
+        if (
+            args.starting
+            or vars(args).get("registering")
+            or (vars(args).get("staging") and not args.unstaging)
+        ):
+            # FTF-1603-P1: a restored system serves and registers nothing until its hold is released
+            held = _restore_hold(environ, organization_id)
+            if held is not None:
+                _print(held)
+                return EXIT_BLOCKED
         if vars(args).get("gateway"):
             return _gateway_command(args, environ, organization_id, project_id, gateway_options)
         if vars(args).get("staging"):
