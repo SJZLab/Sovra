@@ -252,6 +252,7 @@ def prepared_job(fix: Any, *, method: str, dtype: str) -> tuple[Any, Any, Any]:
         base_directory=prepared.base.directory,
         renderer=prepared.chat_renderer,
         splits=case.splits(),
+        tokenizer_revision=case.config.doc["tokenizer"]["revision"],  # FTF-H014-P2
     )
     return case, prepared, compiled
 

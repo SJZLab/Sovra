@@ -152,6 +152,7 @@ def compiled_job(**build: Any) -> tuple[fix.Case, Any, cc.CompiledAxolotlInputs]
         base_directory=prepared.base.directory,
         renderer=prepared.chat_renderer,
         splits=case.splits(),
+        tokenizer_revision=case.config.doc["tokenizer"]["revision"],  # FTF-H014-P2
     )
     return case, prepared, compiled
 

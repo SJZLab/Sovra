@@ -93,6 +93,7 @@ def poisoned_job() -> tuple[Any, Path]:
         base_directory=prepared.base.directory,
         renderer=prepared.chat_renderer,
         splits=case.splits(),
+        tokenizer_revision=case.config.doc["tokenizer"]["revision"],  # FTF-H014-P2
     )
     return compiled, prepared.job_directory
 

@@ -4478,6 +4478,8 @@ jobs:
         run: uv run --no-sync python3 tests/tasks/test_ftf_0716_p2.py
       - name: Prove training-job run (inputs digest, lease refusals, resume, idempotence, lost lease) (FTF-R003-P4)
         run: uv run --no-sync python3 tests/tasks/test_ftf_r003_p4.py
+      - name: Prove the template and quantization fingerprint recorded by prepare and held by run and resume (FTF-H014-P2)
+        run: uv run --no-sync python3 tests/tasks/test_ftf_h014_p2.py
       - name: Prove the real CPU run, resume and re-run started by training-job run (FTF-R003-P4)
         run: uv run --no-sync python3 tests/integration/test_ftf_r003_p4_real_run.py
       - name: Prove the per-step metrics series and the post-run frozen-base check (FTF-0708-P1)

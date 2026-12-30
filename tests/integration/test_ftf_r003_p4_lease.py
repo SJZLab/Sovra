@@ -71,6 +71,9 @@ from workers.training.nvidia_environment_validation import (  # noqa: E402
     ProbeOutcome,
     SupportedNvidiaProfile,
 )
+from workers.training.template_quantization_fingerprint import (  # noqa: E402
+    template_quantization_fingerprint,
+)
 from workers.training.training_job import SqlHardwareProfiles  # noqa: E402
 
 from app.auth.organization_workspace_schema import Organization  # noqa: E402
@@ -134,15 +137,17 @@ def _published_job() -> tuple[Path, str]:
     base = job.parent / "base"
     base.mkdir()
     (base / "weights.bin").write_bytes(b"base weights")
-    config = _canonical(
-        {
-            "adapter": "lora",
-            "base_model": str(base),
-            "bf16": False,
-            "fp16": False,
-            "load_in_4bit": False,
-        }
-    )
+    # FTF-H014-P2: the run recomputes the template and quantization fingerprint, so the base has
+    # a tokenizer config and the manifest records the fingerprint `prepare` would.
+    (base / "tokenizer_config.json").write_text('{"chat_template": "{{ m }}", "eos_token": "</s>"}')
+    document = {
+        "adapter": "lora",
+        "base_model": str(base),
+        "bf16": False,
+        "fp16": False,
+        "load_in_4bit": False,
+    }
+    config = _canonical(document)
     (inputs / "config.yml").write_bytes(config)
     datasets = []
     for role in ("train", "validation"):
@@ -162,6 +167,10 @@ def _published_job() -> tuple[Path, str]:
     manifest = _canonical(
         {
             "base_manifest_sha256": sv.base_manifest_sha256(base),
+            "template_quantization_fingerprint": {
+                "sha256": template_quantization_fingerprint(document, base, "rev-lease"),
+                "tokenizer_revision": "rev-lease",
+            },
             "format": 1,
             "max_wall_clock_seconds": 60.0,
             "training_config_sha256": training_sha,
