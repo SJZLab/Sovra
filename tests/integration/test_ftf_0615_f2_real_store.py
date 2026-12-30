@@ -20,7 +20,13 @@ the pinned Inspect AI under the FTF-R004 bridge. Proves:
   c. LAW 17: PostgreSQL goes away mid-run (the worker reaches it through a local TCP proxy that
      a test adapter cuts during case c-02, after the suite was read): the worker exits 3 with a
      typed `evaluation_store_unavailable`, the run is never reported recorded, and nothing is
-     stored.
+     stored;
+  d. FTF-0615-F2-D, the sweep of unrecorded case artifacts on the real bucket and rows: an orphan
+     written just now is inside the 48 h grace and kept; past it (the sweep's clock moved on) it is
+     deleted; every artifact a recorded case row references is kept (read as `sovra_app`); the
+     other organization's orphan is untouched until its own sweep; the object store or PostgreSQL
+     unreachable is blocked with a typed code and deletes nothing; the `sweep-artifacts` entry
+     point sweeps as a subprocess and refuses a grace below the floor.
 
 Requires `SOVRA_DATABASE_URL` (migration owner) and `SOVRA_APP_DB_PASSWORD`.
 
@@ -410,6 +416,207 @@ def main() -> None:
     check(
         f"c. nothing was stored ({counts()} == {before})",
         counts() == before,
+    )
+
+    # ---- d. FTF-0615-F2-D: the sweep of case artifacts no recorded run references ----------------
+    from datetime import UTC, datetime, timedelta
+
+    from workers.evaluation import artifact_sweep as sweep
+
+    def put_orphan(organization: uuid.UUID) -> str:
+        ref = writer.write_case_artifact(
+            storage,
+            organization_id=organization,
+            case_id=uuid.uuid4(),
+            run_key=secrets.token_hex(16),
+            kind="raw_output",
+            document={"orphan": True},
+        )
+        return str(ref.uri)
+
+    def in_bucket(uri: str) -> bool:
+        key = uri.removeprefix(f"s3://{bucket}/")
+        return any(o.get("Key") == key for o in s3.list_objects_page(bucket, prefix=key)[0])
+
+    org2 = w["org2"]
+    orphan, foreign = put_orphan(org1), put_orphan(org2)
+    recorded = [str(r.uri) for r in references]
+    open_org1 = lambda: tenant_scoped_session_for(view_factory, context)  # noqa: E731
+    young = sweep.sweep_orphan_artifacts(storage, open_org1, org1)
+    check(
+        f"d. (b) an unrecorded artifact written just now is inside the grace period: kept ({young.document()})",
+        young.status == "swept" and young.deleted == 0 and in_bucket(orphan),
+    )
+    later = datetime.now(UTC) + timedelta(seconds=sweep.GRACE_FLOOR_SECONDS + 3600)
+    swept = sweep.sweep_orphan_artifacts(storage, open_org1, org1, now=later)
+    check(
+        f"d. (a) past the grace period every unrecorded artifact is deleted from SeaweedFS -- this one and those section c's blocked run wrote before its record failed ({swept.document()})",
+        swept.status == "swept"
+        and not in_bucket(orphan)
+        and swept.deleted == swept.listed - swept.referenced >= 1
+        and swept.within_grace == 0,
+    )
+    check(
+        f"d. (c) every artifact of the recorded runs is kept: the rows read as sovra_app reference them ({swept.referenced} referenced)",
+        all(in_bucket(u) for u in recorded) and swept.referenced >= len(recorded),
+    )
+    check(
+        "d. (d) another organization's unrecorded artifact is never listed nor deleted",
+        in_bucket(foreign),
+    )
+    # the other organization's sweep, as that tenant, sees only its own prefix and none of org1's rows
+    other = sweep.sweep_orphan_artifacts(
+        storage,
+        lambda: tenant_scoped_session_for(view_factory, TenantContext(org2)),
+        org2,
+        now=later,
+    )
+    check(
+        f"d. (d) org2's own sweep deletes only org2's orphan and keeps every org1 artifact ({other.document()})",
+        other.deleted == 1 and not in_bucket(foreign) and all(in_bucket(u) for u in recorded),
+    )
+    # the in-flight guard: a run still writing is judged by its NEWEST artifact. Two artifacts of
+    # one run, written 3 s apart; the sweep's clock puts the first past the grace, the second not.
+    import time as _time
+
+    run_key, case_a = secrets.token_hex(16), uuid.uuid4()
+    first = writer.write_case_artifact(
+        storage,
+        organization_id=org1,
+        case_id=case_a,
+        run_key=run_key,
+        kind="raw_output",
+        document={"n": 1},
+    )
+    _time.sleep(3)
+    second = writer.write_case_artifact(
+        storage,
+        organization_id=org1,
+        case_id=uuid.uuid4(),
+        run_key=run_key,
+        kind="tool_trace",
+        document={"n": 2},
+    )
+    first_key = str(first.uri).removeprefix(f"s3://{bucket}/")
+    listed_first = s3.list_objects_page(bucket, prefix=first_key)[0][0]
+    first_at = datetime.fromisoformat(str(listed_first["LastModified"]).replace("Z", "+00:00"))
+    between = first_at + timedelta(seconds=sweep.GRACE_FLOOR_SECONDS + 1)
+    held = sweep.sweep_orphan_artifacts(storage, open_org1, org1, now=between)
+    check(
+        f"d. a run still writing (its first artifact past the grace, its newest inside it): both kept ({held.document()})",
+        in_bucket(str(first.uri)) and in_bucket(str(second.uri)),
+    )
+    sweep.sweep_orphan_artifacts(storage, open_org1, org1, now=later)
+    check(
+        "d. ... and once its newest artifact is past the grace too, the unrecorded run is deleted whole",
+        not in_bucket(str(first.uri)) and not in_bucket(str(second.uri)),
+    )
+    # a session scoped to another organization reads none of org1's rows under RLS: refused
+    guard = put_orphan(org1)
+    crossed = sweep.sweep_orphan_artifacts(
+        storage,
+        lambda: tenant_scoped_session_for(view_factory, TenantContext(org2)),
+        org1,
+        now=later,
+    )
+    check(
+        f"d. org1 swept through an org2-scoped session: blocked {sweep.CODE_TENANT_MISMATCH}, every recorded artifact and the orphan kept ({crossed.document()})",
+        crossed.code == sweep.CODE_TENANT_MISMATCH
+        and in_bucket(guard)
+        and all(in_bucket(u) for u in recorded),
+    )
+    # ListObjectsV2 on the real server, two keys a page: every object, each once
+    paged: list[str] = []
+    token = ""
+    while True:
+        page, nxt = s3.list_objects_page(
+            bucket, prefix=sweep.artifact_prefix(org1), token=token, max_keys=2
+        )
+        paged += [str(o["Key"]) for o in page]
+        if nxt is None:
+            break
+        token = nxt
+    whole = [
+        str(o["Key"]) for o in s3.list_objects_page(bucket, prefix=sweep.artifact_prefix(org1))[0]
+    ]
+    check(
+        f"d. the real ListObjectsV2 paged two at a time returns every object once ({len(paged)} keys, {len(whole)} in one page)",
+        len(paged) > 2 and len(paged) == len(set(paged)) and set(paged) == set(whole),
+    )
+    # (e) Law 17: the object store or the database away -> blocked, typed, nothing deleted
+    left = put_orphan(org1)
+    dead = socket.socket()
+    dead.bind(("127.0.0.1", 0))
+    dead_port = dead.getsockname()[1]
+    dead.close()
+    gone_store = writer.CaseArtifactStorage.from_env(
+        dict(env, SOVRA_EVALUATION_S3_ENDPOINT=f"{endpoint.scheme}://127.0.0.1:{dead_port}")
+    )
+    down = sweep.sweep_orphan_artifacts(gone_store, open_org1, org1, now=later)
+    check(
+        f"d. (e) the object store unreachable: blocked {sweep.CODE_STORAGE_UNAVAILABLE}, nothing deleted ({down.document()})",
+        down.status == "blocked"
+        and down.code == sweep.CODE_STORAGE_UNAVAILABLE
+        and in_bucket(left),
+    )
+    gone_db = sessionmaker(bind=create_engine(_via(app_url, dead_port)), expire_on_commit=False)
+    down = sweep.sweep_orphan_artifacts(
+        storage, lambda: tenant_scoped_session_for(gone_db, context), org1, now=later
+    )
+    check(
+        f"d. (e) the database unreachable: blocked {sweep.CODE_STORE_UNAVAILABLE}, nothing deleted ({down.document()})",
+        down.status == "blocked"
+        and down.code == sweep.CODE_STORE_UNAVAILABLE
+        and in_bucket(left)
+        and all(in_bucket(u) for u in recorded),
+    )
+    # the production entry point, as a subprocess with the worker's own settings
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "workers.evaluation",
+            "sweep-artifacts",
+            "--organization-id",
+            str(org1),
+        ],
+        cwd=ROOT,
+        env={**os.environ, **env},
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    try:
+        cli = json.loads(proc.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        cli = {}
+    check(
+        f"d. `python -m workers.evaluation sweep-artifacts` sweeps with the 48 h floor: exit 0, the young orphan kept ({proc.returncode}, {cli}, {proc.stderr[-300:]!r})",
+        proc.returncode == 0
+        and cli.get("status") == "swept"
+        and cli.get("deleted") == 0
+        and in_bucket(left),
+    )
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "workers.evaluation",
+            "sweep-artifacts",
+            "--organization-id",
+            str(org1),
+            "--grace-seconds",
+            "3600",
+        ],
+        cwd=ROOT,
+        env={**os.environ, **env},
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    check(
+        f"d. a grace below the floor is refused by the entry point, exit 3 ({proc.returncode}, {proc.stdout[-200:]!r})",
+        proc.returncode == 3 and sweep.CODE_GRACE_BELOW_FLOOR in proc.stdout and in_bucket(left),
     )
 
     view_engine.dispose()

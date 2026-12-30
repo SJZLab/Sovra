@@ -820,6 +820,31 @@ class S3Client:
             )
         return page, (next_key, next_upload)
 
+    def list_objects_page(
+        self, bucket: str, *, prefix: str, token: str = "", max_keys: int = 1000
+    ) -> tuple[list[dict[str, str]], str | None]:
+        """FTF-0615-F2-D: one ListObjectsV2 page of the objects whose key starts with `prefix`
+        (each `Key`, `LastModified`, `Size`, ...) and the continuation token of the next page, or
+        `None` when the listing is complete. A truncated page with no new token is refused (it
+        would page forever)."""
+        query = {"list-type": "2", "prefix": prefix, "max-keys": str(max_keys)}
+        if token:
+            query["continuation-token"] = token
+        _, _, body = self._request("GET", bucket, query=query)
+        parsed = _xml_to_dict(ET.fromstring(body))  # noqa: S314
+        if not isinstance(parsed, dict):
+            return [], None
+        contents = parsed.get("Contents", [])
+        if isinstance(contents, dict):
+            contents = [contents]
+        page = [c for c in contents if isinstance(c, dict)]
+        if str(parsed.get("IsTruncated", "false")).lower() != "true":
+            return page, None
+        following = parsed.get("NextContinuationToken")
+        if not isinstance(following, str) or not following or following == token:
+            raise S3Error(0, "MalformedResponse", "ListObjectsV2 did not advance its token")
+        return page, following
+
     def list_parts(self, bucket: str, key: str, upload_id: str) -> list[dict[str, str]]:
         """Every part uploaded so far (paged through `part-number-marker`)."""
         parts: list[dict[str, str]] = []
