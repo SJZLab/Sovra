@@ -49,6 +49,12 @@ sys.path.insert(0, str(ROOT / "apps" / "api"))
 from packages.security.outbound_guard import OutboundGuardError  # noqa: E402
 from packages.security.url_policy import ConnectionPolicy, OutboundPolicyError  # noqa: E402
 from workers.evaluation import gateway_route as gr  # noqa: E402
+
+from app.operations import effect_gate as _effect_gate  # noqa: E402
+
+# FTF-1603-P1: this proof drives the command with doubles and a dummy database url; no restore hold
+# table exists behind them (the hold gate has its own proof, tests/tasks/test_ftf_1603_p1.py).
+_effect_gate.GATE_READER = lambda environ, organization_id: None
 from workers.evaluation import job_runner as jr  # noqa: E402
 from workers.evaluation.adapters.inspect_adapter import runtime_bridge as rb  # noqa: E402
 from workers.evaluation.adapters.inspect_adapter.provider_boundary import (  # noqa: E402
