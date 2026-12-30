@@ -36,6 +36,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
+# FTF-TEST-TMPDIR-F1: this suite's own ftf* scratch directories are removed at exit.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import tmp_scope  # noqa: E402, F401
+
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "apps" / "api"))

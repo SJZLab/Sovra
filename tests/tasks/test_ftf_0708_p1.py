@@ -35,6 +35,10 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
 
+# FTF-TEST-TMPDIR-F1: this suite's own ftf* scratch directories are removed at exit.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import tmp_scope  # noqa: E402, F401
+
 ROOT = Path(__file__).resolve().parents[2]
 _spec = importlib.util.spec_from_file_location(
     "ftf_r003_p3_task", ROOT / "tests" / "tasks" / "test_ftf_r003_p3.py"

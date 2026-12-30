@@ -51,6 +51,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import test_ftf_h027_p3c2 as p3  # noqa: E402
+import tmp_scope  # noqa: E402, F401  (FTF-TEST-TMPDIR-F1: ftf* scratch dirs removed at exit)
 
 pb = p3.pb
 pbe = p3.pbe
