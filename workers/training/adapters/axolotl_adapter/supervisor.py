@@ -711,13 +711,18 @@ def base_manifest_sha256(base_directory: Path) -> str:
     return hashlib.sha256(body).hexdigest()
 
 
-def require_compiled_base(config: Mapping[str, Any], expected: str | None) -> None:
+def require_compiled_base(
+    config: Mapping[str, Any], expected: str | None, actual: str | None = None
+) -> None:
     """FTF-R003-P4-F1: the base on disk at launch is the base the compile recorded (verified by
     FTF-0706 at prepare), or `base_modified` before anything starts. `None`: nothing recorded to
     hold it to (the caller decides whether that is allowed)."""
     if expected is None:
         return
-    if not same_digest(expected, base_manifest_sha256(Path(config["base_model"]))):
+    # FTF-0713-F3: `actual` is the base's digest the caller already took for this launch.
+    if actual is None:
+        actual = base_manifest_sha256(Path(config["base_model"]))
+    if not same_digest(expected, actual):
         raise _fail("base_modified", "base_differs_from_the_compiled_base")
 
 
@@ -1151,6 +1156,7 @@ def trusted_resume_checkpoint(
     training_config_sha256: str,
     *,
     config: Mapping[str, Any],
+    base_sha256: str | None = None,
 ) -> Path:
     """`checkpoint` -- the exact path the resume config names -- is a checkpoint this supervisor
     published for this job (`<job>/output/checkpoint-N`, the only place it publishes), unchanged
@@ -1191,10 +1197,9 @@ def trusted_resume_checkpoint(
         raise _fail("resume_incompatible", f"not_full_resume_eligible_{reasons[0]}")
     # The manifest is whole and the publication's own here (resume_eligibility).
     manifest = document["manifest"]
-    if not same_digest(
-        manifest["model"]["base_manifest_sha256"],
-        base_manifest_sha256(Path(config["base_model"])),
-    ):
+    if base_sha256 is None:  # FTF-0713-F3: else the digest the caller took for this launch
+        base_sha256 = base_manifest_sha256(Path(config["base_model"]))
+    if not same_digest(manifest["model"]["base_manifest_sha256"], base_sha256):
         raise _fail("resume_incompatible", "checkpoint_from_another_base")
     (entry,) = (e for e in manifest["checkpoints"] if e["step"] == step)
     position = entry["dataloader_position"]
@@ -1260,7 +1265,9 @@ def published_state(job_directory: Path, training_config_sha256: str) -> Publish
     return PublishedState(generation=generation, complete=False, resume_step=below_end[-1])
 
 
-def _check_inputs(compiled: CompiledAxolotlInputs, config: Mapping[str, Any], job: Path) -> None:
+def _check_inputs(
+    compiled: CompiledAxolotlInputs, config: Mapping[str, Any], job: Path, base_sha256: str | None
+) -> None:
     """Immediately before launch: the compiled dataset files are the ones the config names and
     still hash to what the compiler recorded; no plugin outside the pinned built-ins is
     installed; a resume names a trusted checkpoint of this job."""
@@ -1286,6 +1293,7 @@ def _check_inputs(compiled: CompiledAxolotlInputs, config: Mapping[str, Any], jo
             Path(config["resume_from_checkpoint"]),
             compiled.training_config_sha256,
             config=compiled.config,
+            base_sha256=base_sha256,
         )
 
 
@@ -1309,11 +1317,14 @@ def supervise_axolotl_run(
     lock_path: Path | None = None,
     gpus: Sequence[QualifiedGpu] = (),
     compiled_base_sha256: str | None = None,
+    _base_sha256: str | None = None,
 ) -> EngineRunReceipt:
     """Runs the pinned Axolotl release on one compiled job; see the module docstring. `gpus` are
     the GPUs FTF-0705 qualified, required for `device="cuda"` and refused for `device="cpu"`.
     `compiled_base_sha256` (FTF-R003-P4-F1: the base manifest the compile recorded) makes the
-    launch-time base equal to it a precondition, checked before any child starts."""
+    launch-time base equal to it a precondition, checked before any child starts.
+    FTF-0713-F3: the base is hashed once before launch (or `_base_sha256`, the digest
+    `resume_axolotl_run` took for this launch, is used) and once after the run."""
     if device not in _ON_GPU:
         raise _fail("device_invalid", "device_must_be_cpu_or_cuda")
     gpus = tuple(gpus)
@@ -1345,8 +1356,15 @@ def supervise_axolotl_run(
         raise AxolotlRunError(
             "component_lock_mismatch", "installed_axolotl_differs_from_lock", state=STATE_BLOCKED
         ) from None
-    _check_inputs(compiled, config, job_directory)
-    require_compiled_base(config, compiled_base_sha256)
+    # FTF-0713-F3: one hash of the base before launch. A resume's checkpoint trust needs it inside
+    # `_check_inputs`; a fresh run takes it after the inputs are checked (the order is unchanged).
+    base_sha256 = _base_sha256
+    if base_sha256 is None and "resume_from_checkpoint" in config:
+        base_sha256 = base_manifest_sha256(Path(config["base_model"]))
+    _check_inputs(compiled, config, job_directory, base_sha256)
+    if base_sha256 is None:
+        base_sha256 = base_manifest_sha256(Path(config["base_model"]))
+    require_compiled_base(config, compiled_base_sha256, base_sha256)
 
     output_directory = Path(config["output_dir"])
     if "resume_from_checkpoint" not in config and output_directory.exists():
@@ -1380,6 +1398,7 @@ def supervise_axolotl_run(
             gpus=gpus,
             wall_clock_seconds=wall_clock_seconds,
             lock_sha256=lock_sha256,
+            base_before=base_sha256,
         )
     finally:
         # Whatever happened: the private TMPDIR and the prepared-dataset cache never outlive
@@ -1402,6 +1421,7 @@ def _launch_and_publish(
     gpus: tuple[QualifiedGpu, ...],
     wall_clock_seconds: float,
     lock_sha256: str,
+    base_before: str,
 ) -> EngineRunReceipt:
     gpu_indices = tuple(gpu.index for gpu in gpus)
     deadline = time.monotonic() + wall_clock_seconds
@@ -1410,7 +1430,6 @@ def _launch_and_publish(
     # FTF-0708-P1: the base the trainer is handed, fixed before anything runs; it must be the same
     # after the run (`base_modified`), so nothing the trainer did changed the frozen base on disk.
     base_directory = Path(config["base_model"])
-    base_before = base_manifest_sha256(base_directory)
     if "resume_from_checkpoint" in config:
         # `_check_inputs` already trusted this checkpoint's hashes and the publication naming it;
         # its contents are verified here, before anything is launched.
@@ -1569,9 +1588,15 @@ def resume_axolotl_run(
     scheduler and RNG state from the checkpoint; the publication's generation advances."""
     checkpoint = job_directory / "output" / f"checkpoint-{step}"
     # The resumed run's base is the compiled one, checked before the resume config is written.
-    require_compiled_base(compiled.config, compiled_base_sha256)
+    # FTF-0713-F3: hashed once here, and that digest serves every check up to the launch.
+    base_sha256 = base_manifest_sha256(Path(compiled.config["base_model"]))
+    require_compiled_base(compiled.config, compiled_base_sha256, base_sha256)
     trusted_resume_checkpoint(
-        job_directory, checkpoint, compiled.training_config_sha256, config=compiled.config
+        job_directory,
+        checkpoint,
+        compiled.training_config_sha256,
+        config=compiled.config,
+        base_sha256=base_sha256,
     )
     resumed = compile_resume_config(compiled, job_directory=job_directory, checkpoint=checkpoint)
     return supervise_axolotl_run(
@@ -1583,4 +1608,5 @@ def resume_axolotl_run(
         lock_path=lock_path,
         gpus=gpus,
         compiled_base_sha256=compiled_base_sha256,
+        _base_sha256=base_sha256,
     )
