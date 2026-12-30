@@ -199,12 +199,17 @@ def capture_metadata(dsn: str, *, database_name: str) -> dict[str, object]:
     version_rows = _psql_rows(dsn, "SHOW server_version;")
     postgres_version = version_rows[0][0] if version_rows and version_rows[0] else "unknown"
 
-    migration_rows = _psql_rows(
-        dsn,
-        "SELECT version_num FROM alembic_version "
-        "WHERE to_regclass('public.alembic_version') IS NOT NULL;",
-    )
-    migration_head_revision = migration_rows[0][0] if migration_rows and migration_rows[0] else None
+    # A database without Alembic (Temporal's `temporal` / `temporal_visibility`, FTF-H027-F5) has
+    # no revision. The table's existence is asked first: PostgreSQL resolves every relation a query
+    # names before evaluating its WHERE, so naming alembic_version in a database without it fails
+    # the whole query instead of returning no row.
+    has_alembic = _psql_rows(dsn, "SELECT to_regclass('public.alembic_version') IS NOT NULL;")
+    migration_head_revision = None
+    if has_alembic and has_alembic[0] and has_alembic[0][0] == "t":
+        migration_rows = _psql_rows(dsn, "SELECT version_num FROM alembic_version;")
+        migration_head_revision = (
+            migration_rows[0][0] if migration_rows and migration_rows[0] else None
+        )
 
     table_rows = _psql_rows(
         dsn,
