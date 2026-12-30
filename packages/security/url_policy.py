@@ -65,6 +65,7 @@ _CLOUD_METADATA_NETWORKS: tuple[IPNetwork, ...] = (
     ipaddress.ip_network("169.254.169.254/32"),  # AWS / GCP / Azure / DigitalOcean IMDS
     ipaddress.ip_network("100.100.100.200/32"),  # Alibaba Cloud metadata
     ipaddress.ip_network("fd00:ec2::254/128"),  # AWS IMDSv2 (IPv6)
+    ipaddress.ip_network("168.63.129.16/32"),  # Azure WireServer (FTF-H027-F7-F1)
 )
 _CLOUD_METADATA_HOSTNAMES: frozenset[str] = frozenset(
     {

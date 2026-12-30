@@ -451,6 +451,9 @@ def test_manifest() -> None:
         ("169.254.0.0/16", "link-local (metadata)"),
         ("169.254.169.254/32", "cloud metadata IPv4"),
         ("100.100.100.200/32", "Alibaba metadata"),
+        # FTF-H027-F7-F1: Azure WireServer, and link-local without 169.254.169.254 itself
+        ("168.63.129.16/32", "Azure WireServer"),
+        ("169.254.170.0/24", "link-local (ECS task credentials, EKS Pod Identity)"),
         ("100.64.0.0/10", "CGNAT"),
         ("fd00:ec2::254/128", "AWS IMDSv6"),
         # FTF-H027-F7: ULA networks narrower than fc00::/7 that still contain AWS IMDSv6
@@ -706,6 +709,38 @@ def test_manifest() -> None:
         "FTF-H027-B",
         "manifest error code is stable",
         InvalidBoundaryManifestError.code == "boundary_manifest_invalid",
+    )
+    _azure_wireserver()
+
+
+def _azure_wireserver() -> None:
+    """FTF-H027-F7-F1 (ruling F7-A2): Azure WireServer (168.63.129.16) is a cloud-metadata address
+    for url_policy, so a guarded fetch refuses it even where a policy names it; its neighbours are
+    not."""
+    from packages.security import url_policy as up
+
+    wire = ipaddress.ip_address("168.63.129.16")
+    check(
+        "FTF-H027-F7-F1",
+        "168.63.129.16 is a cloud-metadata address; .15 and .17 are not",
+        up.is_cloud_metadata_address(wire)
+        and not up.is_cloud_metadata_address(ipaddress.ip_address("168.63.129.15"))
+        and not up.is_cloud_metadata_address(ipaddress.ip_address("168.63.129.17")),
+    )
+    policy = up.ConnectionPolicy(
+        name="wireserver-probe",
+        allowed_ports=frozenset({80}),
+        explicit_private_allowlist=(ipaddress.ip_network("168.63.129.16/32"),),
+    )
+    try:
+        up.validate_resolved_address("168.63.129.16", wire, policy)
+        reason = "accepted"
+    except up.OutboundPolicyError as exc:
+        reason = str(exc)
+    check(
+        "FTF-H027-F7-F1",
+        f"a policy that names 168.63.129.16 still cannot reach it ({reason[:90]})",
+        "cloud-metadata destination" in reason,
     )
 
 
@@ -1756,9 +1791,16 @@ def test_failure_and_identity() -> None:
 # --- fault injection (Law 1) ----------------------------------------------
 
 BOUNDARY_MODULE = ROOT / "packages" / "security" / "privacy_boundary.py"
+URL_POLICY_MODULE = ROOT / "packages" / "security" / "url_policy.py"
 PAYLOAD_MODULE = ROOT / "packages" / "security" / "workflow_payload_policy.py"
 
 FAULTS: list[tuple[Path, str, str, str]] = [
+    (
+        URL_POLICY_MODULE,
+        "Azure WireServer not a cloud-metadata address (FTF-H027-F7-F1)",
+        r'    ipaddress\.ip_network\("168\.63\.129\.16/32"\),[^\n]*\n',
+        "",
+    ),
     (
         BOUNDARY_MODULE,
         "telemetry exclusivity compared by host spelling",
@@ -1970,7 +2012,8 @@ FAULTS: list[tuple[Path, str, str, str]] = [
 
 def run_faults() -> None:
     originals = {
-        path: path.read_text(encoding="utf-8") for path in (BOUNDARY_MODULE, PAYLOAD_MODULE)
+        path: path.read_text(encoding="utf-8")
+        for path in (BOUNDARY_MODULE, PAYLOAD_MODULE, URL_POLICY_MODULE)
     }
     try:
         for path, description, pattern, replacement in FAULTS:
