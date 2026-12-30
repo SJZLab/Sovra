@@ -45,6 +45,9 @@ a hub id), `path_not_local` (a path outside the job directory, missing, or with 
 `report_to`), `plugin_refused`, `cloud_launch_refused` (ray, cloud, deepspeed, fsdp launchers),
 `lm_eval_integration_refused` (Axolotl's lm_eval plugin, `lm_eval_*` settings or
 `do_causal_lm_eval`: evaluation is Inspect AI's, and lm-eval is excluded from the lock),
+`excluded_dependency_refused` (`gradio_*` settings and the KD online-teacher `kd_online_*`
+settings: gradio and the orjson the online-teacher collator imports are excluded from the lock,
+DEP-F1; `use_trackio` is an external callback, and trackio is excluded too),
 `job_path_not_bound` (`output_dir` is not exactly `<job>/output`, `dataset_prepared_path` not
 exactly `<job>/prepared`), `dataset_path_not_bound` (`datasets` is not exactly
 `<job>/axolotl/train.jsonl`, `test_datasets` not exactly `<job>/axolotl/validation.jsonl`),
@@ -182,6 +185,7 @@ AXOLOTL_CONFIG_ERROR_CODES: Final = (
     "dataset_path_not_bound",
     "dataset_role_invalid",
     "base_modified",
+    "excluded_dependency_refused",
     "external_callback_refused",
     "final_data_refused",
     "inputs_missing",
@@ -259,6 +263,12 @@ def _names_lm_eval(value: object) -> bool:
     entries = value if isinstance(value, list | tuple) else [value]
     return any(type(entry) is str and "lm_eval" in entry for entry in entries)
 
+
+# DEP-F1 (Control-plane ruling, 2026-12-17): gradio, trackio and orjson are excluded from the lock
+# (pyproject.toml), so the Axolotl settings that need them are refused: the `gradio_*` settings of
+# `axolotl inference` and the KD online-teacher settings (`kd_online_*`, whose collator imports
+# orjson). `use_trackio` and `trackio_*` are already refused as external callbacks.
+_EXCLUDED_DEPENDENCY_KEYS: Final = ("gradio_", "kd_online_")
 
 _LAUNCH_KEYS: Final = ("use_ray", "ray_", "cloud", "deepspeed", "fsdp", "launcher")
 
@@ -391,6 +401,8 @@ def _matches(key: str, names: tuple[str, ...]) -> bool:
 def _refuse_unlisted(key: str, value: object) -> AxolotlConfigError:
     if _matches(key, _LM_EVAL_KEYS) or (key == "plugins" and _names_lm_eval(value)):
         return _fail("lm_eval_integration_refused", "lm_eval_integration_requested")
+    if _matches(key, _EXCLUDED_DEPENDENCY_KEYS):
+        return _fail("excluded_dependency_refused", "excluded_dependency_key_present")
     if _matches(key, _HUB_KEYS):
         return _fail("hub_push_refused", "hub_push_key_present")
     if _matches(key, _CALLBACK_KEYS):
@@ -797,6 +809,7 @@ _MUST_STAY_OFF: Final = (
     ("hub_strategy", "hub_push_refused"),
     ("push_dataset_to_hub", "hub_push_refused"),
     ("use_wandb", "external_callback_refused"),
+    ("use_trackio", "external_callback_refused"),
     ("wandb_project", "external_callback_refused"),
     ("use_mlflow", "external_callback_refused"),
     ("mlflow_tracking_uri", "external_callback_refused"),
@@ -878,6 +891,14 @@ def validate_with_installed_axolotl(config_path: Path, expected_sha256: str) -> 
         result[key] for key in sorted(result) if type(key) is str and _matches(key, _LM_EVAL_KEYS)
     ):
         raise _fail("lm_eval_integration_refused", "validated_config_enables_lm_eval")
+    if any(
+        result[key]
+        for key in sorted(result)
+        if type(key) is str and _matches(key, _EXCLUDED_DEPENDENCY_KEYS)
+    ):
+        raise _fail(
+            "excluded_dependency_refused", "validated_config_enables_an_excluded_dependency"
+        )
     for key, code in _MUST_STAY_OFF:
         if result.get(key):
             raise _fail(code, "validated_config_enables_a_refused_feature")
