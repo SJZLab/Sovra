@@ -9853,17 +9853,22 @@ FTF-0617:
   proving_symbol: ''
   proving_test: tests/tasks/test_ftf_0617.py
 FTF-0618:
-  certification_state: NONE
+  certification_state: PROVISIONAL
   criticality: MUST
   description: Result aggregation
   evidence_hash: ''
-  implementation_state: ABSENT
+  implementation_state: IMPLEMENTED
   notes: kind=retained_feature; requirements=AF-24; scenarios=Q16, Q17, Q18; deps=FTF-0601, FTF-0603,
     FTF-0604, FTF-0605, FTF-0606, FTF-0607, FTF-0608, FTF-0609, FTF-0610, FTF-0611, FTF-0612, FTF-0613,
-    FTF-0614, FTF-0615, FTF-0617
-  proof_state: UNPROVEN
+    FTF-0614, FTF-0615, FTF-0617. workers/evaluation/result_aggregation.py aggregate_results. Acceptance
+    (one accepted result per case/seed, complete denominator, actual costs) -> tests/tasks/test_ftf_0618.py
+    denominator/one-accepted/retries/cost/category tests; negative acceptance (missing/cancelled/infra
+    never disappear or are relabeled to inflate success) -> missing/cancelled/relabeled_model_effect/
+    duplicate-accepted tests. proving_symbol blank - no live caller yet (UNWIRED disclosed, same class as
+    FTF-0613/FTF-0617). Confidence bounds are FTF-H021's. Not self-certified (Law 4).
+  proof_state: L1-PROVEN
   proving_symbol: ''
-  proving_test: ''
+  proving_test: tests/tasks/test_ftf_0618.py
 FTF-0619:
   certification_state: NONE
   criticality: MUST
